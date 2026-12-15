@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PiDF: a PDF reader for people who read papers</title>
+<meta name="description" content="PiDF is a native, offline PDF reader that understands the structure of papers. Rest the pointer on a theorem, equation or citation and see it in place.">
+<meta property="og:title" content="PiDF: a PDF reader for people who read papers">
+<meta property="og:description" content="Rest the pointer on “Lemma 2.1”, “(3.4)” or “[12]” and the statement, equation or bibliography entry appears right there.">
+<meta property="og:image" content="https://sourishmaniyar.github.io/pidf/img/pidf-icon.png">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<style>
+  :root {
+    --paper: #f7f2e8;
+    --paper-2: #efe7d6;
+    --ink: #1c1915;
+    --ink-2: #57504a;
+    --line: #ddd2bd;
+    --red: #b3062c;
+    --red-ink: #8e0422;
+    --code: #2a2622;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.6 var(--sans); }
+  a { color: var(--red-ink); }
+  img { max-width: 100%; display: block; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  /* header */
+  header.top { position: sticky; top: 0; z-index: 10; background: rgba(247,242,232,.92); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+  header.top .wrap { display: flex; align-items: center; gap: 24px; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--ink); font: 600 22px var(--serif); }
+  .brand img { width: 34px; height: 34px; }
+  nav { margin-left: auto; display: flex; gap: 22px; font-size: 15px; }
+  nav a { color: var(--ink-2); text-decoration: none; }
+  nav a:hover { color: var(--red); }
+
+  /* hero */
+  .hero { padding: 72px 0 40px; text-align: center; }
+  .hero img.icon { width: 120px; height: 120px; margin: 0 auto 20px; }
+  .hero h1 { font: 500 clamp(36px, 6vw, 64px)/1.08 var(--serif); margin: 0 0 18px; letter-spacing: -.01em; }
+  .hero h1 em { color: var(--red); }
+  .hero p.lede { max-width: 680px; margin: 0 auto 30px; font-size: 19px; color: var(--ink-2); }
+  .buttons { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 22px; border-radius: 999px; text-decoration: none; font-weight: 600; font-size: 16px; border: 1.5px solid var(--ink); color: var(--ink); background: transparent; cursor: pointer; }
+  .btn.primary { background: var(--red); border-color: var(--red); color: #fff; }
+  .btn.primary:hover { background: var(--red-ink); border-color: var(--red-ink); }
+  .btn:not(.primary):hover { background: var(--paper-2); }
+  .hero .meta { margin-top: 14px; font-size: 14px; color: var(--ink-2); }
+  .shot { margin: 48px auto 0; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); box-shadow: 0 30px 60px -30px rgba(40,20,10,.45); }
+
+  /* sections */
+  section { padding: 72px 0; }
+  section.alt { background: var(--paper-2); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  h2 { font: 500 clamp(28px, 4vw, 40px)/1.15 var(--serif); margin: 0 0 12px; }
+  .kicker { font: 600 13px var(--sans); letter-spacing: .14em; text-transform: uppercase; color: var(--red); margin-bottom: 8px; }
+  .intro { max-width: 720px; color: var(--ink-2); margin: 0 0 40px; }
+
+  /* the hover-preview illustration */
+  .demo { display: grid; grid-template-columns: 1.1fr .9fr; gap: 48px; align-items: center; }
+  .page { background: #fffdf8; border: 1px solid var(--line); border-radius: 6px; padding: 30px 34px; font: 16px/1.65 var(--serif); position: relative; box-shadow: 0 12px 30px -18px rgba(40,20,10,.35); }
+  .page p { margin: 0 0 12px; }
+  .ref { white-space: nowrap; background: #fbe2b0; border-bottom: 2px solid #d9a441; padding: 0 2px; cursor: default; }
+  .pop { position: absolute; left: 70px; right: 24px; top: 108px; background: #fff; border: 1px solid #cfc3ad; border-radius: 8px; box-shadow: 0 18px 40px -12px rgba(40,20,10,.4); padding: 14px 18px; font-size: 15px; }
+  .pop .cap { font: 600 12px var(--sans); color: var(--ink-2); text-transform: uppercase; letter-spacing: .08em; margin-bottom: 6px; display: flex; gap: 8px; align-items: center; }
+  .pop .cap .tag { font-weight: 600; text-transform: none; letter-spacing: 0; background: #eae3d4; color: var(--ink-2); border-radius: 4px; padding: 1px 6px; }
+  .pop b { font-variant: small-caps; }
+  .points { list-style: none; padding: 0; margin: 0; }
+  .points li { padding: 0 0 18px 28px; position: relative; }
+  .points li::before { content: ""; position: absolute; left: 0; top: 9px; width: 10px; height: 10px; border-radius: 50%; background: var(--red); }
+  .points strong { display: block; }
+  .points span { color: var(--ink-2); }
+
+  /* feature grid */
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
+  .card { background: #fffdf8; border: 1px solid var(--line); border-radius: 10px; padding: 24px; }
+  .card h3 { font: 600 20px/1.25 var(--serif); margin: 0 0 8px; }
+  .card p { margin: 0; color: var(--ink-2); font-size: 15.5px; }
+
+  /* gallery */
+  .gallery { display: grid; grid-template-columns: repeat(2, 1fr); gap: 26px; }
+  figure { margin: 0; }
+  figure img { border-radius: 8px; border: 1px solid var(--line); }
+  figcaption { font-size: 14.5px; color: var(--ink-2); margin-top: 10px; }
+  figcaption b { color: var(--ink); }
+
+  /* download */
+  .dl-box { background: #fffdf8; border: 1px solid var(--line); border-radius: 12px; padding: 28px; }
+  .arch { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .arch label { font-weight: 600; margin-right: 4px; }
+  .seg { display: inline-flex; border: 1.5px solid var(--ink); border-radius: 999px; overflow: hidden; }
+  .seg button { border: 0; background: transparent; padding: 7px 16px; font: 600 14px var(--sans); cursor: pointer; color: var(--ink); }
+  .seg button + button { border-left: 1.5px solid var(--ink); }
+  .seg button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+  .hint { font-size: 14.5px; color: var(--ink-2); margin: 6px 0 22px; }
+  .hint code, .cmd code, p code, td code { font-family: var(--mono); font-size: .9em; background: var(--paper-2); padding: 1px 5px; border-radius: 4px; }
+  .formats { display: grid; gap: 12px; }
+  .fmt { display: grid; grid-template-columns: 1fr auto; gap: 6px 20px; align-items: center; border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  .fmt.best { border-color: var(--red); background: #fff7f5; }
+  .fmt h3 { margin: 0; font: 600 17px var(--sans); }
+  .fmt h3 small { font-weight: 500; color: var(--red); margin-left: 6px; }
+  .fmt .for { color: var(--ink-2); font-size: 15px; }
+  .fmt .go { grid-row: 1 / span 2; grid-column: 2; }
+  .fmt .go .btn { padding: 9px 18px; font-size: 15px; }
+  .fmt .go .size { display: block; text-align: center; font-size: 12.5px; color: var(--ink-2); margin-top: 4px; }
+  .fmt details { grid-column: 1 / -1; }
+  .fmt summary { cursor: pointer; font-size: 14.5px; color: var(--red-ink); }
+  pre { background: var(--code); color: #f3ead8; padding: 14px 16px; border-radius: 8px; overflow-x: auto; font: 14px/1.55 var(--mono); margin: 10px 0 4px; }
+  .fmt.na { opacity: .5; }
+  .fmt.na .go { display: none; }
+  .note { margin-top: 22px; font-size: 15px; color: var(--ink-2); }
+  .other-os { background: #fff4e0; border: 1px solid #ecd3a2; border-radius: 10px; padding: 14px 18px; margin-bottom: 22px; font-size: 15.5px; display: none; }
+
+  /* automation */
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: start; }
+
+  footer { padding: 40px 0 60px; font-size: 14px; color: var(--ink-2); border-top: 1px solid var(--line); }
+  footer .wrap { display: grid; gap: 8px; }
+
+  @media (max-width: 860px) {
+    .demo, .two { grid-template-columns: 1fr; }
+    .grid { grid-template-columns: 1fr 1fr; }
+    .gallery { grid-template-columns: 1fr; }
+    nav a.hide-sm { display: none; }
+  }
+  @media (max-width: 560px) {
+    .grid { grid-template-columns: 1fr; }
+    .fmt { grid-template-columns: 1fr; }
+    .fmt .go { grid-row: auto; grid-column: 1; }
+    .pop { left: 20px; right: 12px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#"><img src="img/pidf-icon.png" alt="">PiDF</a>
+    <nav>
+      <a href="#reading" class="hide-sm">Reading</a>
+      <a href="#features" class="hide-sm">Features</a>
+      <a href="#screens" class="hide-sm">Screenshots</a>
+      <a href="#download">Download</a>
+      <a href="https://github.com/SourishManiyar/pidf">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="hero">
+  <div class="wrap">
+    <img class="icon" src="img/pidf-icon.png" alt="PiDF icon: an engraved lion on a crimson tile">
+    <h1>A PDF reader for people<br>who <em>read papers</em>.</h1>
+    <p class="lede">Rest the pointer on “Lemma&nbsp;2.1”, “(3.4)” or “[12]” and the statement, equation or bibliography entry appears right there, without losing your place. Native, offline, written in Rust.</p>
+    <div class="buttons">
+      <a class="btn primary" href="#download" id="hero-dl">Download for Linux</a>
+      <a class="btn" href="https://github.com/SourishManiyar/pidf">Source on GitHub</a>
+    </div>
+    <div class="meta" id="hero-meta">Free and open source · MIT or Apache-2.0 · No account, no telemetry</div>
+    <img class="shot" src="img/pidf-twoup.webp" width="1600" height="1000" alt="PiDF showing two pages of a typeset document side by side">
+  </div>
+</div>
+
+<section id="reading" class="alt">
+  <div class="wrap demo">
+    <div>
+      <div class="kicker">Reading papers</div>
+      <h2>Follow a reference without leaving the page</h2>
+      <p class="intro" style="margin-bottom:28px">Papers are full of pointers: <em>by Theorem 3.2</em>, <em>see (4.1)</em>, <em>as in [7]</em>. Following one usually means jumping away and hunting for your way back. PiDF shows the target in a floating preview instead.</p>
+      <ul class="points">
+        <li><strong>Links</strong><span>Hover an in-document link and a preview opens on the theorem, equation, heading or figure it points to, labelled with what it is.</span></li>
+        <li><strong>References with no link</strong><span>PiDF reads the text itself, finds mentions like <em>Theorems 3 and 4</em> or <em>(3.4)</em>, and resolves them. These previews are marked <em>inferred</em>.</span></li>
+        <li><strong>Citations</strong><span>Numeric, alphabetic and author–year citations, such as <code>[1, 3–5]</code>, <code>[BKM20]</code> or <em>Okafor (2020c)</em>, open the matching bibliography entry.</span></li>
+        <li><strong>Out of the way</strong><span>Previews never take a click or move the page. Right-click keeps one open, <kbd>Esc</kbd> closes it.</span></li>
+      </ul>
+    </div>
+    <div class="page" aria-label="Illustration of a hover preview">
+      <p>To bound the remainder we combine the estimate of <span class="ref">Lemma 2.1</span> with the energy identity, which gives</p>
+      <p style="text-align:center;margin:18px 0"><i>E</i>(<i>t</i>) ≤ <i>C</i> ‖<i>u</i><sub>0</sub>‖² e<sup>−λt</sup>,</p>
+      <p>and the claim follows as in [12]. The constant depends only on the domain, as noted in Section 3.</p>
+      <p style="color:#8d857b">The case λ = 0 is treated separately; there the decay in (3.4) is only polynomial, and …</p>
+      <div class="pop" role="note">
+        <div class="cap">Lemma 2.1 <span class="tag">page 4</span></div>
+        <b>Lemma 2.1.</b> <i>Let u be a weak solution with u<sub>0</sub> ∈ L²(Ω). Then for all t &gt; 0,</i>
+        <div style="text-align:center;margin:6px 0">‖∇<i>u</i>(<i>t</i>)‖ ≤ <i>C</i>‖<i>u</i><sub>0</sub>‖.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <div class="kicker">What PiDF reads from a page</div>
+    <h2>It understands the structure of a paper</h2>
+    <p class="intro">Previews rest on a layout analysis of every page, built from the glyphs and fonts the PDF contains. It works best on LaTeX papers and is scored against TeX-typeset test papers. A match PiDF isn't sure of is left out rather than shown wrong.</p>
+    <div class="grid">
+      <div class="card"><h3>Page layout</h3><p>Columns, paragraphs, displayed equations with their numbers, figures, tables, footnotes and the reading order.</p></div>
+      <div class="card"><h3>Theorems and proofs</h3><p>Theorems, lemmas, definitions and the rest, with numbers and names, where each proof ends, and which statement it proves.</p></div>
+      <div class="card"><h3>The bibliography</h3><p>The reference list split into entries, across pages and columns. A citation with no match, or several, is reported, not guessed.</p></div>
+      <div class="card"><h3>A true dark mode</h3><p>Pages turn dark while colours keep their hue, so a red line stays red. Photographs are left alone, and a gamma setting tunes text weight.</p></div>
+      <div class="card"><h3>Long documents</h3><p>Build a table of contents in one step from the contents page or the headings. Bookmarks, thumbnails, find as you type, and <kbd>Ctrl&nbsp;K</kbd> for every command.</p></div>
+      <div class="card"><h3>Scans and OCR</h3><p>Built-in OCR for Latin-script languages, Greek, Chinese and Japanese, running locally. Split two-page book spreads into single pages.</p></div>
+      <div class="card"><h3>Everything else a PDF tool does</h3><p>Comments, forms, page organisation, text and image editing, redaction, signatures, PDF/A, compare and export.</p></div>
+      <div class="card"><h3>Safe with your work</h3><p>Saves append your changes and leave the original bytes untouched. Undo survives saving, and unsaved work is autosaved.</p></div>
+      <div class="card"><h3>Private</h3><p>Your documents never leave your machine. No account, no telemetry, no update check, and PiDF makes no network requests of its own.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="screens" class="alt">
+  <div class="wrap">
+    <div class="kicker">Screenshots</div>
+    <h2>A quiet, readable workspace</h2>
+    <p class="intro">Light and dark interface themes, an adjustable text size, and your own colours from a small theme file.</p>
+    <div class="gallery">
+      <figure><img loading="lazy" src="img/pidf-dark.webp" width="1600" height="1000" alt="PiDF with the dark interface theme"><figcaption><b>Dark theme.</b> The interface in dark, with comments in the side panel.</figcaption></figure>
+      <figure><img loading="lazy" src="img/pidf-find.webp" width="1600" height="1000" alt="PiDF finding text across a document"><figcaption><b>Find as you type</b> across the whole document.</figcaption></figure>
+      <figure><img loading="lazy" src="img/pidf-bookmarks.webp" width="1600" height="1000" alt="PiDF's bookmarks panel"><figcaption><b>Bookmarks</b> with a search box that finds nested entries.</figcaption></figure>
+      <figure><img loading="lazy" src="img/pidf-palette.webp" width="1600" height="1000" alt="PiDF's command search"><figcaption><b>Command search.</b> Find any tool or command by name.</figcaption></figure>
+      <figure><img loading="lazy" src="img/pidf-organize.webp" width="1600" height="1000" alt="PiDF's page organiser"><figcaption><b>Organize pages:</b> rotate, move, insert, extract and split.</figcaption></figure>
+      <figure><img loading="lazy" src="img/pidf-ocr-verify.webp" width="1600" height="952" alt="PiDF's OCR verify screen"><figcaption><b>OCR, verified.</b> Check low-confidence words before applying.</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section id="download">
+  <div class="wrap">
+    <div class="kicker">Download</div>
+    <h2>Get PiDF <span id="dl-version"></span></h2>
+    <p class="intro">The first release is for <strong>Linux</strong>. macOS, Windows, FreeBSD and a web version build from the same code and will follow in later releases.</p>
+
+    <div class="dl-box">
+      <div class="other-os" id="other-os"></div>
+      <div class="arch">
+        <label>Your processor:</label>
+        <div class="seg" role="group" aria-label="Processor type">
+          <button type="button" data-arch="x86_64">x86_64</button>
+          <button type="button" data-arch="aarch64">aarch64 (ARM)</button>
+          <button type="button" data-arch="riscv64">riscv64</button>
+        </div>
+      </div>
+      <p class="hint" id="arch-hint">Not sure? Run <code>uname -m</code> in a terminal. <code>x86_64</code> is almost every Intel or AMD PC; <code>aarch64</code> is ARM, such as a Raspberry Pi 4 or 5.</p>
+      <div class="formats" id="formats">
+        <noscript><p>See every file on the <a href="https://github.com/SourishManiyar/pidf/releases/latest">latest release</a>.</p></noscript>
+      </div>
+      <p class="note">Every file's checksum is in <a id="sums-link" href="https://github.com/SourishManiyar/pidf/releases/latest">SHA256SUMS</a>: download it next to your file and run <code>sha256sum --ignore-missing -c SHA256SUMS</code>. All files and release notes are on the <a id="rel-link" href="https://github.com/SourishManiyar/pidf/releases/latest">release page</a>.</p>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap two">
+    <div>
+      <div class="kicker">Automation</div>
+      <h2>Every feature, without the window</h2>
+      <p>Everything PiDF does is also available from <code>pidf-cli</code> and an opt-in <a href="https://modelcontextprotocol.io">MCP</a> server for AI agents, including the reading features: page layout, the section tree, statements and proofs, every reference with its target, and the bibliography.</p>
+      <p>The MCP server runs only when an agent starts it, talks over stdin and stdout, and opens no network port. With <code>--root</code>, every file it reads or writes stays inside that folder.</p>
+    </div>
+<pre>pidf-cli tools                       # every tool and its schema
+pidf-cli run doc_references doc=1    # call one tool
+pidf-cli text paper.pdf --page 3     # text in reading order
+pidf-cli mcp --root ~/papers         # serve the tools to an agent</pre>
+  </div>
+</section>
+
+<section>
+  <div class="wrap two">
+    <div>
+      <div class="kicker">Build from source</div>
+      <h2>On any platform</h2>
+      <p>PiDF needs Rust 1.95 or later, and builds on Linux, macOS, Windows and FreeBSD. See the <a href="https://github.com/SourishManiyar/pidf#building">build notes</a> for the optional fonts for CJK and other scripts.</p>
+    </div>
+<pre>git clone https://github.com/SourishManiyar/pidf
+cd pidf
+cargo xtask models
+cargo run --release -p pidf -- paper.pdf</pre>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>PiDF is free software, dual-licensed under MIT or Apache-2.0. It is a fork of <a href="https://github.com/storytold/pdfcraft">PdfCraft</a> and keeps its PDF engine and editing tools.</div>
+    <div>Icon and screenshots are original to the project and licensed like PiDF. This page uses your system's fonts and loads nothing from third parties; the download list asks GitHub for the latest release.</div>
+    <div><a href="https://github.com/SourishManiyar/pidf">Source</a> · <a href="https://github.com/SourishManiyar/pidf/releases">Releases</a> · <a href="https://github.com/SourishManiyar/pidf/issues">Report a bug</a> · <a href="https://github.com/SourishManiyar/pidf/blob/main/ATTRIBUTION.md">Attribution</a></div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var REPO = "SourishManiyar/pidf";
+  // Used until (or if) GitHub's API answers. Matches the files release.yml publishes.
+  var release = {
+    version: "0.1.0",
+    page: "https://github.com/" + REPO + "/releases/tag/v0.1.0",
+    files: {} // name -> {url, size}
+  };
+  var FORMATS = [
+    { key: "appimage", title: "AppImage", best: true, ext: ".AppImage", archs: ["x86_64", "aarch64"],
+      for: "Any distribution. Nothing to install: make it executable and run it.",
+      cmd: function (f) { return "chmod +x " + f + "\n./" + f; },
+      extra: "If it says FUSE is missing, install libfuse2 (libfuse2t64 on Ubuntu 24.04 and later), or run it with --appimage-extract-and-run." },
+    { key: "deb", title: ".deb", ext: ".deb", archs: ["x86_64", "aarch64", "riscv64"],
+      for: "Debian, Ubuntu, Linux Mint, Pop!_OS.",
+      cmd: function (f) { return "sudo apt install ./" + f; } },
+    { key: "rpm", title: ".rpm", ext: ".rpm", archs: ["x86_64", "aarch64", "riscv64"],
+      for: "Fedora, openSUSE, RHEL, AlmaLinux.",
+      cmd: function (f) { return "sudo dnf install ./" + f + "      # Fedora, RHEL\nsudo zypper install ./" + f + "   # openSUSE"; } },
+    { key: "arch", title: ".pkg.tar.zst", ext: ".pkg.tar.zst", archs: ["x86_64", "aarch64"],
+      for: "Arch Linux, Manjaro, EndeavourOS.",
+      cmd: function (f) { return "sudo pacman -U " + f; } },
+    { key: "flatpak", title: "Flatpak", ext: ".flatpak", archs: ["x86_64", "aarch64"],
+      for: "Any distribution with Flatpak. Uses the freedesktop 25.08 runtime from Flathub.",
+      cmd: function (f) { return "flatpak install --user ./" + f + "\nflatpak run io.github.sourishmaniyar.pidf"; } },
+    { key: "tar", title: ".tar.gz", ext: ".tar.gz", archs: ["x86_64", "aarch64", "riscv64"],
+      for: "Anything else: a plain archive. Unpack it anywhere and run bin/pidf.",
+      cmd: function (f) { var d = f.replace(/\.tar\.gz$/, ""); return "tar -xzf " + f + "\n./" + d + "/bin/pidf"; } },
+    { key: "cli", title: "Command-line tool only", cli: true, ext: ".tar.gz", archs: ["x86_64", "aarch64"],
+      for: "pidf-cli on its own, for servers and scripts. Every package above already includes it.",
+      cmd: function (f) { var d = f.replace(/\.tar\.gz$/, ""); return "tar -xzf " + f + "\n./" + d + "/bin/pidf-cli --help"; } }
+  ];
+
+  function fileName(fmt, arch) {
+    return (fmt.cli ? "pidf-cli-" : "pidf-") + release.version + "-linux-" + arch + fmt.ext;
+  }
+  function fileUrl(name) {
+    var f = release.files[name];
+    return f ? f.url : "https://github.com/" + REPO + "/releases/download/v" + release.version + "/" + name;
+  }
+  function size(name) {
+    var f = release.files[name];
+    return f ? Math.round(f.size / 1048576) + " MB" : "";
+  }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  var arch = "x86_64";
+  function render() {
+    document.querySelectorAll(".seg button").forEach(function (b) {
+      b.setAttribute("aria-pressed", b.dataset.arch === arch ? "true" : "false");
+    });
+    var box = document.getElementById("formats");
+    box.textContent = "";
+    FORMATS.forEach(function (fmt) {
+      var ok = fmt.archs.indexOf(arch) >= 0;
+      var name = fileName(fmt, arch);
+      var best = ok && fmt.best;
+      var row = el("div", "fmt" + (ok ? "" : " na") + (best ? " best" : ""));
+      var h = el("h3", null, fmt.title);
+      if (best) h.appendChild(el("small", null, "recommended if unsure"));
+      row.appendChild(h);
+      row.appendChild(el("div", "for", ok ? fmt.for : "Not built for " + arch + " yet."));
+      if (ok) {
+        var go = el("div", "go");
+        var a = el("a", "btn" + (row.classList.contains("best") ? " primary" : ""), "Download");
+        a.href = fileUrl(name);
+        go.appendChild(a);
+        var s = size(name);
+        if (s) go.appendChild(el("span", "size", s));
+        row.appendChild(go);
+        var d = el("details");
+        d.appendChild(el("summary", null, "How to install " + name));
+        d.appendChild(el("pre", null, fmt.cmd(name)));
+        if (fmt.extra) d.appendChild(el("div", "for", fmt.extra));
+        row.appendChild(d);
+      }
+      box.appendChild(row);
+    });
+    document.getElementById("dl-version").textContent = release.version;
+    document.getElementById("sums-link").href = fileUrl("SHA256SUMS");
+    document.getElementById("rel-link").href = release.page;
+    var best = box.querySelector(".fmt.best .btn");
+    var hero = document.getElementById("hero-dl");
+    if (best && isLinux) { hero.href = best.href; hero.textContent = "Download AppImage (" + arch + ")"; }
+    else { hero.href = "#download"; hero.textContent = "Download for Linux"; }
+    document.getElementById("hero-meta").textContent =
+      "Version " + release.version + " for Linux · MIT or Apache-2.0 · No account, no telemetry";
+  }
+
+  document.querySelectorAll(".seg button").forEach(function (b) {
+    b.addEventListener("click", function () { arch = b.dataset.arch; render(); });
+  });
+
+  // Best guess at the visitor's system. Browsers rarely report the processor, so x86_64 is the default.
+  var ua = navigator.userAgent || "";
+  var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+  var isLinux = /linux/i.test(platform + " " + ua) && !/android/i.test(ua);
+  if (/aarch64|arm64|armv8/i.test(ua + " " + platform)) arch = "aarch64";
+  else if (/riscv/i.test(ua + " " + platform)) arch = "riscv64";
+  if (!isLinux) {
+    var os = /mac/i.test(platform + ua) ? "macOS" : /win/i.test(platform + ua) ? "Windows" : /bsd/i.test(platform + ua) ? "FreeBSD" : /android|iphone|ipad/i.test(ua) ? "a phone or tablet" : null;
+    var box = document.getElementById("other-os");
+    box.style.display = "block";
+    box.innerHTML = (os ? "You seem to be on <strong>" + os + "</strong>. " : "") +
+      "This release has Linux packages only. You can <a href=\"https://github.com/" + REPO + "#building\">build PiDF from source</a> on macOS, Windows and FreeBSD, or download a Linux package below.";
+  }
+  if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+    navigator.userAgentData.getHighEntropyValues(["architecture"]).then(function (v) {
+      if (v.architecture === "arm") { arch = "aarch64"; render(); }
+    }).catch(function () {});
+  }
+  render();
+
+  // Pick up the newest published release, so this page never needs editing for a new version.
+  fetch("https://api.github.com/repos/" + REPO + "/releases/latest", { headers: { Accept: "application/vnd.github+json" } })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (rel) {
+      if (!rel || !rel.tag_name) return;
+      release.version = rel.tag_name.replace(/^v/, "");
+      release.page = rel.html_url;
+      release.files = {};
+      (rel.assets || []).forEach(function (a) { release.files[a.name] = { url: a.browser_download_url, size: a.size }; });
+      render();
+    })
+    .catch(function () {});
+})();
+</script>
+</body>
+</html>
