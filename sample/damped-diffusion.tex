@@ -1,0 +1,290 @@
+% PiDF sample paper. Original text, written for PiDF's screenshots and demos.
+% Built with pdflatex; uses only Computer Modern and AMS fonts (amsfonts, OFL-1.1).
+% No PDF outline (bookmarks=false), so PiDF's "Create table of contents" has work to do.
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=1.15in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[bookmarks=false,colorlinks=true,linkcolor={red!55!black},citecolor={green!35!black},urlcolor={blue!50!black},pdftitle={Exponential decay for damped diffusion on bounded domains},pdfauthor={A. Reader and B. Writer},pdfcreator={PiDF sample paper}]{hyperref}
+
+\numberwithin{equation}{section}
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{example}[theorem]{Example}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\dd}{\,\mathrm{d}}
+
+\title{Exponential decay for damped diffusion\\ on bounded domains}
+\author{A.~Reader \and B.~Writer}
+\date{A sample paper for PiDF}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study the damped diffusion equation $u_t - \Delta u + a(x)\,u = 0$ on a bounded Lipschitz domain with
+Dirichlet boundary conditions and a nonnegative damping coefficient $a$. We show that every weak solution
+decays exponentially in $L^2$, with a rate given by the first eigenvalue of a weighted operator, and that the
+rate is sharp. The proof combines an energy identity with a Poincar\'e inequality adapted to the damping, in
+the spirit of the classical regularity theory of De~Giorgi, Nash and Moser~\cite{degiorgi1957,nash1958,moser1960}.
+We close with numerical examples that compare the predicted and observed rates.
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+
+Let $\Omega\subset\R^n$ be a bounded domain with Lipschitz boundary and let $a\in L^\infty(\Omega)$ with
+$a\ge 0$. We consider the initial--boundary value problem
+\begin{equation}\label{eq:main}
+  \left\{\begin{aligned}
+    u_t - \Delta u + a(x)\,u &= 0 &&\text{in } \Omega\times(0,\infty),\\
+    u &= 0 &&\text{on } \partial\Omega\times(0,\infty),\\
+    u(\cdot,0) &= u_0 &&\text{in } \Omega,
+  \end{aligned}\right.
+\end{equation}
+with $u_0\in L^2(\Omega)$. Equations of this type describe heat flow with absorption, and they are the
+simplest model of a dissipative system whose decay is driven both by diffusion and by a potential.
+Existence and uniqueness of weak solutions of~\eqref{eq:main} are standard; see~\cite{evans2010,brezis2011}
+for the variational theory and~\cite{pazy1983} for the semigroup point of view.
+
+Our main result, Theorem~\ref{thm:decay}, gives the exact exponential rate. It depends on the quantity
+\begin{equation}\label{eq:lambda}
+  \lambda_a \;=\; \inf_{v\in H^1_0(\Omega)\setminus\{0\}}
+  \frac{\int_\Omega |\nabla v|^2 \dd x + \int_\Omega a\,v^2 \dd x}{\int_\Omega v^2 \dd x},
+\end{equation}
+the first eigenvalue of the operator $-\Delta + a$ with Dirichlet conditions.
+
+\begin{theorem}\label{thm:decay}
+Let $u$ be the weak solution of~\eqref{eq:main}. Then for all $t\ge 0$,
+\begin{equation}\label{eq:decay}
+  \norm{u(t)}_{L^2(\Omega)} \le e^{-\lambda_a t}\,\norm{u_0}_{L^2(\Omega)}.
+\end{equation}
+The rate $\lambda_a$ is sharp: equality holds in~\eqref{eq:decay} when $u_0$ is a first eigenfunction.
+\end{theorem}
+
+Theorem~\ref{thm:decay} is not new when $a$ is constant, where it follows from the decay of the heat
+semigroup~\cite{pazy1983,temam1997}. For variable damping the difficulty is that $a$ may vanish on a large
+set, so the potential alone gives no decay there. Lemma~\ref{lem:poincare} shows that diffusion compensates,
+and Section~\ref{sec:proof} turns this into the estimate~\eqref{eq:decay}.
+
+\paragraph{Organisation.} Section~\ref{sec:prelim} collects the functional setting and the weighted
+Poincar\'e inequality. Section~\ref{sec:proof} proves Theorem~\ref{thm:decay} and two corollaries.
+Section~\ref{sec:numerics} reports numerical experiments, and Section~\ref{sec:remarks} discusses
+extensions.
+
+\section{Preliminaries}\label{sec:prelim}
+
+\subsection{Function spaces}\label{sec:spaces}
+
+We write $\norm{\cdot}$ for the norm of $L^2(\Omega)$ and $(\cdot,\cdot)$ for its inner product. The space
+$H^1_0(\Omega)$ carries the norm $\norm{\nabla v}$, which is equivalent to the full $H^1$ norm by the
+classical Poincar\'e inequality~\cite[Section~5.6]{evans2010}:
+\begin{equation}\label{eq:poincare}
+  \norm{v} \le C_\Omega\, \norm{\nabla v}\qquad\text{for all } v\in H^1_0(\Omega).
+\end{equation}
+
+\begin{definition}\label{def:weak}
+A function $u\in L^2(0,T;H^1_0(\Omega))$ with $u_t\in L^2(0,T;H^{-1}(\Omega))$ is a \emph{weak solution}
+of~\eqref{eq:main} on $(0,T)$ if $u(0)=u_0$ and, for almost every $t\in(0,T)$,
+\begin{equation}\label{eq:weak}
+  \langle u_t, v\rangle + (\nabla u,\nabla v) + (a u, v) = 0 \qquad\text{for all } v\in H^1_0(\Omega).
+\end{equation}
+\end{definition}
+
+\begin{proposition}\label{prop:wellposed}
+For every $u_0\in L^2(\Omega)$ and $T>0$ there is exactly one weak solution of~\eqref{eq:main} on $(0,T)$,
+and $u\in C([0,T];L^2(\Omega))$.
+\end{proposition}
+
+\begin{proof}
+The bilinear form $B(u,v) = (\nabla u,\nabla v) + (au,v)$ is bounded and coercive on $H^1_0(\Omega)$ because
+$a\ge 0$, so the Lions theorem gives existence and uniqueness; see~\cite[Theorem~10.9]{brezis2011}. Continuity
+in time follows from the Lions--Magenes lemma.
+\end{proof}
+
+\subsection{A lower bound for the rate}\label{sec:weighted}
+
+The infimum~\eqref{eq:lambda} is attained, and it is positive even when $a$ vanishes on most of $\Omega$.
+
+\begin{lemma}\label{lem:poincare}
+The infimum in~\eqref{eq:lambda} is attained by a function $\varphi_1\in H^1_0(\Omega)$ with $\varphi_1>0$ in
+$\Omega$, and
+\begin{equation}\label{eq:lambda-bounds}
+  C_\Omega^{-2} \;\le\; \lambda_a \;\le\; C_\Omega^{-2} + \norm{a}_{L^\infty(\Omega)}.
+\end{equation}
+\end{lemma}
+
+\begin{proof}
+Take a minimising sequence normalised in $L^2$. It is bounded in $H^1_0(\Omega)$, so by the Rellich theorem a
+subsequence converges weakly in $H^1_0$ and strongly in $L^2$. Weak lower semicontinuity of the numerator
+gives a minimiser $\varphi_1$, and replacing $\varphi_1$ by $|\varphi_1|$ does not change the quotient, so we
+may take $\varphi_1\ge 0$; the strong maximum principle~\cite[Theorem~8.19]{gilbarg2001} gives $\varphi_1>0$.
+The lower bound in~\eqref{eq:lambda-bounds} is~\eqref{eq:poincare} together with $a\ge 0$, and the upper
+bound follows by testing~\eqref{eq:lambda} with the first Dirichlet eigenfunction of $-\Delta$.
+\end{proof}
+
+\begin{remark}\label{rem:vanishing}
+The lower bound in~\eqref{eq:lambda-bounds} does not involve $a$ at all. This is the precise sense in which
+diffusion compensates for damping that vanishes on part of the domain.
+\end{remark}
+
+\section{Proof of the main theorem}\label{sec:proof}
+
+\subsection{The energy identity}\label{sec:energy}
+
+Taking $v=u(t)$ in~\eqref{eq:weak}, which is allowed by Proposition~\ref{prop:wellposed}, gives the energy
+identity
+\begin{equation}\label{eq:energy}
+  \frac12\,\frac{\mathrm{d}}{\mathrm{d}t}\norm{u(t)}^2 + \norm{\nabla u(t)}^2 + \int_\Omega a\,u(t)^2 \dd x = 0 .
+\end{equation}
+
+\begin{lemma}\label{lem:gronwall}
+Let $E(t) = \norm{u(t)}^2$. Then $E'(t) \le -2\lambda_a E(t)$ for almost every $t>0$.
+\end{lemma}
+
+\begin{proof}
+By the definition~\eqref{eq:lambda} of $\lambda_a$, the last two terms of~\eqref{eq:energy} are at least
+$\lambda_a\norm{u(t)}^2$. Substituting this into~\eqref{eq:energy} gives the claim.
+\end{proof}
+
+\subsection{Proof of Theorem~\ref{thm:decay}}\label{sec:mainproof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:decay}]
+By Lemma~\ref{lem:gronwall} the function $t\mapsto e^{2\lambda_a t}E(t)$ is nonincreasing, so
+$E(t)\le e^{-2\lambda_a t}E(0)$, which is~\eqref{eq:decay}. For sharpness, let $u_0=\varphi_1$ from
+Lemma~\ref{lem:poincare}. Then $u(t) = e^{-\lambda_a t}\varphi_1$ solves~\eqref{eq:main}, and by uniqueness
+(Proposition~\ref{prop:wellposed}) it is the solution, so equality holds in~\eqref{eq:decay}.
+\end{proof}
+
+\begin{corollary}\label{cor:gradient}
+For all $t\ge 1$, $\norm{\nabla u(t)} \le \sqrt{\lambda_a + \norm{a}_{L^\infty}}\;e^{-\lambda_a (t-1)}\norm{u_0}$.
+\end{corollary}
+
+\begin{proof}
+Integrate~\eqref{eq:energy} over $(t-1,t)$, use that $\norm{\nabla u}^2+(au,u)$ is nonincreasing along the
+flow, and apply Theorem~\ref{thm:decay} at time $t-1$.
+\end{proof}
+
+\begin{corollary}\label{cor:constant}
+If $a\equiv a_0$ is constant, then $\lambda_a = \mu_1 + a_0$, where $\mu_1$ is the first Dirichlet eigenvalue of
+$-\Delta$, and~\eqref{eq:decay} reads $\norm{u(t)}\le e^{-(\mu_1+a_0)t}\norm{u_0}$.
+\end{corollary}
+
+\section{Numerical experiments}\label{sec:numerics}
+
+We solved~\eqref{eq:main} on the unit square with a finite-difference scheme ($h=1/128$, implicit Euler,
+$\Delta t = 10^{-3}$) for three damping profiles and measured the decay rate of $\norm{u(t)}$ on $t\in[1,3]$.
+Table~\ref{tab:rates} compares it with $\lambda_a$ for the same grid, computed by shift-and-invert iteration.
+The observed rates lie about one percent below $\lambda_a$. The gap is the time discretisation: implicit Euler
+damps the first mode by $(1+\Delta t\,\lambda_a)^{-1}$ per step, a rate of $\ln(1+\Delta t\,\lambda_a)/\Delta t$,
+which matches the observed rates to every digit shown. Figure~\ref{fig:decay} shows the predicted decay.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lccc}
+\toprule
+Damping $a(x,y)$ & $\lambda_a$ (predicted) & observed rate & relative error \\
+\midrule
+$0$ & $19.738$ & $19.546$ & $0.97\times10^{-2}$ \\
+$10\cdot\mathbf 1_{\{x>1/2\}}$ & $24.040$ & $23.756$ & $1.18\times10^{-2}$ \\
+$10\,x$ & $24.629$ & $24.330$ & $1.21\times10^{-2}$ \\
+\bottomrule
+\end{tabular}
+\caption{Predicted and observed decay rates on the unit square.}
+\label{tab:rates}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=3.2cm,y=0.42cm]
+  \draw[->] (0,0) -- (1.08,0) node[below] {$t$};
+  \draw[->] (0,0) -- (0,12.2) node[above] {$\log_{10}\norm{u(t)}^{-1}$};
+  \foreach \t in {0,0.25,0.5,0.75,1} \draw (\t,0) -- (\t,-0.2) node[below] {\small $\t$};
+  \foreach \y in {0,2,4,6,8,10,12} \draw (0,\y) -- (-0.02,\y) node[left] {\small $\y$};
+  \draw[thick,blue!60!black] plot[domain=0:1,samples=30] (\x,{19.738*\x/2.3026});
+  \draw[thick,red!70!black] plot[domain=0:1,samples=30] (\x,{24.040*\x/2.3026});
+  \draw[thick,green!45!black,dashed] plot[domain=0:1,samples=30] (\x,{24.629*\x/2.3026});
+  \node[right,blue!60!black] at (1,8.57) {\small $a=0$};
+  \node[right,red!70!black] at (1,9.9) {\small $a=10\cdot\mathbf 1_{\{x>1/2\}}$};
+  \node[right,green!45!black] at (1,11.4) {\small $a=10x$};
+\end{tikzpicture}
+\caption{Predicted decay of $\norm{u(t)}$ for the three damping profiles of Table~\ref{tab:rates}. Each line has slope
+$\lambda_a/\ln 10$, as predicted by~\eqref{eq:decay}.}
+\label{fig:decay}
+\end{figure}
+
+\begin{example}\label{ex:half}
+For $a = 10\cdot\mathbf 1_{\{x>1/2\}}$ the damping vanishes on half of the square, yet the rate increases by
+more than $4$ over the undamped case. Remark~\ref{rem:vanishing} explains why the rate cannot drop below
+$\mu_1 = 2\pi^2\approx 19.739$.
+\end{example}
+
+\section{Further remarks}\label{sec:remarks}
+
+\subsection{Unbounded damping}\label{sec:unbounded}
+
+The proof of Theorem~\ref{thm:decay} uses $a\in L^\infty$ only through Proposition~\ref{prop:wellposed}. For
+$a\in L^1_{\mathrm{loc}}(\Omega)$ with $a\ge 0$ one replaces $H^1_0(\Omega)$ by the form domain of $-\Delta+a$,
+and~\eqref{eq:decay} continues to hold with the same proof; compare the treatment of singular potentials
+in~\cite{temam1997}.
+
+\subsection{Nonlinear damping}\label{sec:nonlinear}
+
+For $u_t - \Delta u + f(u) = 0$ with $f(s)s \ge 0$ the energy identity~\eqref{eq:energy} still holds with
+$\int_\Omega f(u)u\dd x$ in place of $\int_\Omega au^2\dd x$, and Lemma~\ref{lem:gronwall} gives decay at
+rate at least $C_\Omega^{-2}$. The exact rate now depends on $u_0$, and the regularity theory
+of~\cite{degiorgi1957,nash1958,moser1960} is needed to control $f(u)$ pointwise.
+
+\subsection{Open questions}\label{sec:open}
+
+It would be interesting to know whether the rate $\lambda_a$ in Theorem~\ref{thm:decay} is also the rate of
+decay in $L^\infty$ for every $u_0\in L^1(\Omega)$; Corollary~\ref{cor:gradient} and the smoothing estimates
+of~\cite{evans2010,gilbarg2001} suggest so.
+
+\begin{thebibliography}{9}
+
+\bibitem{brezis2011}
+H.~Brezis, \emph{Functional Analysis, Sobolev Spaces and Partial Differential Equations}, Universitext,
+Springer, New York, 2011.
+
+\bibitem{degiorgi1957}
+E.~De~Giorgi, Sulla differenziabilit\`a e l'analiticit\`a delle estremali degli integrali multipli regolari,
+\emph{Mem.\ Accad.\ Sci.\ Torino} \textbf{3} (1957), 25--43.
+
+\bibitem{evans2010}
+L.~C. Evans, \emph{Partial Differential Equations}, 2nd ed., Graduate Studies in Mathematics~19, American
+Mathematical Society, Providence, RI, 2010.
+
+\bibitem{gilbarg2001}
+D.~Gilbarg and N.~S. Trudinger, \emph{Elliptic Partial Differential Equations of Second Order}, Classics in
+Mathematics, Springer, Berlin, 2001.
+
+\bibitem{moser1960}
+J.~Moser, A new proof of De Giorgi's theorem concerning the regularity problem for elliptic differential
+equations, \emph{Comm.\ Pure Appl.\ Math.} \textbf{13} (1960), 457--468.
+
+\bibitem{nash1958}
+J.~Nash, Continuity of solutions of parabolic and elliptic equations, \emph{Amer.\ J. Math.} \textbf{80}
+(1958), 931--954.
+
+\bibitem{pazy1983}
+A.~Pazy, \emph{Semigroups of Linear Operators and Applications to Partial Differential Equations}, Applied
+Mathematical Sciences~44, Springer, New York, 1983.
+
+\bibitem{temam1997}
+R.~Temam, \emph{Infinite-Dimensional Dynamical Systems in Mechanics and Physics}, 2nd ed., Applied
+Mathematical Sciences~68, Springer, New York, 1997.
+
+\end{thebibliography}
+\end{document}

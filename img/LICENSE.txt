@@ -1,12 +1,12 @@
-PiDF app icon (pidf.svg, pidf-small.svg and every file derived from them in this
-directory: pidf-1024.png, pidf.icns, pidf.ico, hicolor/).
+PiDF app icon (pidf.svg, pidf-512.png, apple-touch-icon.png, favicon-32.png) and the
+screenshots in this folder.
 
-Original artwork made for this project by the project owner, drawn as a raster image and
-vectorised for PiDF (no third-party material). Licensed like the rest of PiDF, under either of
+The icon is the project owner's original design, an open book with the letter pi on a
+navy tile, vectorised for PiDF. The screenshots show PiDF 0.1.0 with the sample paper in
+../sample, which is original text set in Computer Modern and AMS fonts (amsfonts, OFL-1.1).
+Licensed like the rest of PiDF, under either of
 
   * Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
   * MIT license (https://opensource.org/licenses/MIT)
 
 at your option.
-
-Regenerate the derived files with packaging/icons.sh.
