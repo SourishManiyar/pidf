@@ -48,16 +48,13 @@ fn tools_panel_side_preference_moves_and_persists() {
     let mut h = harness(|_| {});
     h.state_mut().dialog = Some(Dialog::Preferences);
     h.run_steps(3);
-    h.get_by_label("Tools panel side");
-    h.get_by_label("Right").click();
-    h.run_steps(3);
+    support::choose(&mut h, "Tools panel side", "Right");
     assert!(h.state().side_panels.tools_on_right());
     let saved = h.state().persist();
     let mut restored = PiDFApp::new();
     restored.restore(&saved);
     assert!(restored.side_panels.tools_on_right());
-    h.get_by_label("Left").click();
-    h.run_steps(3);
+    support::choose(&mut h, "Tools panel side", "Left");
     assert!(!h.state().side_panels.tools_on_right());
 }
 
@@ -119,7 +116,11 @@ fn home_removes_one_recent_file_or_clears_them_all() {
 
 #[test]
 fn opening_a_pdf_shows_comments_and_bookmarks() {
-    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    let mut h = harness(|app| {
+        // In the workspace with the tools (PDFs open in Read).
+        app.set_option("mode", "all").unwrap();
+        app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens");
+    });
     // Documents with comments open on the Comments panel, like Acrobat.
     h.get_by_label_contains("Check the numbers");
     h.get_by_label("Bookmarks").click();
@@ -133,7 +134,11 @@ fn opening_a_pdf_shows_comments_and_bookmarks() {
 #[test]
 fn closed_side_panes_stay_closed_after_a_restart_and_opening_a_pdf() {
     use pidf_ui_egui::RightPanel;
-    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    let mut h = harness(|app| {
+        // In the workspace with the tools (PDFs open in Read).
+        app.set_option("mode", "all").unwrap();
+        app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens");
+    });
     assert_eq!(h.state().right, Some(RightPanel::Comments));
     assert!(h.state().left_open);
     h.state_mut().choose_right_panel(None);
@@ -160,7 +165,11 @@ fn closed_side_panes_stay_closed_after_a_restart_and_opening_a_pdf() {
 fn closed_right_panel_stays_closed_for_a_document_asking_for_its_outline() {
     use pidf_ui_egui::RightPanel;
     let pdf = || String::from_utf8(FIXTURE.to_vec()).unwrap().replace("/Outlines 6 0 R", "/Outlines 6 0 R /PageMode /UseOutlines").into_bytes();
-    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    let mut h = harness(|app| {
+        // In the workspace with the tools (PDFs open in Read).
+        app.set_option("mode", "all").unwrap();
+        app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens");
+    });
     assert_eq!(h.state().right, Some(RightPanel::Comments));
     h.state_mut().choose_right_panel(None);
     h.state_mut().open_bytes("outline.pdf", None, pdf()).unwrap();
@@ -190,21 +199,18 @@ fn navigation_rail_toggles_between_right_and_left_and_persists() {
     assert_eq!(h2.state().side_panels.rail_side, pidf_ui_egui::side_panels::ToolsSide::Left);
     h2.state_mut().dialog = Some(Dialog::Preferences);
     h2.run_steps(3);
-    h2.get_by_label("Navigation rail side: Right").click();
-    h2.run_steps(3);
+    support::choose(&mut h2, "Navigation rail side", "Right");
     assert_eq!(h2.state().side_panels.rail_side, pidf_ui_egui::side_panels::ToolsSide::Right);
-    h2.get_by_label("Navigation rail side: Left").click();
-    h2.run_steps(3);
+    support::choose(&mut h2, "Navigation rail side", "Left");
     assert_eq!(h2.state().side_panels.rail_side, pidf_ui_egui::side_panels::ToolsSide::Left);
 }
 
 /// Read mode hides the tools, not the navigation panes: the rail's Bookmarks button opens the
-/// bookmarks when Read is the default workspace (#932), and the left tool pane stays hidden.
+/// bookmarks in a PDF that opened in Read (#932), and the left tool pane stays hidden.
 #[test]
 fn read_mode_rail_buttons_open_their_panels() {
     use pidf_ui_egui::{Mode, RightPanel};
     let mut h = harness(|app| {
-        app.default_mode = Mode::Read;
         app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens");
     });
     assert_eq!(h.state().mode, Mode::Read);
@@ -230,20 +236,82 @@ fn read_mode_rail_buttons_open_their_panels() {
     h.get_by_label("Alpha section");
 }
 
-/// The mode bar has Edit, Convert and E-Sign, with no All tools or Read tab: with no workspace
-/// chosen the viewer just shows the document. Read mode is still a View command.
+/// The top bar has no workspace tabs (Edit, Convert, E-Sign) and no Read or All tools tab: the
+/// workspaces are in the Edit and Sign menus, and Read mode is a View command.
 #[test]
-fn the_mode_bar_has_no_read_tab() {
+fn the_top_bar_has_no_workspace_tabs() {
     use pidf_ui_egui::Mode;
     let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
-    for label in ["Edit", "Convert", "E-Sign"] {
-        assert!(h.query_all_by_label(label).next().is_some(), "the {label} tab is there");
+    for label in ["Edit", "Convert", "E-Sign", "Read", "All tools"] {
+        assert!(h.query_by(|n| n.role() != egui::accesskit::Role::MenuItem && n.label().as_deref() == Some(label)).is_none(), "no {label} tab");
     }
-    assert!(h.query_all_by_label("Read").next().is_none(), "no Read tab");
-    assert!(h.query_all_by_label("All tools").next().is_none(), "no All tools tab");
+    // Edit ▸ Edit a PDF and Edit ▸ Convert are where Edit and Convert went; Sign ▸ Fill & Sign
+    // opens with the E-Sign panel.
+    support::menu_row(&h, "Edit").click();
+    h.run_steps(3);
+    support::menu_row(&h, "Edit a PDF");
+    support::menu_row(&h, "Convert").click();
+    h.run_steps(3);
+    for item in [
+        "Export a PDF",
+        "Export to Word…",
+        "Export to PowerPoint…",
+        "Export to image…",
+        "Export all images…",
+        "Export to HTML…",
+        "Export to RTF…",
+        "Export to text…",
+    ] {
+        support::menu_row(&h, item);
+    }
+    support::menu_row(&h, "Export a PDF").click();
+    h.run_steps(3);
+    assert_eq!(h.state().mode, Mode::Convert);
+    assert_eq!(h.state().left, pidf_ui_egui::LeftPanel::Tool("export"));
+    support::run_menu(&mut h, "sign.workspace");
+    assert_eq!(h.state().mode, Mode::Sign);
+    assert_eq!(h.state().left, pidf_ui_egui::LeftPanel::Tool("fill_sign"));
     h.state_mut().run_command("view.read_mode");
     h.run_steps(2);
     assert_eq!(h.state().mode, Mode::Read);
+}
+
+/// The navigation rail keeps the panels a reader goes back to: Comments, Bookmarks, Page
+/// thumbnails and Tags. Form fields, Layers, Attachments and Signatures open from View ▸ Side
+/// panels without a rail button appearing for them, and no rail button carries a "has comments"
+/// or "has bookmarks" dot, though this fixture has both.
+#[test]
+fn the_rail_keeps_four_panels_and_no_markers() {
+    use egui::accesskit::Role;
+    use pidf_ui_egui::RightPanel;
+    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    let rail = |h: &Harness<'static, PiDFApp>| -> Vec<String> {
+        let mut labels: Vec<String> = h
+            .query_all_by(|n| matches!(n.role(), Role::Button | Role::Tab))
+            .filter(|n| n.rect().left() >= 1400.0 - 50.0 && n.rect().top() > 120.0)
+            .filter_map(|n| n.accesskit_node().label())
+            .filter(|l| !l.starts_with("Dock navigation rail"))
+            .collect();
+        labels.sort();
+        labels
+    };
+    let expected = ["Bookmarks", "Comments", "Page thumbnails", "Tags"];
+    assert_eq!(rail(&h), expected);
+    assert!(h.state().session.get(h.state().views[0].id).is_some_and(|d| !d.info.outline.is_empty() && !d.info.annotations.is_empty()));
+    let marked = h.query_all_by(|n| n.description().is_some_and(|d| d.starts_with("Has ") || d == "Signed")).count();
+    assert_eq!(marked, 0, "no rail marker");
+    for (name, panel) in [
+        ("fields", RightPanel::Fields),
+        ("layers", RightPanel::Layers),
+        ("attachments", RightPanel::Attachments),
+        ("signatures", RightPanel::Signatures),
+    ] {
+        let ctx = h.ctx.clone();
+        h.state_mut().run_menu_command(&ctx, &craft_menu::CommandRef::with_params("view.panel", serde_json::json!({ "panel": name })));
+        h.run_steps(3);
+        assert_eq!(h.state().right, Some(panel), "View ▸ Side panels opens {name}");
+        assert_eq!(rail(&h), expected, "{name} adds no rail button");
+    }
 }
 
 /// A document that asks to open in Full Screen mode (`/PageMode /FullScreen`) is asked about
@@ -279,7 +347,11 @@ fn a_document_asking_for_full_screen_is_asked_about_first() {
 #[test]
 fn read_mode_closes_the_panes_and_leaving_it_brings_them_back() {
     use pidf_ui_egui::{Mode, RightPanel};
-    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    let mut h = harness(|app| {
+        // In the workspace with the tools (PDFs open in Read).
+        app.set_option("mode", "all").unwrap();
+        app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens");
+    });
     assert_eq!(h.state().right, Some(RightPanel::Comments));
     h.state_mut().run_command("view.read_mode");
     h.run_steps(3);
@@ -304,7 +376,11 @@ fn read_mode_closes_the_panes_and_leaving_it_brings_them_back() {
 #[test]
 fn read_mode_hides_the_quick_toolbar() {
     use pidf_ui_egui::{Mode, QuickTool};
-    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    let mut h = harness(|app| {
+        // In the workspace with the tools (PDFs open in Read).
+        app.set_option("mode", "all").unwrap();
+        app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens");
+    });
     h.get_by_label("Hand (H)").click();
     h.run_steps(2);
     assert_eq!(h.state().quick_tool, QuickTool::Hand);
@@ -319,17 +395,17 @@ fn read_mode_hides_the_quick_toolbar() {
 }
 
 /// The Edit a PDF tool (View ▸ Tools, the command search, Home) turns on Edit text & images at
-/// once, as the Edit tab does, so the page is editable without clicking Edit again. Another tool
-/// from there puts editing down.
+/// once, as the Edit workspace does, so the page is editable without clicking Edit again. Another
+/// tool from there puts editing down. Chosen in Read, where PDFs open, it brings the tools back.
 #[test]
 fn edit_a_pdf_from_the_tools_turns_on_editing() {
     use pidf_ui_egui::{Mode, QuickTool};
     let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
-    assert_eq!(h.state().mode, Mode::AllTools);
+    assert_eq!(h.state().mode, Mode::Read);
     assert_eq!(h.state().quick_tool, QuickTool::Select);
     h.state_mut().set_option("tool", "edit").unwrap();
     h.run_steps(3);
-    assert_eq!(h.state().mode, Mode::AllTools, "no workspace is chosen by the tool");
+    assert_eq!(h.state().mode, Mode::AllTools, "the tool leaves Read; no workspace is chosen by it");
     assert_eq!(h.state().quick_tool, QuickTool::EditText, "Edit text & images is on at once");
     h.state_mut().set_option("tool", "organize").unwrap();
     h.run_steps(3);
@@ -342,28 +418,66 @@ fn edit_a_pdf_from_the_tools_turns_on_editing() {
     h.state_mut().set_option("tool", "organize").unwrap();
     h.run_steps(3);
     assert_eq!(h.state().quick_tool, QuickTool::EditText);
-    // Read mode hides the quick toolbar and keeps the tools down, so the control channel's
-    // `tool edit` there leaves editing off (review on #4605).
+    // From Read again.
     h.state_mut().run_command("view.read_mode");
     h.run_steps(2);
     assert_eq!(h.state().mode, Mode::Read);
     h.state_mut().set_option("tool", "edit").unwrap();
     h.run_steps(2);
-    assert_eq!(h.state().quick_tool, QuickTool::Select, "no editing tool in Read mode");
+    assert_eq!((h.state().mode, h.state().quick_tool), (Mode::AllTools, QuickTool::EditText));
 }
 
-/// Opening a document with Read as the default mode puts down the tool in use, as entering Read
-/// mode from the mode bar does: the hidden toolbar would leave no way to see or change it.
+/// PDFs open in Read: the page, the tab strip, the menus and the rail, no quick toolbar and no
+/// Tools pane, whatever workspace was in use. A tool chosen there (a Sign menu tool, View ▸ Tools,
+/// Edit ▸ Edit a PDF) brings the tools back with it.
+#[test]
+fn pdfs_open_in_read_and_a_chosen_tool_brings_the_tools_back() {
+    use pidf_ui_egui::{LeftPanel, Mode, QuickTool};
+    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    assert_eq!(h.state().mode, Mode::Read);
+    assert!(h.query_by_label("Select (V)").is_none(), "no quick toolbar in Read");
+    // Sign ▸ Fill & Sign ▸ Add text: the quick toolbar is back, with the tool in it.
+    support::run_menu(&mut h, "sign.fill.text");
+    assert_eq!(h.state().mode, Mode::AllTools);
+    assert!(matches!(h.state().quick_tool, QuickTool::Fill(_)));
+    h.get_by_label("Select (V)");
+    // View ▸ Tools ▸ Export a PDF, from Read: its panel shows.
+    h.state_mut().run_command("view.read_mode");
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    h.state_mut().run_menu_command(&ctx, &craft_menu::CommandRef::with_params("view.tool", serde_json::json!({ "tool": "export" })));
+    h.run_steps(3);
+    assert_eq!((h.state().mode, h.state().left), (Mode::AllTools, LeftPanel::Tool("export")));
+    h.get_by_label("Export a PDF");
+    // A tool whose command opens its panel itself (the Measure tool), from Read.
+    h.state_mut().run_command("view.read_mode");
+    h.run_steps(2);
+    assert!(h.state_mut().execute("measure.scale"));
+    h.run_steps(3);
+    assert_eq!((h.state().mode, h.state().left), (Mode::AllTools, LeftPanel::Tool("measure")));
+    // Edit ▸ Edit a PDF, from Read.
+    h.state_mut().run_command("view.read_mode");
+    h.run_steps(2);
+    support::run_menu(&mut h, "edit.workspace");
+    assert_eq!((h.state().mode, h.state().quick_tool), (Mode::Edit, QuickTool::EditText));
+    // Another PDF opens in Read again, its tool panel kept for when the tools come back.
+    h.state_mut().open_bytes("second.pdf", None, FIXTURE.to_vec()).unwrap();
+    h.run_steps(2);
+    assert_eq!((h.state().mode, h.state().quick_tool), (Mode::Read, QuickTool::Select));
+    assert!(h.query_by_label("Select (V)").is_none());
+}
+
+/// Opening a document puts down the tool in use: Read has no toolbar to show or change it.
 #[test]
 fn opening_into_read_mode_puts_the_tool_down() {
     use pidf_ui_egui::{Mode, QuickTool};
     let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
-    assert_eq!(h.state().mode, Mode::AllTools);
+    h.state_mut().set_option("tool", "export").unwrap();
     h.state_mut().set_option("quick", "hand").unwrap();
-    h.state_mut().set_option("default-mode", "read").unwrap();
+    assert_eq!(h.state().mode, Mode::AllTools);
     h.state_mut().open_bytes("again.pdf", None, FIXTURE.to_vec()).unwrap();
     h.run_steps(3);
-    assert_eq!(h.state().mode, Mode::Read, "the new document opens in the default mode");
+    assert_eq!(h.state().mode, Mode::Read, "the new document opens in Read");
     assert_eq!(h.state().quick_tool, QuickTool::Select, "no tool stays active behind the hidden toolbar");
 }
 
@@ -372,7 +486,11 @@ fn opening_into_read_mode_puts_the_tool_down() {
 #[test]
 fn a_pane_closed_in_read_mode_stays_closed_when_leaving_it() {
     use pidf_ui_egui::{Mode, RightPanel};
-    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    let mut h = harness(|app| {
+        // In the workspace with the tools (PDFs open in Read).
+        app.set_option("mode", "all").unwrap();
+        app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens");
+    });
     assert_eq!(h.state().right, Some(RightPanel::Comments));
     h.state_mut().run_command("view.read_mode");
     h.run_steps(3);
@@ -512,6 +630,40 @@ fn overflowing_tabs_can_be_reached_by_scrolling() {
 fn enabled(h: &Harness<'static, PiDFApp>, label: &str) -> Option<bool> {
     h.query_by_label(label)?;
     Some(h.query_by(|n| n.label().as_deref() == Some(label) && n.is_disabled()).is_none())
+}
+
+/// Every tab has the default width whatever its file name, while the strip has room: a short
+/// name doesn't make a small tab, and a long one ends in "…" instead of widening it.
+#[test]
+fn tabs_have_the_default_width_whatever_the_name() {
+    let long = "Statement for the office records, scanned twice.pdf";
+    let h = harness(move |app| {
+        app.open_bytes("a.pdf", None, FIXTURE.to_vec()).unwrap();
+        app.open_bytes(long, None, FIXTURE.to_vec()).unwrap();
+    });
+    let tab = |label: &str| h.get_by(|n| n.role() == egui::accesskit::Role::Tab && n.label().as_deref() == Some(label)).rect();
+    for name in ["a.pdf", long] {
+        let r = tab(name);
+        assert!((r.width() - pidf_ui_egui::TAB_DEFAULT_WIDTH).abs() < 0.5, "{name}: {r:?}");
+    }
+}
+
+/// The page bar has a search button: it opens the find bar with the keyboard in its field, and
+/// shows as on while the bar is open.
+#[test]
+fn the_page_bar_search_button_opens_find() {
+    let mut h = harness(|app| {
+        app.open_bytes("find.pdf", None, FIXTURE.to_vec()).unwrap();
+    });
+    assert!(h.state().views[0].find.is_none());
+    h.get_by_label("Search the document").click();
+    h.run_steps(4);
+    assert!(h.state().views[0].find.is_some(), "the find bar opens");
+    assert!(h.get_by_label("Find text").is_focused(), "and its field has the keyboard");
+    assert!(
+        h.get_by_label("Search the document").accesskit_node().toggled() == Some(egui::accesskit::Toggled::True),
+        "the button shows the bar is open"
+    );
 }
 
 #[test]
@@ -1213,46 +1365,43 @@ fn an_open_finishing_after_combine_keeps_the_combine_tab() {
     assert!(!h.state().combine_showing() && h.state().active == Some(1), "a later Open shows its document");
 }
 
+/// Settings saved when Preferences had Default workspace mode still load; the setting is ignored
+/// and not saved again, PDFs open in Read, and neither Preferences nor the control channel offer it.
 #[test]
-fn default_workspace_mode_persists_and_tolerates_invalid_settings() {
+fn a_saved_default_workspace_is_ignored() {
     use pidf_ui_egui::Mode;
-    for mode in [Mode::AllTools, Mode::Read, Mode::Edit, Mode::Convert, Mode::Sign] {
-        let mut app = PiDFApp::new();
-        app.set_option("language", "en").unwrap();
-        app.default_mode = mode;
-        app.set_option("mode", "sign").unwrap();
-        let mut restored = PiDFApp::new();
-        restored.set_option("language", "en").unwrap();
-        restored.restore(&app.persist());
-        assert_eq!(restored.default_mode, mode);
-        restored.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).unwrap();
-        assert_eq!(restored.mode, mode, "session override must not be persisted");
-    }
-    for json in ["{}", "{not json", r#"{"default_mode": null}"#, r#"{"default_mode": 5}"#, r#"{"default_mode": "unknown"}"#] {
+    for json in [r#"{"default_mode": "edit", "text_size": 110}"#, r#"{"default_mode": 5}"#, r#"{"default_mode": null}"#, "{not json", "{}"] {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
         app.restore(json);
-        assert_eq!(app.default_mode, Mode::AllTools);
         app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).unwrap();
-        assert_eq!(app.mode, Mode::AllTools);
+        assert_eq!(app.mode, Mode::Read, "{json}");
+        assert!(!app.persist().contains("default_mode"), "not written again");
     }
+    let mut app = PiDFApp::new();
+    app.restore(r#"{"default_mode": "edit", "text_size": 110}"#);
+    assert_eq!(app.text_size, 110, "the rest of the file loads");
+    let refused = app.set_option("default-mode", "edit");
+    assert!(refused.is_err(), "the control channel no longer takes it");
+    let mut h = harness(|app| app.set_option("dialog", "preferences").unwrap());
+    support::preferences_tab(&mut h, "Documents and view");
+    assert!(h.query_by_label("Default workspace mode").is_none());
 }
 
+/// PDFs open in Read whatever workspace was in use, and a document's own Initial View still
+/// applies (its layout and its outline panel).
 #[test]
-fn newly_opened_pdfs_use_the_default_workspace() {
+fn newly_opened_pdfs_open_in_read() {
     use pidf_ui_egui::{LeftPanel, Mode};
     let mut app = PiDFApp::new();
     app.set_option("language", "en").unwrap();
-    app.restore(r#"{"default_mode": "edit"}"#);
     app.open_bytes("first.pdf", None, FIXTURE.to_vec()).unwrap();
-    assert_eq!(app.mode, Mode::Edit);
-    assert_eq!(app.left, LeftPanel::Tool("edit"));
-    app.default_mode = Mode::Read;
-    assert_eq!(app.mode, Mode::Edit, "changing the preference affects future opens");
+    assert_eq!(app.mode, Mode::Read);
+    app.set_option("tool", "edit").unwrap();
+    assert_eq!(app.mode, Mode::AllTools);
     app.open_bytes("second.pdf", None, FIXTURE.to_vec()).unwrap();
     assert_eq!(app.mode, Mode::Read);
-    // PDF Initial View is independent of the workspace preference (with the document's own
-    // layout let in: Always use my default zoom and page layout is on by default).
+    assert_eq!(app.left, LeftPanel::Tool("edit"), "the tool panel waits for the tools to come back");
     app.always_default_view = false;
     let pdf =
         String::from_utf8(FIXTURE.to_vec()).unwrap().replace("/Outlines 6 0 R", "/Outlines 6 0 R /PageLayout /TwoColumnLeft /PageMode /UseOutlines");
@@ -1263,13 +1412,12 @@ fn newly_opened_pdfs_use_the_default_workspace() {
 }
 
 #[test]
-fn explicit_mode_overrides_default_before_and_after_open() {
+fn explicit_mode_overrides_read_before_and_after_open() {
     use pidf_ui_egui::Mode;
     for before in [false, true] {
         for (value, mode) in [("all", Mode::AllTools), ("read", Mode::Read), ("edit", Mode::Edit), ("convert", Mode::Convert), ("sign", Mode::Sign)] {
             let mut app = PiDFApp::new();
             app.set_option("language", "en").unwrap();
-            app.default_mode = Mode::Read;
             if before {
                 app.set_option("mode", value).unwrap();
             }
@@ -1279,30 +1427,10 @@ fn explicit_mode_overrides_default_before_and_after_open() {
                 app.set_option("mode", value).unwrap();
             }
             assert_eq!(app.mode, mode);
-            app.set_option("default-mode", "edit").unwrap();
             app.open_bytes("second.pdf", None, FIXTURE.to_vec()).unwrap();
-            assert_eq!(app.mode, mode);
-            assert_eq!(app.default_mode, Mode::Edit);
+            assert_eq!(app.mode, mode, "the session's mode holds for later PDFs");
         }
     }
-}
-
-#[test]
-fn preferences_selects_default_workspace_for_next_open() {
-    use egui::accesskit::Role;
-    use pidf_ui_egui::Mode;
-    let mut h = harness(|app| app.set_option("dialog", "preferences").unwrap());
-    h.get_by_label("Default workspace mode");
-    h.get_by_role_and_label(Role::RadioButton, "Read").scroll_to_me();
-    h.run_steps(4);
-    h.get_by_role_and_label(Role::RadioButton, "Read").click();
-    h.run_steps(2);
-    assert_eq!(h.state().default_mode, Mode::Read);
-    assert_eq!(h.state().mode, Mode::AllTools);
-    h.get_by_label("OK").click();
-    h.run_steps(2);
-    h.state_mut().open_bytes("fixture.pdf", None, FIXTURE.to_vec()).unwrap();
-    assert_eq!(h.state().mode, Mode::Read);
 }
 
 /// GNOME on Wayland: the tab strip carries the window buttons until Preferences ▸ Use system title
@@ -1355,7 +1483,6 @@ fn use_system_title_bar_swaps_the_header_bar_for_the_window_frame() {
 /// Off. The choice is saved, and settings holding anything else leave it alone.
 #[test]
 fn preferences_choose_animation_effects_and_the_choice_is_saved() {
-    use egui::accesskit::Role;
     use pidf_ui_egui::motion::AnimationEffects;
     let mut h = harness(|app| app.set_option("dialog", "preferences").unwrap());
     assert_eq!(h.state().animation_effects, AnimationEffects::System);
@@ -1366,10 +1493,7 @@ fn preferences_choose_animation_effects_and_the_choice_is_saved() {
         ("Use system setting", AnimationEffects::System),
         ("Off", AnimationEffects::Off),
     ] {
-        h.get_by_role_and_label(Role::RadioButton, label).scroll_to_me();
-        h.run_steps(4);
-        h.get_by_role_and_label(Role::RadioButton, label).click();
-        h.run_steps(2);
+        support::choose(&mut h, "Animation effects", label);
         assert_eq!(h.state().animation_effects, choice, "{label}");
     }
     let saved = h.state().persist();
@@ -1405,21 +1529,21 @@ fn explicit_mode_preserves_independent_tool_and_panel_options() {
 #[test]
 fn opening_a_pdf_keeps_a_closed_left_panel_and_the_chosen_tool() {
     use pidf_ui_egui::{LeftPanel, Mode};
-    // `--left closed` without `--mode`, default workspace Edit: the panel stays closed.
+    // `--left closed` with `--mode edit`: the panel stays closed.
     let mut app = PiDFApp::new();
     app.set_option("language", "en").unwrap();
-    app.default_mode = Mode::Edit;
+    app.set_option("mode", "edit").unwrap();
     app.set_option("left", "closed").unwrap();
     app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).unwrap();
     assert_eq!(app.mode, Mode::Edit);
     assert!(!app.left_open);
-    // Default All Tools: opening another PDF leaves the tool panel the user picked.
+    // Opening another PDF keeps the tool panel the user picked, for when the tools come back.
     let mut app = PiDFApp::new();
     app.set_option("language", "en").unwrap();
     app.set_option("tool", "export").unwrap();
     app.open_bytes("first.pdf", None, FIXTURE.to_vec()).unwrap();
     app.open_bytes("second.pdf", None, FIXTURE.to_vec()).unwrap();
-    assert_eq!(app.mode, Mode::AllTools);
+    assert_eq!(app.mode, Mode::Read);
     assert_eq!(app.left, LeftPanel::Tool("export"));
 }
 
@@ -1717,29 +1841,57 @@ fn the_combine_tab_does_not_move_and_documents_stay_in_order() {
     assert_eq!(h.state().views.iter().map(|view| view.id).collect::<Vec<_>>(), ids);
 }
 
-/// The Edit tab turns on Edit text & images at once, as Acrobat does, so every paragraph and image
-/// is boxed and editable with one click; another tab puts the tool down again.
+/// Edit ▸ Edit a PDF turns on Edit text & images at once, as Acrobat does, so every paragraph and
+/// image is boxed and editable with one click; choosing it again puts the tool down again.
 #[test]
-fn the_edit_tab_turns_on_edit_text_and_images() {
+fn edit_a_pdf_turns_on_edit_text_and_images() {
     use pidf_ui_egui::{Mode, QuickTool};
     let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
     assert_eq!(h.state().quick_tool, QuickTool::Select);
-    support::outside_menus(&h, "Edit").click();
-    h.run_steps(3);
+    support::run_menu(&mut h, "edit.workspace");
     assert_eq!(h.state().mode, Mode::Edit);
     assert_eq!(h.state().quick_tool, QuickTool::EditText);
-    // A click on the chosen tab puts the workspace away.
-    support::outside_menus(&h, "Edit").click();
-    h.run_steps(3);
+    // Chosen again, the workspace is put away.
+    support::run_menu(&mut h, "edit.workspace");
     assert_eq!(h.state().mode, Mode::AllTools);
     assert_eq!(h.state().quick_tool, QuickTool::Select);
-    // Another tool picked inside Edit is not taken away by leaving it.
-    support::outside_menus(&h, "Edit").click();
-    h.run_steps(3);
+    // Another tool picked inside Edit is not taken away by leaving it for Convert.
+    support::run_menu(&mut h, "edit.workspace");
     h.state_mut().quick_tool = QuickTool::Hand;
-    h.get_by_label("Convert").click();
-    h.run_steps(3);
+    support::run_menu(&mut h, "edit.convert.workspace");
+    assert_eq!(h.state().mode, Mode::Convert);
     assert_eq!(h.state().quick_tool, QuickTool::Hand);
+}
+
+/// pidf1/pidf2: the Edit panel opened from the Edit menu and closed again leaves no quick-tool
+/// button lit. Closing the panel used to hide the pane only, so the Edit workspace stayed on and
+/// Edit text & images stayed selected in the quick toolbar with no panel open.
+#[test]
+fn closing_the_edit_panel_leaves_no_quick_tool_selected() {
+    use egui::accesskit::Role;
+    use pidf_ui_egui::{LeftPanel, Mode, QuickTool};
+    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    // Opened from the real menu bar: Edit, then Edit a PDF.
+    support::menu_row(&h, "Edit").click();
+    h.run_steps(3);
+    support::menu_row(&h, "Edit a PDF").click();
+    h.run_steps(3);
+    assert_eq!(h.state().left, LeftPanel::Tool("edit"));
+    let lit = |h: &Harness<'static, PiDFApp>| {
+        h.query_all_by_role_and_label(Role::Button, "Edit text & images")
+            .any(|n| n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True) || n.accesskit_node().is_selected() == Some(true))
+    };
+    assert!(lit(&h), "the quick tool is on while the Edit panel is open");
+    h.get_by_label("Close panel").click();
+    h.run_steps(3);
+    assert!(!lit(&h), "no quick-tool button stays selected once the panel is closed");
+    assert_ne!(h.state().quick_tool, QuickTool::EditText);
+    assert_eq!(h.state().mode, Mode::AllTools);
+    // The same through View ▸ Tools pane.
+    support::run_menu(&mut h, "edit.workspace");
+    assert!(lit(&h));
+    support::run_menu(&mut h, "view.tools_pane");
+    assert!(!lit(&h), "hiding the pane from the View menu leaves the workspace too");
 }
 
 /// Organize pages in the Edit panel opens the Organize workspace: its own panel and the page grid,
@@ -1748,8 +1900,7 @@ fn the_edit_tab_turns_on_edit_text_and_images() {
 fn organize_pages_from_the_edit_panel_opens_its_panel() {
     use pidf_ui_egui::LeftPanel;
     let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
-    support::outside_menus(&h, "Edit").click();
-    h.run_steps(3);
+    support::run_menu(&mut h, "edit.workspace");
     assert_eq!(h.state().left, LeftPanel::Tool("edit"));
     assert!(
         h.query_by_label("Shift-click to select several objects. Drag empty space to select an area.").is_none(),
@@ -1766,8 +1917,7 @@ fn organize_pages_from_the_edit_panel_opens_its_panel() {
 #[test]
 fn the_edit_panel_keeps_the_add_update_remove_menu() {
     let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
-    support::outside_menus(&h, "Edit").click();
-    h.run_steps(3);
+    support::run_menu(&mut h, "edit.workspace");
     h.get_by_label("Watermark").click();
     h.run_steps(3);
     assert_eq!(enabled(&h, "Add watermark…"), Some(true));
@@ -1785,8 +1935,9 @@ fn short_window_rail_buttons_scroll_clear_of_the_dock_button() {
     use pidf_ui_egui::side_panels::ToolsSide;
 
     for side in [ToolsSide::Right, ToolsSide::Left] {
-        // Short enough that the panel buttons can't all show above the dock button.
-        let (width, height) = (1000.0, 450.0);
+        // Short enough that the panel buttons (Comments, Bookmarks, Page thumbnails, Tags) can't
+        // all show above the dock button.
+        let (width, height) = (1000.0, 300.0);
         let mut h = Harness::builder().with_size(egui::vec2(width, height)).build_eframe(move |_cc| {
             let mut app = PiDFApp::new();
             app.set_option("language", "en").unwrap();
@@ -2018,4 +2169,34 @@ fn home_recent_context_menu_reveals_the_target_without_opening_or_removing_it() 
         h.state().toast.as_ref().is_some_and(|(text, _)| text.contains("The file no longer exists")),
         "the selected path is checked and the existing reveal error is shown"
     );
+}
+
+/// The menu bar's menus and their submenus have roomier rows than egui's touching ones; other
+/// popups (here a tab's context menu) keep theirs.
+#[test]
+fn menu_bar_rows_have_room_and_context_menus_keep_theirs() {
+    use egui::accesskit::Role;
+    let mut h = harness(|app| app.open_bytes("fixture.pdf", None, FIXTURE.to_vec()).expect("fixture opens"));
+    let font = egui::TextStyle::Button.resolve(&h.ctx.global_style());
+    let text = h.ctx.fonts_mut(|f| f.row_height(&font));
+    let least = text + 2.0 * pidf_ui_egui::MENU_ROW_PADDING - 0.5;
+    // File, and its Export submenu.
+    support::open_menu(&mut h, "File");
+    let rows: Vec<f32> = h.query_all_by(|n| n.role() == Role::MenuItem).filter(|n| n.rect().top() > 60.0).map(|n| n.rect().height()).collect();
+    assert!(rows.len() > 5, "the File menu is open");
+    assert!(rows.iter().all(|&r| r >= least), "every row has room: {rows:?} (text {text})");
+    support::menu_row(&h, "Export").hover();
+    h.run_steps(3);
+    let export = support::menu_row(&h, "Export to Word…").rect().height();
+    assert!(export >= least, "submenu rows too: {export}");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    // The style is put back: a tab's context menu keeps egui's rows.
+    h.get_by_role_and_label(Role::Tab, "fixture.pdf").click_secondary();
+    h.run_steps(3);
+    let close = h.get_by_label("Close Tab").rect().height();
+    assert!(close < least, "a context menu row stays as it was: {close}");
+    assert!(close >= h.ctx.global_style().spacing.interact_size.y - 0.5);
 }

@@ -20,6 +20,8 @@ pub(crate) const FIT_WIDTH: Shortcut = Shortcut::cmd("2");
 pub(crate) const ZOOM_IN: Shortcut = Shortcut::cmd("+");
 pub(crate) const ZOOM_OUT: Shortcut = Shortcut::cmd("−");
 pub(crate) const ROTATE_CW: Shortcut = Shortcut::cmd_shift("+");
+/// Find in the document (`edit.find`): the page bar's search button says it.
+pub(crate) const FIND: Shortcut = Shortcut::cmd("F");
 pub(crate) const ROTATE_CCW: Shortcut = Shortcut::cmd_shift("−");
 pub(crate) const PREV_VIEW: Shortcut = Shortcut::cmd("[");
 pub(crate) const NEXT_VIEW: Shortcut = Shortcut::cmd("]");
@@ -288,7 +290,13 @@ impl PiDFApp {
                 }
             }
             "view.side_panel" => self.toggle_side_panel(),
-            "view.tools_pane" => self.left_open = !self.left_open,
+            "view.tools_pane" => {
+                if self.left_open {
+                    self.close_tools_pane();
+                } else {
+                    self.reveal_tools();
+                }
+            }
             "view.focus_page_input" => {
                 if let (Some(ctx), Some(view)) = (self.ctx.clone(), active.and_then(|i| self.views.get_mut(i))) {
                     // The page box in the toolbar (chrome.rs); select its label so typing replaces it.

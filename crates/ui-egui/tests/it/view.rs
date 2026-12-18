@@ -27,6 +27,7 @@ fn harness_stepping(step_dt: f32, options: &'static [(&'static str, &'static str
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(step_dt).build_eframe(move |_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("pages.pdf", None, PAGES.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -109,6 +110,7 @@ fn mixed_harness(options: &'static [(&'static str, &'static str)]) -> Harness<'s
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("mixed.pdf", None, MIXED.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -237,6 +239,7 @@ fn page_gaps_comparison_harness() -> Harness<'static, PiDFApp> {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.set_option("left", "closed").unwrap();
         app.open_bytes("old.pdf", None, PAGES.to_vec()).unwrap();
         app.open_bytes("new.pdf", None, PAGES.to_vec()).unwrap();
@@ -1107,6 +1110,7 @@ fn layout_option_rejects_typos() {
 fn view_options_without_a_document() {
     let mut app = PiDFApp::new();
     app.set_option("language", "en").unwrap();
+    app.set_option("mode", "all").unwrap();
     assert!(app.set_option("default-layout", "single").is_ok(), "the default needs no document");
     assert_eq!(app.view_defaults.layout, pidf_ui_egui::canvas::PageLayout::Single);
     assert!(app.set_option("cover", "on").is_err(), "cover needs an open document");
@@ -1130,6 +1134,7 @@ fn default_page_display_is_used_for_new_documents() {
     let saved = h.state().persist();
     let mut fresh = PiDFApp::new();
     fresh.set_option("language", "en").unwrap();
+    fresh.set_option("mode", "all").unwrap();
     fresh.restore(&saved);
     assert_eq!(fresh.view_defaults.layout, PageLayout::Single);
     // Garbage keeps the previous default; casing is forgiven; legacy files lack the key.
@@ -1139,6 +1144,7 @@ fn default_page_display_is_used_for_new_documents() {
     assert_eq!(fresh.view_defaults.layout, PageLayout::TwoUp);
     let mut legacy = PiDFApp::new();
     legacy.set_option("language", "en").unwrap();
+    legacy.set_option("mode", "all").unwrap();
     legacy.restore("{}");
     assert_eq!(legacy.view_defaults.layout, PageLayout::Single);
     assert!(legacy.view_defaults.continuous, "a legacy file without the key keeps the factory default");
@@ -1169,6 +1175,7 @@ fn default_zoom_is_used_for_new_documents() {
     let saved = h.state().persist();
     let mut fresh = PiDFApp::new();
     fresh.set_option("language", "en").unwrap();
+    fresh.set_option("mode", "all").unwrap();
     fresh.restore(&saved);
     fresh.restore(r#"{"default_zoom":"bogus"}"#);
     fresh.open_bytes("again.pdf", None, PAGES.to_vec()).expect("opens");
@@ -1212,6 +1219,7 @@ fn always_use_my_default_zoom_and_page_layout_ignores_what_the_pdf_asks_for() {
     let open = |always: Option<&str>| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         if let Some(on) = always {
             app.set_option("always-default-view", on).unwrap();
         }
@@ -1259,6 +1267,7 @@ fn preferences_turn_on_always_use_my_default_zoom_and_page_layout() {
     let mut h = harness(&[("always-default-view", "off")]);
     assert!(h.state_mut().execute("app.preferences"));
     h.run_steps(3);
+    crate::support::preferences_tab(&mut h, "Documents and view");
     h.get_by_label("Always use my default zoom and page layout").scroll_to_me();
     h.run_steps(4);
     h.get_by_label("Always use my default zoom and page layout").click();
@@ -1280,6 +1289,7 @@ fn preferences_turn_on_always_use_my_default_zoom_and_page_layout_updates_open_d
     assert_ne!(h.state().views[1].fit, pidf_ui_egui::canvas::Fit::Width);
     assert!(h.state_mut().execute("app.preferences"));
     h.run_steps(3);
+    crate::support::preferences_tab(&mut h, "Documents and view");
     h.get_by_label("Always use my default zoom and page layout").scroll_to_me();
     h.run_steps(4);
     h.get_by_label("Always use my default zoom and page layout").click();
@@ -1299,6 +1309,7 @@ fn preferences_toggle_continuous_scrolling_updates_active_document() {
     assert!(!h.state().views[0].continuous());
     assert!(h.state_mut().execute("app.preferences"));
     h.run_steps(3);
+    crate::support::preferences_tab(&mut h, "Documents and view");
     h.get_by_label("Continuous scrolling").scroll_to_me();
     h.run_steps(4);
     h.get_by_label("Continuous scrolling").click();
@@ -1325,6 +1336,7 @@ fn preferences_during_full_screen_updates_saved_normal_display_and_restores_on_e
 
     assert!(h.state_mut().execute("app.preferences"));
     h.run_steps(3);
+    crate::support::preferences_tab(&mut h, "Documents and view");
     h.get_by_label("Always use my default zoom and page layout").scroll_to_me();
     h.run_steps(4);
     h.get_by_label("Always use my default zoom and page layout").click();
@@ -1364,6 +1376,7 @@ fn preferences_toggle_continuous_during_full_screen_updates_saved_normal_display
 
     assert!(h.state_mut().execute("app.preferences"));
     h.run_steps(3);
+    crate::support::preferences_tab(&mut h, "Documents and view");
     h.get_by_label("Continuous scrolling").scroll_to_me();
     h.run_steps(4);
     h.get_by_label("Continuous scrolling").click();
@@ -1398,6 +1411,7 @@ fn preferences_with_always_default_view_on_toggling_continuous_preserves_custom_
 
     assert!(h.state_mut().execute("app.preferences"));
     h.run_steps(3);
+    crate::support::preferences_tab(&mut h, "Documents and view");
     h.get_by_label("Continuous scrolling").scroll_to_me();
     h.run_steps(4);
     h.get_by_label("Continuous scrolling").click();
@@ -1415,8 +1429,9 @@ fn preferences_set_the_default_zoom() {
     let mut h = harness(&[]);
     assert!(h.state_mut().execute("app.preferences"));
     h.run_steps(3);
-    h.get_by_label("Zoom to page level").scroll_to_me();
-    h.run_steps(4);
+    crate::support::preferences_tab(&mut h, "Documents and view");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Default zoom").click();
+    h.run_steps(3);
     h.get_by_label("Zoom to page level").click();
     h.run_steps(2);
     assert!(h.state_mut().execute("create.blank"));
@@ -1649,6 +1664,7 @@ fn bookmarks_harness(name: &'static str, pdf: &'static [u8]) -> Harness<'static,
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes(name, None, pdf.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "bookmarks").unwrap();
@@ -1785,6 +1801,7 @@ fn form_harness() -> Harness<'static, PiDFApp> {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("form.pdf", None, FORM.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app
@@ -1848,6 +1865,7 @@ fn highlight_fields_leaves_read_only_fields_alone() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("locked.pdf", None, LOCKED.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -1879,6 +1897,7 @@ fn highlight_fields_leaves_a_groups_read_only_button_alone() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("radio.pdf", None, LOCKED_RADIO.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -1908,6 +1927,7 @@ fn highlight_fields_leaves_push_buttons_alone() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("button.pdf", None, BUTTON_AND_TEXT.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -1934,6 +1954,7 @@ fn the_viewer_runs_the_pages_open_action_and_its_timers() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("timer.pdf", None, PAGE_TIMER.to_vec()).expect("opens");
         app
     });
@@ -1952,6 +1973,7 @@ fn page_actions_and_timers_wait_under_a_dialog() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("timer.pdf", None, PAGE_TIMER.to_vec()).expect("opens");
         app.dialog = Some(pidf_ui_egui::Dialog::Shortcuts);
         app
@@ -1982,6 +2004,7 @@ fn timers_wait_for_the_page_a_page_action_goes_to() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("hop.pdf", None, PAGE_HOP.to_vec()).expect("opens");
         app
     });
@@ -2031,6 +2054,7 @@ fn a_timer_writing_the_focused_field_shows_in_its_editor() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("clock.pdf", None, FIELD_TIMER.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("zoom", "150").unwrap();
@@ -2079,6 +2103,7 @@ fn buttons_take_presses_as_the_scripts_show_them() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("frames.pdf", None, SHOWN_BY_SCRIPT.to_vec()).expect("opens");
         // Both buttons on screen: at fit width the page is taller than the window.
         app.set_option("zoom", "100").unwrap();
@@ -2099,6 +2124,7 @@ fn a_groups_read_only_button_is_not_chosen_by_a_click() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("radio.pdf", None, LOCKED_RADIO.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -2145,6 +2171,7 @@ fn required_radio_buttons_get_a_round_red_border() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("radios.pdf", None, RADIOS.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -2192,6 +2219,7 @@ fn round_check_boxes_get_a_round_highlight() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("checks.pdf", None, ROUND_CHECKS.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -2238,6 +2266,7 @@ fn field_highlighting_is_on_by_default_and_remembered() {
     let saved = h.state().persist();
     let mut next = PiDFApp::new();
     next.set_option("language", "en").unwrap();
+    next.set_option("mode", "all").unwrap();
     next.restore(&saved);
     next.open_bytes("form.pdf", None, FORM.to_vec()).expect("opens");
     assert!(!next.views[0].highlight_fields, "and so does the next session");
@@ -2256,6 +2285,7 @@ fn stored_field_highlight_choice_wins_over_the_default() {
     ] {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.restore(stored);
         app.open_bytes("form.pdf", None, FORM.to_vec()).expect("opens");
         assert_eq!(app.views[0].highlight_fields, expected, "{stored}");
@@ -2384,6 +2414,7 @@ trailer << /Root 1 0 R >>
         let mut h = Harness::builder().with_size(egui::vec2(1000.0, 800.0)).with_pixels_per_point(ppp).build_eframe(move |_cc| {
             let mut app = PiDFApp::new();
             app.set_option("language", "en").unwrap();
+            app.set_option("mode", "all").unwrap();
             app.open_bytes("lines.pdf", None, bytes.clone()).expect("opens");
             app.set_option("left", "closed").unwrap();
             app.set_option("panel", "none").unwrap();
@@ -2513,6 +2544,7 @@ fn sidebar_collapse_and_resize_preserves_scroll_position() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("pages.pdf", None, PAGES.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "bookmarks").unwrap();
@@ -2588,6 +2620,7 @@ fn final_spread_at_scroll_end(heights: &[u32], cover: bool) -> (Vec<(usize, egui
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(move |_| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("unequal-spreads.pdf", None, pdf.as_bytes().to_vec()).unwrap();
         for (key, value) in [("left", "closed"), ("panel", "none"), ("layout", "two-up"), ("zoom", "200")] {
             app.set_option(key, value).unwrap();
@@ -2662,6 +2695,7 @@ fn switching_modes_keeps_the_current_page_at_fixed_zoom() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("pages.pdf", None, pdf.into_bytes()).unwrap();
         app.set_option("zoom", "100").unwrap();
         app
@@ -2705,6 +2739,7 @@ fn long_view_menu_fits_a_short_window() {
     let mut h = Harness::builder().with_size(egui::vec2(1000.0, 400.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("pages.pdf", None, PAGES.to_vec()).unwrap();
         app
     });
@@ -2712,8 +2747,18 @@ fn long_view_menu_fits_a_short_window() {
     crate::support::open_menu(&mut h, "View");
     h.run_steps(2);
     crate::support::menu_row(&h, "Rotate view").hover();
-    h.event(wheel(MouseWheelUnit::Point, -1000.0, TouchPhase::Move));
-    h.run_steps(6);
+    // Scroll a little at a time until Side panels is in view (the menu's rows are taller than egui's).
+    let in_view = |h: &Harness<'static, PiDFApp>| {
+        h.query_by(|n| n.role() == egui::accesskit::Role::MenuItem && n.label().as_deref() == Some("Side panels"))
+            .is_some_and(|n| n.rect().bottom() <= 400.0)
+    };
+    for _ in 0..20 {
+        if in_view(&h) {
+            break;
+        }
+        h.event(wheel(MouseWheelUnit::Point, -60.0, TouchPhase::Move));
+        h.run_steps(3);
+    }
     let after = crate::support::menu_row(&h, "Side panels").rect().bottom();
     assert!(after <= 400.0, "the menu scrolls Side panels into view: {after}");
     crate::support::menu_row(&h, "Side panels").hover();
@@ -3183,6 +3228,7 @@ fn full_screen_hides_the_notice_bar_and_the_page_fits_whole() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("form.pdf", None, include_bytes!("../data/form.pdf").to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -3283,6 +3329,7 @@ fn presenting_pdf(pdf: &'static [u8], options: &'static [(&'static str, &'static
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(0.1).build_eframe(move |_cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         app.open_bytes("slides.pdf", None, pdf.to_vec()).expect("opens");
         app.set_option("left", "closed").unwrap();
         app.set_option("panel", "none").unwrap();
@@ -3834,6 +3881,7 @@ fn a_page_whose_content_was_cut_is_named_in_a_notice() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
         let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
+        app.set_option("mode", "all").unwrap();
         *s.lock().unwrap() = Some(app.attach_control(&cc.egui_ctx));
         app.open_bytes("cut.pdf", None, pdf).expect("opens");
         app

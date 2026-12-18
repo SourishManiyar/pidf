@@ -34,14 +34,19 @@
 //!   `select` accepts physical page numbers and ranges such as `1,12,16-18`; blank clears the
 //!   explicit selection. This is the same bounded parser as the Organize Pages field; invalid
 //!   input leaves the previous selection unchanged. `ui.state.active.selected_pages` reports it.
-//!   `default-mode=all|read|edit|convert|sign` applies to future PDF opens; `mode` overrides it
-//!   for this session without changing the saved preference. `ui.state.default_mode` reports it.
+//!   PDFs open in Read; `mode=all|read|edit|convert|sign` sets the workspace for this session,
+//!   PDFs opened later included. `ui.state.mode` reports the workspace.
 //!   `theme=light|dark|system` changes the saved theme preference; `ui.state.theme_preference`
 //!   reports the choice and `ui.state.theme` reports the resolved light/dark colours.
 //!   `comment-tool-pinned=true|false` remembers the annotation quick bar's pin across restarts;
 //!   `ui.state.comment_tool_pinned` reports the same preference.
 //!   `folder-collapsed=<folder>=on|off` folds a pinned folder on Home down to its heading or
 //!   opens it again; `ui.state.pinned_folders` lists each pinned folder and whether it is.
+//!   `ui-font` picks the interface font (Preferences ▸ Appearance ▸ Interface font): a font PiDF
+//!   ships (`inter`, `ubuntu`, `biz-udp-gothic`, `jetbrains-mono`, `hack`) or the family name of
+//!   a font installed on this device (also as `installed:<name>`); an unknown name is refused with
+//!   where to see the choices. `ui.state.ui_font` reports the choice as it is saved. The list of
+//!   installed fonts is never reported.
 //! - `ui.open {path}`: open a file. A file whose tab is already open focuses it
 //!   (`"focused": true`) instead of adding a tab; native opens report `pending: true` until
 //!   they complete and are listed in `ui.state.pending_opens`; only a failed open replies `Err`.

@@ -15,8 +15,8 @@ pub(crate) const FIELD_TEXT_INSET: f32 = FIELD_MARGIN.left as f32;
 /// Outer height of a single-line field, including its inset.
 const FIELD_MIN_HEIGHT: f32 = 30.0;
 /// Padding inside every modal.
-const DIALOG_PAD_X: i8 = 24;
-const DIALOG_PAD_Y: i8 = 20;
+pub(crate) const DIALOG_PAD_X: i8 = 24;
+pub(crate) const DIALOG_PAD_Y: i8 = 20;
 
 fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
     let t = Tokens::get(ctx);
@@ -36,7 +36,7 @@ pub fn modal(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug) ->
 /// Room left between a dialog's card and each side of the window, in points.
 const DIALOG_WINDOW_MARGIN: f32 = 8.0;
 /// The narrowest a dialog's contents are made, even in a window narrower than that allows.
-const DIALOG_MIN_WIDTH: f32 = 160.0;
+pub(crate) const DIALOG_MIN_WIDTH: f32 = 160.0;
 
 /// The content width a dialog asks for (`wanted`), made to fit the window side to side. A
 /// modal is centred on its own width, so a 610 pt Preferences in the 480 pt smallest window
@@ -195,12 +195,11 @@ pub(crate) fn paint_left(ui: &egui::Ui, pos: egui::Pos2, text: &str, font: egui:
     ui.painter().with_clip_rect(clip).text(pos, Align2::LEFT_CENTER, shown, font, color);
 }
 
-/// A mode-bar tab: text with an underline when active.
+/// A tab in a dialog's row of tabs: text with an underline when active.
 pub fn mode_tab(ui: &mut egui::Ui, label: &str, active: bool) -> Response {
     let t = Tokens::get(ui.ctx());
     let font = if active { theme::semibold(13.5) } else { theme::medium(13.5) };
     let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), font.clone(), t.text).size().x);
-    // Keep in step with `mode_tab_width`.
     let (rect, resp) = ui.allocate_exact_size(vec2(w + 22.0, 48.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label));
     let press = theme::Press::track(ui, &resp);
@@ -219,12 +218,6 @@ pub fn mode_tab(ui: &mut egui::Ui, label: &str, active: bool) -> Response {
         ui.painter().rect_filled(r, CornerRadius { nw: 1, ne: 1, sw: 0, se: 0 }, t.accent);
     }
     theme::hand(resp)
-}
-
-/// Width [`mode_tab`] takes for `label` (the semibold, active, form is the widest).
-pub fn mode_tab_width(ui: &egui::Ui, label: &str) -> f32 {
-    let t = Tokens::get(ui.ctx());
-    ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), theme::semibold(13.5), t.text).size().x) + 22.0
 }
 
 /// Rounded pill button; `primary` fills with the accent.
@@ -704,23 +697,56 @@ pub fn progress_notice(app: &PiDFApp, ctx: &egui::Context) -> bool {
     cancel
 }
 
-/// The name under which the logo placeholders are read out, until PiDF has a logo of its own.
-pub(crate) const LOGO_PLACEHOLDER: &str = "PiDF logo";
+/// The name under which PiDF's mark is read out.
+pub(crate) const LOGO_NAME: &str = "PiDF logo";
 
-/// Where PiDF's mark goes, `size` points square: an empty outlined box, so the layout
-/// around it stays as it will be with the real one. A placeholder: nothing third-party is drawn.
+/// PiDF's app icon at 128 px, the hicolor render of `assets/app-icon/pidf.svg` (recorded in
+/// `ATTRIBUTION.toml`): sharp at the mark's largest size, 40 pt, up to 3× scale, and a fraction of
+/// the 1024 px master's bytes.
+const MARK_PNG: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/io.github.sourishmaniyar.pidf.png");
+
+/// PiDF's mark, `size` points square: the app icon, a navy tile that reads on light and dark
+/// cards alike. If the icon can't be decoded, an outlined box keeps the layout.
 pub fn app_mark(ui: &mut egui::Ui, size: f32) -> Response {
-    logo_placeholder(ui, vec2(size, size), 8)
+    let t = Tokens::get(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        match mark_texture(ui.ctx()) {
+            Some(texture) => {
+                let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+            }
+            None => {
+                ui.painter().rect_stroke(rect.shrink(0.5), CornerRadius::same(8), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            }
+        }
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, ui.is_enabled(), LOGO_NAME));
+    resp
 }
 
-fn logo_placeholder(ui: &mut egui::Ui, size: egui::Vec2, radius: u8) -> Response {
-    let t = Tokens::get(ui.ctx());
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.painter().rect_stroke(rect.shrink(0.5), CornerRadius::same(radius), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+/// The mark's texture, decoded once per context. `None` (remembered too) if it doesn't decode.
+fn mark_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("pidf-app-mark");
+    if let Some(texture) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return texture;
     }
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, ui.is_enabled(), LOGO_PLACEHOLDER));
-    resp
+    let texture = decode_png(MARK_PNG).map(|image| ctx.load_texture("pidf-app-mark", image, egui::TextureOptions::LINEAR));
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
+}
+
+/// An 8-bit RGBA PNG as an egui image; `None` for anything else.
+fn decode_png(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let size = [usize::try_from(info.width).ok()?, usize::try_from(info.height).ok()?];
+    let pixels = buf.get(..info.buffer_size())?;
+    (pixels.len() == size[0].checked_mul(size[1])?.checked_mul(4)?).then(|| egui::ColorImage::from_rgba_unmultiplied(size, pixels))
 }
 
 /// Buttons for every community link (`pidf_engine::links`), in its order. Returns the
