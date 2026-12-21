@@ -36,6 +36,7 @@ This crate has one optional feature:
 use crate::renderer::Renderer;
 use hayro_interpret::Device;
 use hayro_interpret::FillRule;
+use hayro_interpret::DecodedImages;
 use hayro_interpret::InterpreterCache;
 use hayro_interpret::InterpreterSettings;
 use hayro_interpret::hayro_syntax::Pdf;
@@ -89,6 +90,33 @@ impl<'a> RenderCache<'a> {
             interpreter_cache: InterpreterCache::new(),
             outline_cache: Rc::new(RefCell::new(HashMap::new())),
         }
+    }
+
+    /// PiDF patch (35): a new render cache whose decoded images are `images`, shared with the
+    /// render caches of other threads made from them (a render pool's workers); its fonts and
+    /// glyph outlines are its own.
+    pub fn with_decoded_images(images: &DecodedImages) -> Self {
+        Self {
+            interpreter_cache: InterpreterCache::with_decoded_images(images),
+            outline_cache: Rc::new(RefCell::new(HashMap::new())),
+        }
+    }
+
+    /// PiDF patch (34): the interpreter cache this render cache reads fonts, objects and
+    /// images through, so that text extraction of a document can share the fonts its renders
+    /// parsed instead of parsing them again for every page.
+    pub fn interpreter_cache(&self) -> &InterpreterCache<'a> {
+        &self.interpreter_cache
+    }
+
+    /// PiDF patch (34): how many glyph outlines this cache holds, so that an owner that keeps
+    /// it for a whole document can start a fresh one once it has grown too large (outlines
+    /// have no budget of their own). 0 while the outlines are being used.
+    pub fn outline_count(&self) -> usize {
+        self.outline_cache
+            .try_borrow()
+            .map(|outlines| outlines.len())
+            .unwrap_or(0)
     }
 }
 

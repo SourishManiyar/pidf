@@ -496,17 +496,32 @@ impl<'a> Device<'a> for MathDevice {
     fn pop_transparency_group(&mut self) {}
 }
 
-/// Every glyph and rule of one page, in content order. Panics inside the interpreter are the
-/// caller's to catch.
+/// Every glyph and rule of one page, in content order, through a cache of its own (tests; a
+/// pass over a document keeps one cache, [`extract_math_page_in`]). Panics inside the
+/// interpreter are the caller's to catch.
+#[cfg(test)]
 pub(crate) fn extract_math_page(pdf: &Pdf, page: usize, settings: &InterpreterSettings) -> Result<MathPage, String> {
     extract_math_page_with(pdf, page, settings, Caps::default())
 }
 
+#[cfg(test)]
 pub(crate) fn extract_math_page_with(pdf: &Pdf, page: usize, settings: &InterpreterSettings, caps: Caps) -> Result<MathPage, String> {
+    extract_math_page_in(pdf, page, settings, caps, &InterpreterCache::new())
+}
+
+/// Every glyph and rule of one page, in content order, within `caps`, through `cache`, which a
+/// pass over the document keeps for every page, so the fonts pages share are parsed once, not
+/// once per page. Panics inside the interpreter are the caller's to catch.
+pub(crate) fn extract_math_page_in<'a>(
+    pdf: &'a Pdf,
+    page: usize,
+    settings: &InterpreterSettings,
+    caps: Caps,
+    cache: &InterpreterCache<'a>,
+) -> Result<MathPage, String> {
     let pages = pdf.pages();
     let p = pages.get(page).ok_or("the page could not be read")?;
     let (w, h) = p.render_dimensions();
-    let cache = InterpreterCache::new();
     // The interpreter says when the content was cut at its limits (#623).
     let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let settings = {
@@ -524,7 +539,7 @@ pub(crate) fn extract_math_page_with(pdf: &Pdf, page: usize, settings: &Interpre
     };
     let initial = p.initial_transform(true).to_kurbo();
     let c = p.intersected_crop_box();
-    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), &cache, p.xref(), settings);
+    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), cache, p.xref(), settings);
     let mut dev = MathDevice {
         page: initial.transform_rect_bbox(Rect::new(c.x0, c.y0, c.x1, c.y1)),
         page_out: MathPage::default(),
