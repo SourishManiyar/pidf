@@ -45,10 +45,24 @@ pub(super) enum Follow {
 }
 
 impl Find {
+    /// The indexes in `matches` of `page`'s matches (`matches` is in document order).
+    pub(super) fn page_range(&self, page: usize) -> Range<usize> {
+        self.matches.partition_point(|(p, _)| *p < page)..self.matches.partition_point(|(p, _)| *p <= page)
+    }
+
+    /// Put `ranges` in place of `page`'s matches, keeping `matches` in document order without
+    /// sorting the whole list again: a long document's text layers arrive one page at a time.
+    pub(super) fn set_page_matches(&mut self, page: usize, mut ranges: Vec<Range<usize>>) {
+        ranges.sort_by_key(|r| r.start);
+        let span = self.page_range(page);
+        self.matches.splice(span, ranges.into_iter().map(|r| (page, r)));
+    }
+
     /// The first match at or after `page`, or the first match when none follows (the search
     /// wraps round the document).
     pub(super) fn first_at_or_after(&self, page: usize) -> Option<usize> {
-        self.matches.iter().position(|(p, _)| *p >= page).or_else(|| (!self.matches.is_empty()).then_some(0))
+        let i = self.matches.partition_point(|(p, _)| *p < page);
+        if i < self.matches.len() { Some(i) } else { (!self.matches.is_empty()).then_some(0) }
     }
 
     /// How a text layer arriving now relates to the automatic choice. Once the reader has moved
@@ -145,9 +159,7 @@ impl DocView {
         // arrives late can still supply an earlier match. Once the reader has moved the view,
         // this arrival must not pull them back; the choice then becomes theirs to keep.
         let follow = f.follow_page(self.current);
-        f.matches.retain(|(p, _)| *p != page);
-        f.matches.extend(text.find_opts(&f.case_query, f.case_sensitive, f.whole_words).into_iter().map(|r| (page, r)));
-        f.matches.sort_by_key(|(p, r)| (*p, r.start));
+        f.set_page_matches(page, text.find_opts(&f.case_query, f.case_sensitive, f.whole_words));
         if let Follow::Active(from) = follow {
             f.current = f.first_at_or_after(from);
             let selected = f.current.and_then(|i| f.matches.get(i).cloned());

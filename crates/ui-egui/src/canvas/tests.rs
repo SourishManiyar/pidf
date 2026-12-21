@@ -3841,3 +3841,75 @@ fn older_zoom_tiles_off_screen_or_covered_by_current_ones_are_not_drawn() {
     // Not yet covered: drawn.
     assert!(older_tile_visible_and_unoccluded([0.25, 0.0, 0.75, 0.25], vis_uv, dw, dh, ts, |_, _| false));
 }
+
+/// Text layers arriving out of order merge their matches in place, keeping document order; a
+/// page's matches are replaced, not added to, and found by their range.
+#[test]
+fn page_matches_arriving_out_of_order_keep_document_order() {
+    let mut f = Find::default();
+    for p in [4, 0, 2, 3] {
+        f.set_page_matches(p, if p == 3 { Vec::new() } else { vec![10..14, 0..4] });
+    }
+    assert_eq!(f.matches, vec![(0, 0..4), (0, 10..14), (2, 0..4), (2, 10..14), (4, 0..4), (4, 10..14)]);
+    assert_eq!((f.first_at_or_after(3), f.first_at_or_after(5)), (Some(4), Some(0)), "the search wraps round");
+    f.set_page_matches(2, vec![5..9, 1..3]);
+    assert_eq!(f.page_range(2), 2..4);
+    assert_eq!(f.matches[2..5], [(2, 1..3), (2, 5..9), (4, 0..4)]);
+    assert_eq!(f.page_range(3), 4..4, "a page without matches");
+    f.set_page_matches(0, Vec::new());
+    assert_eq!(f.matches.first(), Some(&(2, 1..3)), "a page that failed loses its matches");
+    assert_eq!(Find::default().first_at_or_after(0), None);
+}
+
+/// The text layers asked for: shown pages first, then the selection's, then while a search is on
+/// every other page from the current one on, wrapping round; each once, and none already read.
+#[test]
+fn text_pages_are_listed_once_in_priority_order() {
+    let sel = Selection { page: 0, span: Span::Run { anchor: 0, head: 0, head_page: 199, head_x: None } };
+    let visible = [150usize, 151, 5];
+    let done: HashSet<usize> = [5, 10, 152, 200].into_iter().collect();
+    let pages = collect_text_pages(250, 148, false, &visible, Some(sel), true, |p| !done.contains(p));
+    assert_eq!(&pages[..2], &[150, 151], "shown pages first, those already read left out");
+    let mut seen = HashSet::new();
+    assert!(pages.iter().all(|p| seen.insert(*p)), "no page twice");
+    assert_eq!(pages.len(), 250 - done.len(), "every page not yet read, once");
+    assert_eq!(pages[2], 0, "then the selection's pages, in order");
+    assert_eq!(pages[197], 201, "then the search's, from page 149 on, past those listed and read");
+    assert!(collect_text_pages(0, 0, false, &[], None, true, |_| true).is_empty(), "no pages");
+    assert!(collect_text_pages(10, 3, true, &[3, 4], None, false, |_| true).is_empty(), "panning by hand, no selection or search");
+}
+
+/// The list is the one the earlier walk made (each page looked up in the list built so far), for
+/// selections, searches and shown pages in many combinations.
+#[test]
+fn text_pages_match_the_earlier_walk() {
+    let earlier = |n: usize, cur: usize, hand: bool, visible: &[usize], sel: Option<Selection>, searching: bool, need: &dyn Fn(&usize) -> bool| {
+        let mut out: Vec<usize> = if hand { Vec::new() } else { visible.iter().copied().filter(|p| need(p)).collect() };
+        if let Some(s) = sel {
+            let rest: Vec<usize> = s.pages().filter(|p| *p < n).filter(|p| need(p)).filter(|p| !out.contains(p)).collect();
+            out.extend(rest);
+        }
+        if searching {
+            let rest: Vec<usize> = (0..n).map(|k| (cur + k) % n).filter(|p| need(p)).filter(|p| !out.contains(p)).collect();
+            out.extend(rest);
+        }
+        out
+    };
+    for n in [1usize, 7, 40] {
+        for cur in [0, n / 2, n - 1] {
+            for (first, last) in [(0, 0), (n / 3, n - 1), (n - 1, n / 4)] {
+                let sel = Selection { page: first, span: Span::Run { anchor: 0, head: 0, head_page: last, head_x: None } };
+                for (hand, searching, with_sel) in [(false, false, true), (false, true, false), (true, true, true), (false, true, true)] {
+                    let visible: Vec<usize> = (cur..(cur + 3).min(n)).collect();
+                    let need = |p: &usize| p % 5 != 2;
+                    let sel = with_sel.then_some(sel);
+                    assert_eq!(
+                        collect_text_pages(n, cur, hand, &visible, sel, searching, need),
+                        earlier(n, cur, hand, &visible, sel, searching, &need),
+                        "{n} pages, at {cur}, hand {hand}, searching {searching}, selection {sel:?}"
+                    );
+                }
+            }
+        }
+    }
+}

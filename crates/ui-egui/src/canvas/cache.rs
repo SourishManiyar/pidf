@@ -715,7 +715,7 @@ impl DocView {
                     if let Some(f) = self.find.as_mut() {
                         let previous = f.current.and_then(|c| f.matches.get(c).cloned());
                         let follow = f.follow_page(self.current);
-                        f.matches.retain(|(p, _)| *p != r.request.page);
+                        f.set_page_matches(r.request.page, Vec::new());
                         match follow {
                             // An automatic choice keeps following its anchor; a failure never
                             // flashes, so the view stays exactly where it was.

@@ -764,10 +764,8 @@ fn paint_text_marks(ui: &egui::Ui, view: &DocView, text: &PageText, page: usize,
     let painter = ui.painter();
     let to_screen = |g: [f32; 4]| xf.view_rect(g);
     if let Some(find) = &view.find {
-        for (index, (match_page, range)) in find.matches.iter().enumerate() {
-            if *match_page != page {
-                continue;
-            }
+        let on_page = find.page_range(page);
+        for (index, (_, range)) in find.matches.iter().enumerate().skip(on_page.start).take(on_page.len()) {
             let fill = if find.current == Some(index) {
                 Color32::from_rgba_unmultiplied(255, 140, 0, 110)
             } else {

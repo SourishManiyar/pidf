@@ -2743,18 +2743,10 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     // Text layers: visible pages for selection, every page while a search is active. (Select All
     // of the document needs no more: shown pages highlight as their text comes, and Copy reads
     // the rest, as text far away is let go to bound memory.)
-    let need_text = |p: &usize| !view.texts.contains_key(p) && !view.text_failed.contains(p);
-    let mut text_pages: Vec<usize> = if hand { Vec::new() } else { visible_now.iter().copied().filter(need_text).collect() };
-    // A selection across pages copies and marks every page it covers, scrolled past or not.
-    if let Some(s) = view.selection {
-        let rest: Vec<usize> = s.pages().filter(|p| *p < info.pages.len()).filter(need_text).filter(|p| !text_pages.contains(p)).collect();
-        text_pages.extend(rest);
-    }
-    if view.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty()) {
-        let n = info.pages.len();
-        let rest: Vec<usize> = (0..n).map(|k| (cur + k) % n).filter(need_text).filter(|p| !text_pages.contains(p)).collect();
-        text_pages.extend(rest);
-    }
+    let searching = view.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty());
+    let text_pages = collect_text_pages(info.pages.len(), cur, hand, &visible_now, view.selection, searching, |p| {
+        !view.texts.contains_key(p) && !view.text_failed.contains(p)
+    });
     queue.extend(text_pages.into_iter().map(|page| RenderRequest {
         page,
         kind: RequestKind::Text,
@@ -2765,6 +2757,40 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     }));
     view.frame_queue = queue;
     view.frame_visible = visible_now.iter().copied().collect();
+}
+
+/// The pages whose text layers to ask for, in order, each once: those shown (unless panning by
+/// hand), then those a selection covers (a selection across pages copies and marks every page it
+/// covers, scrolled past or not), then while `searching` every other page from `cur` on, wrapping
+/// round. `need_text` says whether a page lacks its layer. Pages already listed are found in a
+/// set: a search of a long document lists every page, and looking each up in the list was
+/// quadratic.
+fn collect_text_pages(
+    page_count: usize,
+    cur: usize,
+    hand: bool,
+    visible_now: &[usize],
+    selection: Option<Selection>,
+    searching: bool,
+    need_text: impl Fn(&usize) -> bool,
+) -> Vec<usize> {
+    let mut text_pages: Vec<usize> = Vec::new();
+    let mut listed: HashSet<usize> = HashSet::new();
+    let mut list = |p: usize| {
+        if need_text(&p) && listed.insert(p) {
+            text_pages.push(p);
+        }
+    };
+    if !hand {
+        visible_now.iter().copied().for_each(&mut list);
+    }
+    if let Some(s) = selection {
+        s.pages().filter(|&p| p < page_count).for_each(&mut list);
+    }
+    if searching && page_count > 0 {
+        (0..page_count).map(|k| (cur + k) % page_count).for_each(&mut list);
+    }
+    text_pages
 }
 
 /// Acts on the notice bar button that was clicked.
