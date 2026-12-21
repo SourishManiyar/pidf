@@ -3825,3 +3825,19 @@ fn split_view_uploads_a_shared_raster_once_and_a_refusing_view_leaves_it_to_the_
     assert!(!views[0].tiles.contains_key(&key), "refused by the first view");
     assert!(views[1].tiles.contains_key(&key), "taken by the second");
 }
+
+/// A tile of an earlier zoom is drawn only while part of it is on screen and not yet covered by
+/// current tiles: off screen, or wholly under current tiles that have arrived, it is skipped.
+#[test]
+fn older_zoom_tiles_off_screen_or_covered_by_current_ones_are_not_drawn() {
+    let (dw, dh, ts) = (4096, 4096, 1024);
+    let vis_uv = [0.0, 0.0, 0.5, 0.5]; // over current tiles (0,0), (1024,0), (0,1024), (1024,1024)
+    assert!(!older_tile_visible_and_unoccluded([0.5, 0.0, 1.0, 0.5], vis_uv, dw, dh, ts, |_, _| false), "off screen");
+    assert!(!older_tile_visible_and_unoccluded([0.0, 0.5, 0.5, 1.0], vis_uv, dw, dh, ts, |_, _| false), "off screen");
+    assert!(!older_tile_visible_and_unoccluded([0.0, 0.0, 0.5, 0.5], vis_uv, dw, dh, ts, |_, _| true), "covered");
+    assert!(older_tile_visible_and_unoccluded([0.0, 0.0, 0.5, 0.5], vis_uv, dw, dh, ts, |x, y| !(x == 1024 && y == 1024)), "partly shown");
+    // Past the viewport edge, only the visible part needs covering.
+    assert!(!older_tile_visible_and_unoccluded([0.25, 0.0, 0.75, 0.25], vis_uv, dw, dh, ts, |x, y| x == 1024 && y == 0));
+    // Not yet covered: drawn.
+    assert!(older_tile_visible_and_unoccluded([0.25, 0.0, 0.75, 0.25], vis_uv, dw, dh, ts, |_, _| false));
+}

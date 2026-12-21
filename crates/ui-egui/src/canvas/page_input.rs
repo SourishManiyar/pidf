@@ -234,7 +234,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
     let paragraph = |o: Option<Owner>| matches!(o, Some(Owner::Paragraph { .. }));
     let source = tool == QuickTool::AddText && (paragraph(press.owner()) || paragraph(hovered.as_ref().map(|h| h.owner)));
     let on_edit_text = (tool == QuickTool::EditText || source) && can_modify && {
-        let adding = (tool == QuickTool::AddText).then_some(added.as_slice());
+        let adding = (tool == QuickTool::AddText).then_some(added);
         let pcx = crate::edit_text_ui::ParagraphCx { press, gate, hover: hovered.as_ref(), adding };
         let text_used = crate::edit_text_ui::page_input(cx, &lines, pcx, view);
         let image_cx = crate::edit_text_ui::ImageCx { ui, resp, xf: &xf, ptr, page: i, doc, info, press, gate };

@@ -1400,7 +1400,7 @@ type PageRenders = (Vec<(usize, f32, u64, Option<Tile>)>, Vec<usize>);
 /// What the page-scroll closure reads: this frame's zoom, scrolling, tool and document state.
 #[derive(Clone, Copy)]
 struct PageEnv<'a> {
-    added: &'a Vec<pidf_engine::Added>,
+    added: &'a [pidf_engine::Added],
     /// Preferences ▸ Reference preview size, in percent ([`link_peek::PREVIEW_SIZES`]).
     link_preview_size: u16,
     /// Preferences ▸ Show a reference preview when the pointer rests on a link.
@@ -1430,7 +1430,7 @@ struct PageEnv<'a> {
     custom_stamp: &'a Option<crate::stamps_ui::CustomStamp>,
     date_text: &'a Result<String, String>,
     doc: &'a pidf_engine::Document,
-    doc_links: &'a Vec<pidf_engine::LinkItem>,
+    doc_links: &'a [pidf_engine::LinkItem],
     edge_delta: Vec2,
     editing_content: bool,
     form: &'a Arc<Vec<pidf_engine::FormField>>,
@@ -1723,6 +1723,23 @@ fn paint_page_surface(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFra
     }
 }
 
+/// Whether a tile of an earlier zoom still shows: part of it, `tile_uv` (`[u0, v0, u1, v1]` of
+/// the page), lies in the visible part `vis_uv`, and a current tile over that part has not
+/// arrived (`is_ready` at its device-pixel origin; tiles of side `ts` on a `dw`×`dh` page).
+/// Current tiles are opaque page rasters drawn over it, so one wholly under them changes nothing.
+fn older_tile_visible_and_unoccluded(tile_uv: [f32; 4], vis_uv: [f32; 4], dw: u32, dh: u32, ts: u32, is_ready: impl Fn(u32, u32) -> bool) -> bool {
+    let (u0, v0) = (tile_uv[0].max(vis_uv[0]), tile_uv[1].max(vis_uv[1]));
+    let (u1, v1) = (tile_uv[2].min(vis_uv[2]), tile_uv[3].min(vis_uv[3]));
+    if u1 <= u0 || v1 <= v0 || ts == 0 {
+        return false;
+    }
+    let (fw, fh) = (dw as f32, dh as f32);
+    let (tx0, ty0) = ((u0 * fw) as u32 / ts, (v0 * fh) as u32 / ts);
+    let tx1 = ((u1 * fw).ceil() as u32).min(dw).saturating_sub(1) / ts;
+    let ty1 = ((v1 * fh).ceil() as u32).min(dh).saturating_sub(1) / ts;
+    !(ty0..=ty1).all(|ty| (tx0..=tx1).all(|tx| is_ready(tx * ts, ty * ts)))
+}
+
 /// Paints the tiles of a page too big to draw whole: the tiles of earlier zooms first, stretched,
 /// then the visible tiles of this one, nearest the viewport centre first, asking for those missing.
 fn paint_page_tiles(
@@ -1750,18 +1767,29 @@ fn paint_page_tiles(
     let corners = [vis.left_top(), vis.right_top(), vis.right_bottom(), vis.left_bottom()].map(|c| xf.screen_to_norm(c));
     let (u0, u1) = corners.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c.0), b.max(c.0)));
     let (v0, v1) = corners.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c.1), b.max(c.1)));
-    let (vx0, vy0) = ((u0.max(0.0) * dw as f32) as u32, (v0.max(0.0) * dh as f32) as u32);
-    let (vx1, vy1) = (((u1.min(1.0) * dw as f32).ceil() as u32).min(dw), ((v1.min(1.0) * dh as f32).ceil() as u32).min(dh));
+    let vis_uv = [u0.max(0.0), v0.max(0.0), u1.min(1.0), v1.min(1.0)];
+    let (vx0, vy0) = ((vis_uv[0] * dw as f32) as u32, (vis_uv[1] * dh as f32) as u32);
+    let (vx1, vy1) = (((vis_uv[2] * dw as f32).ceil() as u32).min(dw), ((vis_uv[3] * dh as f32).ceil() as u32).min(dh));
     // Tiles of earlier zooms first, stretched, the nearest scale last (on top):
-    // until the current tiles arrive, a zoom shows them rather than the backdrop.
-    let mut older: Vec<(f32, u32, u32, &TextureHandle)> =
-        view.tiles.iter().filter(|((p, t, _, _), _)| *p == i && *t != tag).map(|((_, t, ox, oy), tex)| (tag_scale(*t), *ox, *oy, tex)).collect();
-    older.sort_by(|a, b| (b.0 / scale).ln().abs().total_cmp(&(a.0 / scale).ln().abs()));
-    for (s, ox, oy, tex) in older {
+    // until the current tiles arrive, a zoom shows them rather than the backdrop. Those off
+    // screen, or under current tiles that have all arrived, are not drawn.
+    let mut older: Vec<(f32, [f32; 4], &TextureHandle)> = Vec::new();
+    for (&(p, t, ox, oy), tex) in &view.tiles {
+        if p != i || t == tag {
+            continue;
+        }
+        let s = tag_scale(t);
         let (ow, oh) = (device_pixels(pw_pt, s) as f32, device_pixels(ph_pt, s) as f32);
         let [w, h] = tex.size();
         let (x, y) = (ox as f32, oy as f32);
-        paint_image_suppressed(&xf, painter, tex.id(), x / ow, y / oh, (x + w as f32) / ow, (y + h as f32) / oh, active_drag_suppress, false);
+        let uv = [x / ow, y / oh, (x + w as f32) / ow, (y + h as f32) / oh];
+        if older_tile_visible_and_unoccluded(uv, vis_uv, dw, dh, ts, |cx, cy| view.tiles.contains_key(&(i, tag, cx, cy))) {
+            older.push((s, uv, tex));
+        }
+    }
+    older.sort_by(|a, b| (b.0 / scale).ln().abs().total_cmp(&(a.0 / scale).ln().abs()));
+    for (_, [u0, v0, u1, v1], tex) in older {
+        paint_image_suppressed(&xf, painter, tex.id(), u0, v0, u1, v1, active_drag_suppress, false);
     }
     // Visible tiles, nearest the viewport centre first: each tile costs a full
     // page interpret, so the workers sharpen what is looked at before the edges.
@@ -3513,10 +3541,10 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     }
     view.objects.prepare(doc, tool == QuickTool::EditText && can_modify, ui.ctx(), keys);
     view.text_background.prepare(ui.ctx(), doc, view.line_editor.as_ref(), view.content.draft.as_ref(), scale);
-    let added = if editing_content { doc.added().to_vec() } else { Vec::new() };
-    let doc_links = if tool == QuickTool::Link { doc.links().to_vec() } else { Vec::new() };
+    let added = if editing_content { doc.added() } else { &[] };
+    let doc_links = if tool == QuickTool::Link { doc.links() } else { &[] };
     if editing_content {
-        crate::content_ui::after_refresh(view, &added);
+        crate::content_ui::after_refresh(view, added);
     } else {
         view.content.selected = None;
     }
@@ -3530,7 +3558,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     let wanted = (app.inferred_previews || app.link_preview_hover) && tool == QuickTool::Select && view.presentation.is_none();
     view.refs.update(ui.ctx(), doc, wanted);
     let env = PageEnv {
-        added: &added,
+        added,
         link_preview_size: app.link_preview_size,
         link_preview_hover: app.link_preview_hover,
         inferred_previews: app.inferred_previews,
@@ -3555,7 +3583,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
         custom_stamp: &custom_stamp,
         date_text: &date_text,
         doc,
-        doc_links: &doc_links,
+        doc_links,
         edge_delta,
         editing_content,
         form: &form,
@@ -3683,7 +3711,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     }
     if tool != QuickTool::EditText {
         view.image_selection = None;
-        crate::content_ui::release_image_selection(view, &added);
+        crate::content_ui::release_image_selection(view, added);
     }
     if editing_content {
         crate::content_ui::keys(ui.ctx(), keys, view, tool == QuickTool::EditText);
