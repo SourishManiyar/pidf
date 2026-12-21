@@ -650,6 +650,8 @@ pub struct DocView {
     /// Screen rects of the pages drawn last frame (hit-testing, tests, automation).
     screen_rects: Vec<(usize, Rect)>,
     screen_xforms: Vec<(usize, PageXform)>,
+    /// The pages' layout last worked out, and what for ([`DocView::cached_layout`]).
+    layout_cache: Option<zoom::CachedLayout>,
     /// Pixels per point last frame, for telling a rounding sliver of a page from a visible one.
     screen_ppp: f32,
     /// The scroll viewport on screen last frame.
@@ -1155,6 +1157,7 @@ impl DocView {
             page_sizes: info.pages.iter().map(|p| (p.width, p.height)).collect(),
             screen_rects: Vec::new(),
             screen_xforms: Vec::new(),
+            layout_cache: None,
             screen_ppp: 1.0,
             viewport_screen: Rect::NOTHING,
             zoom_anchor: None,
@@ -1454,7 +1457,9 @@ struct PageEnv<'a> {
     prefs: &'a comments::CommentPrefs,
     preparing: bool,
     prepare_tab_order: Option<&'a [(usize, usize)]>,
-    rects: &'a Vec<Rect>,
+    rects: &'a [Rect],
+    /// Each page's row ([`zoom::CachedLayout::row_bounds`]).
+    row_bounds: &'a [(f32, f32)],
     redact_mark: ([f64; 3], f64),
     scale: f32,
     selection_wheel: bool,
@@ -1470,7 +1475,8 @@ struct PageEnv<'a> {
     tool: QuickTool,
     units: crate::units::Unit,
     unobstructed: bool,
-    visible_pages: &'a Vec<usize>,
+    /// The row shown when not scrolling continuously (`shown_row`).
+    current_row: &'a [usize],
     y_shift: f32,
     fill_text_size: f64,
     fill_text_color: [f64; 3],
@@ -1924,11 +1930,12 @@ fn draw_pages(
         precise_scroll,
         prefs,
         preparing,
+        row_bounds,
         selection_wheel,
         single_paging,
         tool,
         unobstructed,
-        visible_pages,
+        current_row,
         y_shift,
         ..
     } = *env;
@@ -2028,8 +2035,19 @@ fn draw_pages(
         peek_link: None,
         hover_link: None,
     };
-    for &i in visible_pages {
-        draw_page(ui, view, &mut frame, i);
+    if view.continuous {
+        // Only the pages whose rows reach the band `draw_page` draws (the view and 400 points
+        // around it), a little wider for the snapping to pixels: it returns at once for the
+        // others. Rows only grow down the document, so finding them is a search, not a walk
+        // over every page.
+        let band = visible.expand(400.0).translate(-origin.to_vec2()).expand(2.0);
+        for i in zoom::visible_page_range(row_bounds, band.top(), band.bottom()) {
+            draw_page(ui, view, &mut frame, i);
+        }
+    } else {
+        for &i in current_row {
+            draw_page(ui, view, &mut frame, i);
+        }
     }
     let PageFrame {
         wanted,
@@ -3279,7 +3297,13 @@ fn refine_goto_point(mut scroll: egui::ScrollArea, view: &mut DocView, geometry:
 /// content fills the view, so there is nothing to scroll, and starts on a whole physical pixel
 /// as the layout's pages do, or their edges would blur and the seams between them open.
 fn vertical_placement(continuous: bool, rects: &[Rect], shown: &[usize], view_height: f32, margin: f32, pixels_per_point: f32) -> (f32, f32) {
-    let Some(r) = shown.iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union) else { return (0.0, 0.0) };
+    let union = shown.iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union);
+    vertical_placement_of(continuous, union, view_height, margin, pixels_per_point)
+}
+
+/// [`vertical_placement`] for pages whose rects make up `union` (`None`: no pages).
+fn vertical_placement_of(continuous: bool, union: Option<Rect>, view_height: f32, margin: f32, pixels_per_point: f32) -> (f32, f32) {
+    let Some(r) = union else { return (0.0, 0.0) };
     if fits_height(r, view_height, pixels_per_point) {
         return (((r.center().y - view_height / 2.0) * pixels_per_point).round() / pixels_per_point, view_height);
     }
@@ -3403,8 +3427,8 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     view.viewport_screen = avail;
     let (auto_delta, edge_delta) = auto_scroll_deltas(ui, view, avail, unobstructed, invert_middle);
 
-    let content_w = view.content_width(info, avail.width());
-    let rects = view.layout(info, content_w, ui.ctx().pixels_per_point());
+    let layout = view.cached_layout(info, doc.edit_generation(), avail.width(), ui.ctx().pixels_per_point());
+    let (content_w, rects, row_bounds) = (layout.content_w, layout.rects, layout.row_bounds);
     // When not scrolling continuously, only one row is shown at a time: the current page, or the
     // current two-page spread (with the cover rule). These indices drive paging, which pages are
     // drawn, and the content height (#752). Empty for a document with no pages.
@@ -3429,9 +3453,11 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     // The wheel may have turned the page above: draw the row it turned to. Measured from the old
     // row, the jump to the new page scrolled both out of view, a blank frame on every turn forward.
     let row = shown_row(view, &rects);
-    let visible_pages: Vec<usize> = if view.continuous { (0..rects.len()).collect() } else { row.clone() };
-    let (y_shift, content_h) =
-        vertical_placement(view.continuous, &rects, &visible_pages, avail.height(), view.margin(), ui.ctx().pixels_per_point());
+    let (y_shift, content_h) = if view.continuous {
+        vertical_placement_of(true, layout.all_union, avail.height(), view.margin(), ui.ctx().pixels_per_point())
+    } else {
+        vertical_placement(false, &rects, &row, avail.height(), view.margin(), ui.ctx().pixels_per_point())
+    };
 
     let mut scroll = page_scroll_area(
         ui,
@@ -3567,7 +3593,8 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
         tool,
         units,
         unobstructed,
-        visible_pages: &visible_pages,
+        row_bounds: &row_bounds,
+        current_row: &row,
         y_shift,
         fill_text_size: app.fill_text_size,
         fill_text_color: app.fill_text_color,
@@ -3608,7 +3635,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
         row_on_screen,
         stamp_placed,
     } = page_out;
-    view.single_edges = visible_pages.first().copied().filter(|_| !view.continuous).map(|page| {
+    view.single_edges = row.first().copied().filter(|_| !view.continuous).map(|page| {
         // At the top once the page's top edge shows where going to a page puts it (a gap
         // below the window's top). Within a point, as for wheel paging, so layout rounding
         // can't hide an edge.
@@ -3639,7 +3666,8 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     // the workers cannot cancel mid-operator. Fresh tiles go out once the pan settles;
     // pages with nothing on screen yet still queue.
     let pan_held = track_scroll(ui, view, &out, glide);
-    plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &visible_pages, tag, scale, sharp_held, pan_held, hand });
+    // Read only when not scrolling continuously: the row shown.
+    plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &row, tag, scale, sharp_held, pan_held, hand });
 
     let text_done = frame_overlays(ui, view, &env, primary_down, hover_text);
     if let Some(why) = view.objects.notice.take() {

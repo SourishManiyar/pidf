@@ -3690,3 +3690,89 @@ fn waiting_marks_are_dropped_when_their_pages_change() {
     assert_eq!(v.tool_marks(QuickTool::Redact, false, Some(0), true, &now), ToolMarks::None, "nothing marked");
     assert_eq!(app.session.get(id).unwrap().redaction_marks(), 0);
 }
+
+/// The pages' layout is worked out once and kept while nothing it depends on changes; after
+/// each thing that changes it, the layout kept is the one worked out afresh. The page count is
+/// one of them: pages inserted with the edit generation unchanged would otherwise keep the old
+/// rects.
+#[test]
+fn the_layout_is_kept_until_what_it_depends_on_changes() {
+    /// What `cached_layout` is handed besides the view.
+    struct Inputs {
+        info: DocInfo,
+        generation: u64,
+        width: f32,
+        ppp: f32,
+    }
+    let page = |w: f32, h: f32| pidf_render::PageInfo { width: w, height: h, label: String::new(), crop: [0.0, 0.0, w, h], rotation: 0 };
+    let info = DocInfo { pages: vec![page(300.0, 400.0), page(600.0, 500.0), page(300.0, 400.0)], ..Default::default() };
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults { layout: PageLayout::Single, continuous: true, ..Default::default() });
+    v.full_screen_fill = true;
+    let mut x = Inputs { info, generation: 1, width: 1000.0, ppp: 1.0 };
+    // The cached layout, checked against one worked out afresh.
+    let layout = |v: &mut DocView, x: &Inputs, what: &str| -> Arc<[Rect]> {
+        let cached = v.cached_layout(&x.info, x.generation, x.width, x.ppp);
+        let content_w = v.content_width(&x.info, x.width);
+        let (rects, rows) = v.layout_rows(&x.info, content_w, x.ppp);
+        assert_eq!((cached.content_w, &cached.rects[..], &cached.row_bounds[..]), (content_w, &rects[..], &rows[..]), "{what}");
+        assert_eq!(cached.all_union, rects.iter().copied().reduce(Rect::union), "{what}");
+        cached.rects
+    };
+    let mut last = layout(&mut v, &x, "first");
+    assert!(Arc::ptr_eq(&last, &layout(&mut v, &x, "again")), "kept while nothing changed");
+    // Scrolling moves the current page; in continuous view it sizes nothing.
+    v.current = 1;
+    assert!(Arc::ptr_eq(&last, &layout(&mut v, &x, "scrolled")), "kept while scrolling");
+    type Change = fn(&mut DocView, &mut Inputs);
+    let steps: [(&str, Change); 12] = [
+        ("zoom", |v, _| v.zoom *= 1.5),
+        ("rotation", |v, _| v.rotation = 90),
+        ("two-page view", |v, _| v.layout = PageLayout::TwoUp),
+        ("cover page", |v, _| v.cover = true),
+        ("page gaps", |v, _| v.show_page_gaps = !v.show_page_gaps),
+        ("window width", |_, x| x.width = 800.0),
+        ("pixels per point", |_, x| x.ppp = 2.0),
+        ("an edit", |_, x| {
+            x.info.pages[0].width = 500.0;
+            x.generation += 1;
+        }),
+        ("a page more, the generation unchanged", |_, x| x.info.pages.push(x.info.pages[2].clone())),
+        ("single page, not scrolling", |v, _| (v.layout, v.continuous, v.current) = (PageLayout::Single, false, 0)),
+        ("another page shown alone", |v, _| v.current = 1),
+        ("full screen", |v, _| v.enter_presentation()),
+    ];
+    for (what, change) in steps {
+        change(&mut v, &mut x);
+        let now = layout(&mut v, &x, what);
+        assert!(!Arc::ptr_eq(&last, &now), "{what}: worked out again");
+        last = now;
+    }
+}
+
+/// The pages whose rows reach a band are those a walk over every page finds, in single-page view
+/// and in two-page view with spreads of pages of different heights, and every page when the band
+/// isn't a number.
+#[test]
+fn the_pages_in_a_band_are_found_by_their_rows() {
+    let page = |w: f32, h: f32| pidf_render::PageInfo { width: w, height: h, label: String::new(), crop: [0.0, 0.0, w, h], rotation: 0 };
+    let info = DocInfo { pages: (0..9).map(|i| page(300.0, if i % 3 == 0 { 800.0 } else { 300.0 })).collect(), ..Default::default() };
+    for (layout, cover) in [(PageLayout::Single, false), (PageLayout::TwoUp, false), (PageLayout::TwoUp, true)] {
+        let mut v = DocView::new(DocId(1), &info, ViewDefaults { layout, continuous: true, ..Default::default() });
+        v.cover = cover;
+        let (rects, rows) = v.layout_rows(&info, v.content_width(&info, 1000.0), 1.0);
+        assert_eq!(rows.len(), rects.len());
+        for (rect, (top, bottom)) in rects.iter().zip(&rows) {
+            assert!(*top <= rect.top() && rect.bottom() <= *bottom, "{layout:?}: a page lies in its row");
+        }
+        let end = rows.last().map_or(0.0, |r| r.1);
+        for top in (-200..=(end as i32 + 200)).step_by(37) {
+            for height in [0.0, 1.0, 150.0, 900.0] {
+                let (top, bottom) = (top as f32, top as f32 + height);
+                let walked: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1 >= top && rows[i].0 <= bottom).collect();
+                let found: Vec<usize> = zoom::visible_page_range(&rows, top, bottom).collect();
+                assert_eq!(found, walked, "{layout:?} cover {cover}: band {top}..{bottom}");
+            }
+        }
+        assert_eq!(zoom::visible_page_range(&rows, f32::NAN, 10.0), 0..rows.len());
+    }
+}
