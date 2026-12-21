@@ -3,8 +3,8 @@ use crate::{InterpreterWarning, WarningSinkFn};
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, Null, ObjRef, Object, Stream};
 use kurbo::Affine;
 use std::any::Any;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -88,9 +88,14 @@ impl Cache {
 /// PiDF patch: a byte-budgeted cache of decoded images, keyed by everything a decode reads
 /// ([`DecodedImageKey`]). Image-heavy pages decode thousands of images; without this every tile
 /// and every scale decodes them all again. Entries hold owned pixels, so a hit never changes
-/// them; when an insert would pass the budget the whole map is dropped (a fresh epoch), which
-/// only costs re-decoding, and an image larger than the whole budget is never kept. The budget
-/// caps memory per interpreter cache. A poisoned lock decodes without the cache.
+/// them; when an insert would pass the budget, entries are dropped to make room, which only
+/// costs re-decoding, and an image larger than the whole budget is never kept. The budget caps
+/// memory per interpreter cache. A poisoned lock decodes without the cache.
+///
+/// PiDF patch (110): the entries dropped are the least recently used ones, until the new one
+/// fits; the whole map was dropped (a fresh epoch), so a page's images, drawn at every tile, went
+/// with an image drawn once. Decodes under way ([`DecodedEntry::Pending`]) aren't entries yet:
+/// they are never dropped, and keep their waiters.
 ///
 /// PiDF patch (91): a decode that fails is kept too, as the warnings it reported, so an
 /// image drawn again and again that doesn't decode (damaged data, a JPX or JBIG2 stream its
@@ -275,11 +280,74 @@ fn warnings_in(bits: u8) -> impl Iterator<Item = InterpreterWarning> {
 #[derive(Default)]
 struct DecodedImageCacheInner {
     map: HashMap<DecodedImageKey, DecodedEntry>,
+    /// PiDF patch (110): the entries kept in `map` (decoded or failed, never `Pending`), with
+    /// when each was last used and the bytes it counts. `bytes` is the sum of those.
+    kept: HashMap<DecodedImageKey, KeptEntry>,
+    /// PiDF patch (110): the keys of `kept` by last use, oldest first.
+    by_use: BTreeMap<u64, DecodedImageKey>,
+    /// PiDF patch (110): the tick of the next use.
+    clock: u64,
     bytes: usize,
     /// PiDF patch (32): how many keyed decodes ran (cache misses).
     decodes: usize,
     /// PiDF patch (82): how many of `decodes` were of masks (keys with `mask_output`).
     mask_decodes: usize,
+}
+
+/// PiDF patch (110): when a kept entry was last used ([`DecodedImageCacheInner::by_use`]), and
+/// what it counts towards the budget.
+#[derive(Clone, Copy)]
+struct KeptEntry {
+    used: u64,
+    size: usize,
+}
+
+impl DecodedImageCacheInner {
+    /// PiDF patch (110): `key`'s entry is used now, if it is kept.
+    fn touch(&mut self, key: &DecodedImageKey) {
+        let now = self.clock;
+        if let Some(kept) = self.kept.get_mut(key) {
+            self.by_use.remove(&kept.used);
+            kept.used = now;
+            self.by_use.insert(now, *key);
+            self.clock = now.wrapping_add(1);
+        }
+    }
+
+    /// PiDF patch (110): drop `key`'s kept entry, giving its bytes back. A decode under way for
+    /// it (`Pending`, never kept) is left alone.
+    fn forget(&mut self, key: &DecodedImageKey) {
+        if let Some(kept) = self.kept.remove(key) {
+            self.by_use.remove(&kept.used);
+            self.bytes = self.bytes.saturating_sub(kept.size);
+            if !matches!(self.map.get(key), Some(DecodedEntry::Pending)) {
+                self.map.remove(key);
+            }
+        }
+    }
+
+    /// PiDF patch (110): keep `entry` for `key`, counting `size` bytes, in place of any entry it
+    /// had, dropping the least recently used entries until it fits in `budget`.
+    fn keep(&mut self, key: DecodedImageKey, entry: DecodedEntry, size: usize, budget: usize) {
+        self.forget(&key);
+        while self.bytes.saturating_add(size) > budget {
+            let Some((_, oldest)) = self.by_use.pop_first() else {
+                // Nothing kept left, so nothing is counted either.
+                self.bytes = 0;
+                break;
+            };
+            if let Some(kept) = self.kept.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(kept.size);
+                self.map.remove(&oldest);
+            }
+        }
+        let now = self.clock;
+        self.clock = now.wrapping_add(1);
+        self.by_use.insert(now, key);
+        self.kept.insert(key, KeptEntry { used: now, size });
+        self.bytes = self.bytes.saturating_add(size);
+        self.map.insert(key, entry);
+    }
 }
 
 impl DecodedImageCache {
@@ -342,11 +410,16 @@ impl DecodedImageCache {
         let claimed = loop {
             match locked.map.get(&key) {
                 Some(DecodedEntry::Decoded(val)) => match val.downcast_ref::<T>() {
-                    Some(hit) => return Some(hit.clone()),
+                    Some(hit) => {
+                        let hit = hit.clone();
+                        locked.touch(&key);
+                        return Some(hit);
+                    }
                     None => break false,
                 },
                 Some(DecodedEntry::Failed(bits)) => {
                     let bits = *bits;
+                    locked.touch(&key);
                     drop(locked);
                     note_stream_limited(bits & STREAM_LIMITED != 0);
                     warnings_in(bits).for_each(|warning| sink(warning));
@@ -398,7 +471,9 @@ impl DecodedImageCache {
         match locked.map.get(&key) {
             Some(DecodedEntry::Decoded(existing)) => {
                 if let Some(existing) = existing.downcast_ref::<T>() {
-                    return Some(existing.clone());
+                    let existing = existing.clone();
+                    locked.touch(&key);
+                    return Some(existing);
                 }
             }
             Some(DecodedEntry::Failed(_)) if val.is_none() => return None,
@@ -417,23 +492,16 @@ impl DecodedImageCache {
         if size > budget {
             return val;
         }
-        if locked.bytes.saturating_add(size) > budget {
-            // PiDF patch (108): decodes under way keep their marks.
-            locked
-                .map
-                .retain(|_, entry| matches!(entry, DecodedEntry::Pending));
-            locked.bytes = 0;
-        }
         let entry = match &val {
             Some(val) => DecodedEntry::Decoded(Box::new(val.clone())),
             // Here only when a limit of its stream refused the mask that left it out (above).
             None if truncated => DecodedEntry::Failed(reported | STREAM_LIMITED),
             None => DecodedEntry::Failed(reported),
         };
-        // An entry replaced (a failure another thread kept) isn't given back: the budget
-        // errs towards a fresh epoch.
-        locked.bytes = locked.bytes.saturating_add(size);
-        locked.map.insert(key, entry);
+        // PiDF patch (110): the least recently used entries make room; an entry replaced (a
+        // failure another thread kept) gives its bytes back, and decodes under way keep their
+        // marks (108).
+        locked.keep(key, entry, size, budget);
         val
     }
 }
@@ -610,5 +678,129 @@ mod decoded_image_cache_tests {
             }
             assert_eq!(cache.decodes(), 1);
         }
+    }
+
+    /// The key of image `n`.
+    fn key_of(n: usize) -> DecodedImageKey {
+        DecodedImageKey { dict_at: n, ..key() }
+    }
+
+    /// Image `n` from `cache` within a 30-byte budget, 10 bytes of `n`; whether it was decoded.
+    fn draw(cache: &DecodedImageCache, n: usize) -> bool {
+        let sink: WarningSinkFn = Arc::new(|_| {});
+        let mut decoded = false;
+        let got = cache.get_or_insert_with(Some(key_of(n)), 30, Vec::len, &sink, |_| {
+            decoded = true;
+            Some(vec![n as u8; 10])
+        });
+        assert_eq!(got, Some(vec![n as u8; 10]));
+        decoded
+    }
+
+    /// PiDF patch (110): past its budget the cache drops the least recently used images, not
+    /// all of them: with room for three, using the first again and then adding a fourth drops
+    /// the second, and keeps the first, the third and the fourth.
+    #[test]
+    fn past_its_budget_the_least_recently_used_image_goes() {
+        let cache = DecodedImageCache::new();
+        assert!(draw(&cache, 1) && draw(&cache, 2) && draw(&cache, 3), "each decoded once");
+        assert!(!draw(&cache, 1), "kept");
+        assert!(draw(&cache, 4), "a fourth: the second, least recently used, makes room");
+        assert!(!draw(&cache, 1), "the first stays");
+        assert!(!draw(&cache, 3), "the third stays");
+        assert!(!draw(&cache, 4), "the fourth stays");
+        assert!(draw(&cache, 2), "the second went");
+        assert_eq!(cache.decodes(), 5);
+        let locked = cache.inner.state.lock().expect("not poisoned");
+        assert_eq!((locked.bytes, locked.kept.len(), locked.by_use.len(), locked.map.len()), (30, 3, 3, 3));
+    }
+
+    /// PiDF patch (110): a failure kept for an image counts as an entry too, and a hit on it
+    /// keeps it: its warnings are reported again without decoding.
+    #[test]
+    fn a_kept_failure_is_used_and_aged_like_an_image() {
+        let cache = DecodedImageCache::new();
+        let reported = Arc::new(AtomicUsize::new(0));
+        let sink: WarningSinkFn = {
+            let reported = reported.clone();
+            Arc::new(move |_| {
+                reported.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        let fail = |cache: &DecodedImageCache| {
+            let mut decoded = false;
+            let got: Option<Vec<u8>> = cache.get_or_insert_with(Some(key_of(9)), 400, Vec::len, &sink, |sink| {
+                decoded = true;
+                sink(InterpreterWarning::ImageDecodeFailure);
+                None
+            });
+            assert_eq!(got, None);
+            decoded
+        };
+        let image = |cache: &DecodedImageCache, n: usize| {
+            let sink: WarningSinkFn = Arc::new(|_| {});
+            let mut decoded = false;
+            cache.get_or_insert_with(Some(key_of(n)), 400, Vec::len, &sink, |_| {
+                decoded = true;
+                Some(vec![0_u8; 100])
+            });
+            decoded
+        };
+        assert!(fail(&cache));
+        assert!(image(&cache, 1) && image(&cache, 2));
+        assert!(!fail(&cache), "the failure is kept, and now used most recently");
+        assert!(image(&cache, 3), "the first image makes room, not the failure");
+        assert!(!fail(&cache), "the failure stays");
+        assert!(image(&cache, 1), "the first image went");
+        assert_eq!(reported.load(Ordering::Relaxed), 3, "every draw of the failure reports it");
+    }
+
+    /// PiDF patch (110): an image being decoded is never dropped to make room, so a thread that
+    /// asks for it while the cache overflows still waits for that decode instead of decoding it
+    /// again; it is kept once its decode ends.
+    #[test]
+    fn a_decode_under_way_is_never_dropped_to_make_room() {
+        let cache = DecodedImageCache::new();
+        let sink: WarningSinkFn = Arc::new(|_| {});
+        let (started, finish) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let decoder = {
+            let (cache, sink, started, finish) = (cache.clone(), sink.clone(), started.clone(), finish.clone());
+            std::thread::spawn(move || {
+                cache.get_or_insert_with(Some(key_of(0)), 30, Vec::len, &sink, |_| {
+                    started.wait();
+                    finish.wait();
+                    Some(vec![7_u8; 10])
+                })
+            })
+        };
+        started.wait();
+        // Far past the budget while image 0 is being decoded.
+        for n in 1..=10 {
+            assert!(draw(&cache, n));
+        }
+        {
+            let locked = cache.inner.state.lock().expect("not poisoned");
+            assert!(matches!(locked.map.get(&key_of(0)), Some(DecodedEntry::Pending)), "still marked");
+            assert!(!locked.kept.contains_key(&key_of(0)), "not an entry to drop");
+            assert_eq!(locked.bytes, 30);
+        }
+        // A thread asking for it now waits for the decode under way.
+        let waiter = {
+            let (cache, sink) = (cache.clone(), sink.clone());
+            std::thread::spawn(move || {
+                let mut decoded = false;
+                let got = cache.get_or_insert_with(Some(key_of(0)), 30, Vec::len, &sink, |_| {
+                    decoded = true;
+                    Some(vec![1_u8; 10])
+                });
+                (got, decoded)
+            })
+        };
+        finish.wait();
+        assert_eq!(decoder.join().expect("the decoder ends"), Some(vec![7; 10]));
+        assert_eq!(waiter.join().expect("the waiter ends"), (Some(vec![7; 10]), false), "waited, not decoded again");
+        let locked = cache.inner.state.lock().expect("not poisoned");
+        assert!(matches!(locked.map.get(&key_of(0)), Some(DecodedEntry::Decoded(_))), "kept once decoded");
+        assert_eq!((locked.bytes, locked.kept.len()), (30, 3));
     }
 }
