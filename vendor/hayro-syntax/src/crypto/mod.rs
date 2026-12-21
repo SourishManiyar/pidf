@@ -214,7 +214,7 @@ fn decryptor(
     };
 
     let mut decryption_key = if revision <= 4 {
-        // PiDF patch: (see vendor/README.md hayro-syntax (14)) the password is tried as
+        // PiDF patch: (see vendor/hayro-syntax/PATCHES.md (14)) the password is tried as
         // given and then in PDFDocEncoding, which revisions 2–4 specify.
         let mut found = Err(DecryptionError::PasswordProtected);
         for candidate in legacy_passwords(password) {
@@ -236,7 +236,7 @@ fn decryptor(
         }
         found?
     } else {
-        // PiDF patch: (see vendor/README.md hayro-syntax (16)) the password is tried in its
+        // PiDF patch: (see vendor/hayro-syntax/PATCHES.md (16)) the password is tried in its
         // SASLprep form, which revisions 5–6 specify, and then as given.
         let mut found = Err(DecryptionError::PasswordProtected);
         for candidate in aes256_passwords(password) {
