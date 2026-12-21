@@ -2,21 +2,9 @@
 //! also when the field already has the keyboard, and asking again while the field is composing
 //! with an IME leaves the composition alone (the find bar and the Search panel).
 
+use crate::support::harnesses::form_inline as harness;
 use egui_kittest::Harness;
 use pidf_ui_egui::PiDFApp;
-
-fn harness() -> Harness<'static, PiDFApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PiDFApp::new();
-        app.run_inline = true;
-        app.set_option("language", "en").unwrap();
-        app.open_bytes("form.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
-        app.set_option("left", "closed").unwrap();
-        app
-    });
-    h.run_steps(4);
-    h
-}
 
 fn query(h: &Harness<'static, PiDFApp>) -> String {
     h.state().views[0].find.as_ref().unwrap().query.clone()

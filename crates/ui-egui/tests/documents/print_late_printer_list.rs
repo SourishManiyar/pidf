@@ -1,22 +1,12 @@
 //! A printer list that arrives late must not undo what was picked while it was being read, when
 //! the printer it names is the one the dialog already has.
 
+use crate::support::harnesses::form as harness;
 use egui_kittest::Harness;
 use pidf_engine::print::spool::Printer;
 use pidf_engine::print::{PAPERS, SizeMode};
 use pidf_ui_egui::{PiDFApp, PrinterSetup};
 use std::sync::{Arc, Mutex};
-
-fn harness() -> Harness<'static, PiDFApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PiDFApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_bytes("form.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
-        app
-    });
-    h.run_steps(4);
-    h
-}
 
 fn wait_for_list(h: &mut Harness<'static, PiDFApp>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

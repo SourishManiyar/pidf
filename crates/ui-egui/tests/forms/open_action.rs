@@ -283,7 +283,7 @@ fn open_parameters_wait_with_their_file_behind_a_password_prompt_and_a_full_queu
         std::fs::write(&path, bytes).unwrap();
         path.to_string_lossy().into_owned()
     };
-    let locked = file("locked.pdf", crate::editing::encrypted(fixture(NAMED), pidf_cos::Algorithm::Aes256, "reader", "owner", -4));
+    let locked = file("locked.pdf", crate::support::fixtures::encrypted(fixture(NAMED), pidf_cos::Algorithm::Aes256, "reader", "owner", -4));
     let others: Vec<String> = (0..16).map(|i| file(&format!("other-{i:02}.pdf"), fixture(""))).collect();
     let manual = file("manual.pdf", fixture(NAMED));
     let (first, rest, last) = (locked.clone(), others.clone(), manual.clone());

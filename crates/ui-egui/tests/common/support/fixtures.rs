@@ -35,3 +35,30 @@ pub fn pdf_pages(count: usize) -> Vec<u8> {
     out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
     out
 }
+
+/// `bytes` rewritten encrypted.
+pub fn encrypted(bytes: Vec<u8>, algorithm: pidf_cos::Algorithm, user: &str, owner: &str, permissions: i32) -> Vec<u8> {
+    let mut doc = pidf_cos::Document::open(std::sync::Arc::new(bytes)).unwrap();
+    doc.set_encryption(&pidf_cos::NewEncryption {
+        algorithm,
+        user_password: user,
+        owner_password: owner,
+        permissions,
+        encrypt_metadata: true,
+        seed: [4; 32],
+    })
+    .unwrap();
+    pidf_cos::write_full(&doc, &Default::default()).unwrap()
+}
+
+/// A one-page contract ("Please sign below") with no fields, for the signing tests.
+pub const CONTRACT: &[u8] = b"%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
+4 0 obj << /Length 45 >> stream
+BT /F1 14 Tf 20 150 Td (Please sign below) Tj ET
+endstream endobj
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+trailer << /Root 1 0 R >>
+%%EOF";

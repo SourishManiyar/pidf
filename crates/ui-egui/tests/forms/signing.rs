@@ -1,22 +1,13 @@
 //! Use a certificate in the real shell: draw a signature, create a digital ID, sign, validate.
 
 use crate::support;
+use crate::support::fixtures::CONTRACT as FIXTURE;
+use crate::support::harnesses::contract as harness;
 use egui::{Pos2, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use pidf_engine::SignatureStatus;
 use pidf_ui_egui::{Dialog, PiDFApp, QuickTool, RightPanel, SignStep};
-
-const FIXTURE: &[u8] = b"%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
-3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj
-4 0 obj << /Length 45 >> stream
-BT /F1 14 Tf 20 150 Td (Please sign below) Tj ET
-endstream endobj
-5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
-trailer << /Root 1 0 R >>
-%%EOF";
 
 /// A fresh folder per call: tests run in parallel and must not remove each other's files.
 fn dir() -> std::path::PathBuf {
@@ -26,20 +17,6 @@ fn dir() -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
-}
-
-fn harness(dir: std::path::PathBuf) -> Harness<'static, PiDFApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
-        let mut app = PiDFApp::new();
-        app.set_option("language", "en").unwrap();
-        app.open_bytes("contract.pdf", None, FIXTURE.to_vec()).expect("opens");
-        app.set_option("left", "closed").unwrap();
-        app.export_dir_override = Some(dir.to_string_lossy().into_owned());
-        app.save_override = Some(dir.join("contract_signed.pdf").to_string_lossy().into_owned());
-        app
-    });
-    h.run_steps(6);
-    h
 }
 
 fn at(h: &Harness<'static, PiDFApp>, x: f32, y: f32) -> Pos2 {

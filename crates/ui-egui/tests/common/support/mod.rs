@@ -9,6 +9,7 @@ use egui_kittest::Harness;
 use pidf_ui_egui::{PiDFApp, i18n, theme};
 
 pub mod fixtures;
+pub mod harnesses;
 pub mod input;
 pub mod view;
 

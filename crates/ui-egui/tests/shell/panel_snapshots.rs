@@ -5,7 +5,7 @@
 //! and a reviewer can read a change in the diff. Positions are left out, so moving a widget is not
 //! a change but adding, removing or renaming one is.
 //!
-//! `UPDATE_SNAPSHOTS=1 cargo test -p pidf-ui-egui --test it panel_snapshots` rewrites the files.
+//! `UPDATE_SNAPSHOTS=1 cargo test -p pidf-ui-egui --test shell panel_snapshots` rewrites the files.
 
 use egui::accesskit::{Role, Toggled};
 use egui_kittest::kittest::{NodeT, Queryable};

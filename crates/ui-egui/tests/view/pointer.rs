@@ -1947,7 +1947,7 @@ fn a_shift_click_where_two_pages_touch_keeps_what_it_selected() {
 /// and opens the page's menu, whose field entries would only be refused.
 #[test]
 fn with_prepare_on_a_locked_document_a_right_click_on_a_field_selects_nothing() {
-    let locked = crate::editing::encrypted(comment_and_checkbox_pdf(), pidf_cos::Algorithm::Aes256, "", "owner", -1 ^ 8);
+    let locked = crate::support::fixtures::encrypted(comment_and_checkbox_pdf(), pidf_cos::Algorithm::Aes256, "", "owner", -1 ^ 8);
     let mut h = open(locked, "150", false);
     // Prepare doesn't open on such a document; it stays open on a tab switched to one.
     h.state_mut().left = pidf_ui_egui::LeftPanel::Tool("form");

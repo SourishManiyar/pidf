@@ -2584,23 +2584,10 @@ fn protected(user: &str, owner: &str, permissions: i32) -> Vec<u8> {
     protected_with(pidf_cos::Algorithm::Aes256, user, owner, permissions)
 }
 
+use crate::support::fixtures::encrypted;
+
 fn protected_with(algorithm: pidf_cos::Algorithm, user: &str, owner: &str, permissions: i32) -> Vec<u8> {
     encrypted(fixture(2), algorithm, user, owner, permissions)
-}
-
-/// `bytes` rewritten encrypted.
-pub(crate) fn encrypted(bytes: Vec<u8>, algorithm: pidf_cos::Algorithm, user: &str, owner: &str, permissions: i32) -> Vec<u8> {
-    let mut doc = pidf_cos::Document::open(std::sync::Arc::new(bytes)).unwrap();
-    doc.set_encryption(&pidf_cos::NewEncryption {
-        algorithm,
-        user_password: user,
-        owner_password: owner,
-        permissions,
-        encrypt_metadata: true,
-        seed: [4; 32],
-    })
-    .unwrap();
-    pidf_cos::write_full(&doc, &Default::default()).unwrap()
 }
 
 #[test]
