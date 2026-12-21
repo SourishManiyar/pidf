@@ -24,10 +24,14 @@ struct Limits {
     /// How long a connection refused after a reply is kept half-open, discarding input, so the
     /// reply is not lost to a reset (see [`close_after_reply`]).
     linger: std::time::Duration,
-    /// How many refused connections may linger at once. A lingering connection has given back
-    /// its place among [`Self::max_unauthenticated`], so this is what bounds their threads;
+    /// How many lingering connections may drain replies at once. A lingering connection has given
+    /// back its place among [`Self::max_unauthenticated`], so this is what bounds their threads;
     /// beyond it a refused connection is closed at once.
     max_lingering: usize,
+    /// Most connections open at once, authenticated or not ([`MAX_CONNECTIONS`]).
+    max_connections: usize,
+    /// Longest line read after authentication ([`MAX_POST_AUTH_LINE`]).
+    max_post_auth_line: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +41,8 @@ const LIMITS: Limits = Limits {
     write_timeout: std::time::Duration::from_secs(30),
     linger: std::time::Duration::from_secs(1),
     max_lingering: 8,
+    max_connections: MAX_CONNECTIONS,
+    max_post_auth_line: MAX_POST_AUTH_LINE,
 };
 
 /// One of a limited number of places, given back when dropped: a place among
@@ -154,12 +160,20 @@ fn serve_with(client: ControlClient, limits: Limits) -> std::io::Result<Endpoint
     let expected = token.clone();
     let waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let lingering = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::Builder::new().name("pidf-control".into()).spawn(move || {
         for stream in accepted(listener.incoming(), || std::thread::sleep(ACCEPT_RETRY)) {
             let _ = stream.set_write_timeout(Some(limits.write_timeout));
+            let Some(conn_slot) = Slot::take(&active, limits.max_connections) else {
+                let mut write = stream;
+                let e = rpc_error(Value::Null, -32003, "too many connections; try again later");
+                let _ = writeln!(write, "{e}").and_then(|_| write.flush());
+                continue;
+            };
             // Admitted only while fewer than the limit wait to authenticate: refused on the
             // accepting thread, so a refused connection costs no thread at all.
             let Some(slot) = Slot::take(&waiting, limits.max_unauthenticated) else {
+                drop(conn_slot);
                 let mut write = stream;
                 let e = rpc_error(Value::Null, -32003, "too many connections waiting to authenticate; try again later");
                 let _ = writeln!(write, "{e}").and_then(|_| write.flush());
@@ -169,6 +183,8 @@ fn serve_with(client: ControlClient, limits: Limits) -> std::io::Result<Endpoint
             let expected = expected.clone();
             let lingering = lingering.clone();
             let _ = std::thread::Builder::new().name("pidf-control-conn".into()).spawn(move || {
+                // Held for as long as the connection is open, authenticated or not.
+                let _conn_slot = conn_slot;
                 // Held until `auth` succeeds; given back however this thread ends.
                 let mut slot = Some(slot);
                 let Ok(read) = stream.try_clone() else { return };
@@ -177,9 +193,9 @@ fn serve_with(client: ControlClient, limits: Limits) -> std::io::Result<Endpoint
                 let mut reader = BufReader::new(Reading { stream: read, until: Some(std::time::Instant::now() + limits.auth_deadline) });
                 let mut buf = Vec::new();
                 loop {
-                    // Until `auth` succeeds, lines are capped at MAX_AUTH_LINE; afterwards they
-                    // are read whole, as before.
-                    let max = if authed { usize::MAX } else { MAX_AUTH_LINE };
+                    // Before `auth`, lines are capped at MAX_AUTH_LINE; afterwards at
+                    // `limits.max_post_auth_line` (MAX_POST_AUTH_LINE).
+                    let max = if authed { limits.max_post_auth_line } else { MAX_AUTH_LINE };
                     match read_line_limited(&mut reader, &mut buf, max) {
                         Ok(LineRead::Line) => {}
                         // The deadline passed before `auth`: say so and close.
@@ -195,7 +211,12 @@ fn serve_with(client: ControlClient, limits: Limits) -> std::io::Result<Endpoint
                         // End of stream or a failed read ends the connection, as before.
                         Ok(LineRead::End) | Err(_) => break,
                         Ok(LineRead::TooLong) => {
-                            let e = rpc_error(Value::Null, -32600, &format!("request line longer than {max} bytes before auth"));
+                            let message = if authed {
+                                format!("request line longer than {max} bytes")
+                            } else {
+                                format!("request line longer than {max} bytes before auth")
+                            };
+                            let e = rpc_error(Value::Null, -32600, &message);
                             let place = refuse(&mut slot, &lingering, limits);
                             if writeln!(write, "{e}").and_then(|_| write.flush()).is_ok() {
                                 close_after_reply(reader.get_mut(), place, limits.linger);
@@ -258,6 +279,17 @@ fn serve_with(client: ControlClient, limits: Limits) -> std::io::Result<Endpoint
 /// `auth`, about a hundred bytes; a longer line is refused without buffering the rest of it.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_AUTH_LINE: usize = 4 * 1024;
+
+/// Longest line read after authentication (1 MiB). Requests carry keys, clicks, option values,
+/// paths and text to type; none comes near it (screenshots travel in replies, which it doesn't
+/// bound). Read whole, one line could ask for any amount of memory.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_POST_AUTH_LINE: usize = 1024 * 1024;
+
+/// Most client connections open at once, authenticated or not: each holds a thread. Past it a
+/// connection is refused on the accepting thread.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CONNECTIONS: usize = 16;
 
 /// What [`read_line_limited`] found.
 #[cfg(not(target_arch = "wasm32"))]
@@ -403,6 +435,8 @@ mod transport_tests {
         write_timeout: std::time::Duration::from_secs(5),
         linger: std::time::Duration::from_secs(1),
         max_lingering: 2,
+        max_connections: 8,
+        max_post_auth_line: super::MAX_POST_AUTH_LINE,
     };
 
     /// The next line the server sends, as JSON, or `None` when it closed the connection instead.
@@ -611,5 +645,82 @@ mod transport_tests {
         assert_eq!(reply(&mut r)["error"]["code"], -32700, "a long line after auth is parsed, not refused");
         writeln!(w, "y").unwrap();
         assert_eq!(reply(&mut r)["error"]["code"], -32700, "and the connection is still open");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_overlong_line_after_auth_is_refused() {
+        use std::io::{BufReader, Write};
+        let limits = super::Limits { max_post_auth_line: 256, ..TEST_LIMITS };
+        let (_control, client) = crate::control::attach(&egui::Context::default());
+        let ep = super::serve_with(client, limits).unwrap();
+        let s = connect(ep.port);
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        let auth = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "auth", "params": { "token": ep.token } });
+        writeln!(w, "{auth}").unwrap();
+        assert_eq!(next_line(&mut r).unwrap()["result"]["ok"], true);
+        w.write_all(&vec![b'x'; limits.max_post_auth_line + 1]).unwrap();
+        let reply = next_line(&mut r).expect("overlong post-auth line refused");
+        assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        assert!(next_line(&mut r).is_none(), "and closed");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_connections_are_bounded() {
+        use std::io::{BufReader, Write};
+        let limits = super::Limits { max_connections: 2, max_unauthenticated: 2, ..TEST_LIMITS };
+        let (_control, client) = crate::control::attach(&egui::Context::default());
+        let ep = super::serve_with(client, limits).unwrap();
+        let auth = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "auth", "params": { "token": ep.token } });
+
+        let first = connect(ep.port);
+        let mut r1 = BufReader::new(first.try_clone().unwrap());
+        writeln!(first.try_clone().unwrap(), "{auth}").unwrap();
+        assert_eq!(next_line(&mut r1).unwrap()["result"]["ok"], true);
+
+        let second = connect(ep.port);
+        let mut r2 = BufReader::new(second.try_clone().unwrap());
+        writeln!(second.try_clone().unwrap(), "{auth}").unwrap();
+        assert_eq!(next_line(&mut r2).unwrap()["result"]["ok"], true);
+
+        // Both authenticated (unauthenticated slots free), yet max_connections (2) is full.
+        let mut r3 = BufReader::new(connect(ep.port));
+        let refused = next_line(&mut r3).expect("third connection refused");
+        assert_eq!(refused["error"]["code"], -32003, "{refused}");
+        assert!(next_line(&mut r3).is_none(), "and closed");
+
+        drop(r1);
+        drop(first);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let fourth = connect(ep.port);
+        let mut r4 = BufReader::new(fourth.try_clone().unwrap());
+        writeln!(fourth.try_clone().unwrap(), "{auth}").unwrap();
+        assert_eq!(next_line(&mut r4).unwrap()["result"]["ok"], true, "slot freed after close");
+    }
+
+    /// The cap counts connections still waiting to authenticate as well: with room for four of
+    /// those but two connections in all, one authenticated and one waiting leave no room.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_connection_cap_counts_authenticated_and_waiting_connections_together() {
+        use std::io::{BufReader, Write};
+        let limits = super::Limits { max_connections: 2, max_unauthenticated: 4, ..TEST_LIMITS };
+        let (_control, client) = crate::control::attach(&egui::Context::default());
+        let ep = super::serve_with(client, limits).unwrap();
+        let auth = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "auth", "params": { "token": ep.token } });
+        let authed = connect(ep.port);
+        let mut r1 = BufReader::new(authed.try_clone().unwrap());
+        writeln!(authed.try_clone().unwrap(), "{auth}").unwrap();
+        assert_eq!(next_line(&mut r1).unwrap()["result"]["ok"], true);
+        // Connected, not yet authenticated.
+        let _waiting = connect(ep.port);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut r3 = BufReader::new(connect(ep.port));
+        let refused = next_line(&mut r3).expect("a third connection is refused");
+        assert_eq!(refused["error"]["code"], -32003, "{refused}");
+        assert_eq!(refused["error"]["message"], "too many connections; try again later", "{refused}");
+        assert!(next_line(&mut r3).is_none(), "and closed");
     }
 }
