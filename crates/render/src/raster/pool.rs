@@ -661,7 +661,7 @@ pub(super) fn worker(
                         }) {
                             Some(pdf) => {
                                 let shared_generation = pdf.is_some();
-                                (pdf, RenderCache::new(), shared_generation)
+                                (pdf, std::cell::RefCell::new(RenderCache::new()), shared_generation)
                             }
                             None => {
                                 let pdf = if !request_cancelled.load(Ordering::Acquire)
@@ -672,7 +672,7 @@ pub(super) fn worker(
                                 } else {
                                     None
                                 };
-                                (pdf, RenderCache::new(), false)
+                                (pdf, std::cell::RefCell::new(RenderCache::new()), false)
                             }
                         }
                     };
@@ -747,6 +747,11 @@ pub(super) fn worker(
                     gate.entered.wait();
                     gate.release.wait();
                 }
+                // The cache is kept from request to request, text requests included: start a
+                // fresh one once it holds too much (`cache_is_full`).
+                if super::cache_is_full(&cache.borrow()) {
+                    *cache.borrow_mut() = RenderCache::new();
+                }
                 let settings = warning_settings(&worker_settings(&config, &request_cancelled), warnings.clone());
                 lock(&warnings).clear();
                 let r = catch_unwind(AssertUnwindSafe(|| {
@@ -755,7 +760,7 @@ pub(super) fn worker(
                         panic!("injected page panic");
                     }
                     match pdf {
-                        Some(pdf) => render_page(pdf, cache, &settings, &config, req),
+                        Some(pdf) => render_page(pdf, &cache.borrow(), &settings, &config, req),
                         None => Err(("the document could not be parsed".into(), false)),
                     }
                 }))

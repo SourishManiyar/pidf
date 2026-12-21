@@ -90,6 +90,23 @@ impl<'a> RenderCache<'a> {
             outline_cache: Rc::new(RefCell::new(HashMap::new())),
         }
     }
+
+    /// PiDF patch (34): the interpreter cache this render cache reads fonts, objects and
+    /// images through, so that text extraction of a document can share the fonts its renders
+    /// parsed instead of parsing them again for every page.
+    pub fn interpreter_cache(&self) -> &InterpreterCache<'a> {
+        &self.interpreter_cache
+    }
+
+    /// PiDF patch (34): how many glyph outlines this cache holds, so that an owner that keeps
+    /// it for a whole document can start a fresh one once it has grown too large (outlines
+    /// have no budget of their own). 0 while the outlines are being used.
+    pub fn outline_count(&self) -> usize {
+        self.outline_cache
+            .try_borrow()
+            .map(|outlines| outlines.len())
+            .unwrap_or(0)
+    }
 }
 
 /// PiDF patch: replacement colours for the "reading colours" view setting (Acrobat's

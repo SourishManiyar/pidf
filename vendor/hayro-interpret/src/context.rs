@@ -43,6 +43,16 @@ std::thread_local! {
     // nesting limits: every form on it is nested in the ones before it.
     static FORMS_DRAWING: RefCell<Vec<hayro_syntax::object::ObjectIdentifier>> =
         const { RefCell::new(Vec::new()) };
+    // PiDF patch (107): how many fonts this thread loaded into an interpreter cache.
+    static FONT_LOADS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// PiDF patch (107): how many fonts this thread has loaded (parsed from their dictionaries
+/// into an [`InterpreterCache`]) since it started, for tests: a font a cache already holds
+/// isn't loaded again, so a pass over a document through one cache loads each font once.
+#[doc(hidden)]
+pub fn font_loads_on_this_thread() -> usize {
+    FONT_LOADS.with(core::cell::Cell::get)
 }
 
 /// PiDF patch: decoded content-stream bytes one page may hold at once: its contents, and
@@ -226,6 +236,23 @@ impl<'a> InterpreterCache<'a> {
     /// once however many images or colours use it.
     pub fn indexed_lookup_reads(&self) -> usize {
         self.object_cache.indexed_lookup_reads()
+    }
+
+    /// PiDF patch (107): how many fonts this cache holds (fonts that failed to load
+    /// included). With [`Self::object_count`], what lets an owner that keeps the cache for a
+    /// whole document start a fresh one once it has grown too large: unlike decoded images,
+    /// fonts and objects have no budget of their own. 0 while the fonts are being used.
+    pub fn font_count(&self) -> usize {
+        self.font_cache
+            .try_borrow()
+            .map(|fonts| fonts.len())
+            .unwrap_or(0)
+    }
+
+    /// PiDF patch (107): how many objects (colour spaces, functions, patterns, profiles) this
+    /// cache holds. 0 when its lock is poisoned.
+    pub fn object_count(&self) -> usize {
+        self.object_cache.len()
     }
 }
 
@@ -650,6 +677,8 @@ impl<'a> Context<'a> {
             font_cache
                 .entry(cache_key)
                 .or_insert_with(|| {
+                    // PiDF patch (107): counted for tests.
+                    FONT_LOADS.with(|loads| loads.set(loads.get().saturating_add(1)));
                     Font::new(
                         font_dict,
                         &self.settings.font_resolver,

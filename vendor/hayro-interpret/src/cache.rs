@@ -51,6 +51,11 @@ impl Cache {
         self.2.load(Ordering::Relaxed)
     }
 
+    /// PiDF patch (107): how many objects the cache holds; 0 when its lock is poisoned.
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().map(|locked| locked.len()).unwrap_or(0)
+    }
+
     pub(crate) fn get_or_insert_with<T: Clone + Send + Sync + 'static>(
         &self,
         id: u128,
@@ -151,6 +156,16 @@ const STREAM_LIMITED: u8 = 128;
 
 std::thread_local! {
     static LEFT_OUT_BY_STREAM_LIMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // PiDF patch (107): how many keyed decodes this thread ran.
+    static IMAGE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// PiDF patch (107): how many images this thread decoded for a [`DecodedImageCache`] (its
+/// misses, whichever cache they were for) since it started, for tests: what one pass over a
+/// document, or one render thread, decoded, however many caches it used.
+#[doc(hidden)]
+pub fn image_decodes_on_this_thread() -> usize {
+    IMAGE_DECODES.with(std::cell::Cell::get)
 }
 
 /// PiDF patch (73): note, wherever a decode reports `ContentTruncated` for an image or a kept
@@ -284,6 +299,7 @@ impl DecodedImageCache {
             })
         };
         let val = f(&recording);
+        IMAGE_DECODES.with(|decodes| decodes.set(decodes.get().saturating_add(1)));
         let reported = reported.load(Ordering::Relaxed);
         let Ok(mut locked) = self.inner.lock() else {
             return val;

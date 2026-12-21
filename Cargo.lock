@@ -4823,6 +4823,7 @@ dependencies = [
  "pidf-geom",
  "pidf-oracle",
  "pidf-testkit",
+ "self_cell",
  "serde",
  "serde_json",
  "skrifa 0.44.0",

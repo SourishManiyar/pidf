@@ -31,6 +31,9 @@ url = "2.5"
 # Tells combining marks (bidi class NSM: general categories Mn and Me) in extracted text; the
 # version pidf-fonts already uses.
 unicode-bidi = "0.3"
+# Keeps a parsed document and the render cache that borrows from it together in `PageRenderer`,
+# without `unsafe` of our own (AGENTS.md §4); already in the tree through epaint.
+self_cell = "1.3"
 
 # lopdf (bootstrap) draws random bytes for encryption; on the web they come from the browser.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -420,16 +420,18 @@ fn render_page<'a>(
     };
     let reading = request_reading(config, &req);
     if req.kind == RequestKind::Glyphs {
-        return match catch_unwind(AssertUnwindSafe(|| crate::text::math::extract_math_page(pdf, req.page, settings))) {
+        let read = || crate::text::math::extract_math_page_in(pdf, req.page, settings, Default::default(), cache.interpreter_cache());
+        return match catch_unwind(AssertUnwindSafe(read)) {
             Ok(Ok(m)) => Ok((0, 0, Pixels::default(), None, Some(Arc::new(m)))),
             Ok(Err(e)) => Err((format!("the glyphs of page {} could not be read: {e}", req.page + 1), false)),
             Err(panic) => Err((format!("glyph extraction crashed on page {}: {}", req.page + 1, panic_message(&panic)), true)),
         };
     }
     if req.kind == RequestKind::Text {
-        return match catch_unwind(AssertUnwindSafe(|| crate::text::extract_page(pdf, req.page, settings))) {
-            Ok(Some(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)), None)),
-            Ok(None) => Err((format!("page {} does not exist", req.page + 1), false)),
+        let read = || crate::text::extract_page_filtered_in(pdf, req.page, settings, Default::default(), cache.interpreter_cache());
+        return match catch_unwind(AssertUnwindSafe(read)) {
+            Ok(Ok(t)) => Ok((0, 0, Pixels::default(), Some(Arc::new(t)), None)),
+            Ok(Err(_)) => Err((format!("page {} does not exist", req.page + 1), false)),
             Err(panic) => Err((format!("text extraction crashed on page {}: {}", req.page + 1, panic_message(&panic)), true)),
         };
     }
@@ -570,20 +572,128 @@ fn take_warnings(warnings: &Mutex<Vec<RenderWarning>>) -> Vec<RenderWarning> {
     std::mem::take(&mut *lock(warnings))
 }
 
-/// A single-threaded renderer over one parsed document (used by the CLI and tests).
+/// Most fonts a render cache kept for a whole document holds before it starts afresh. Fonts
+/// and glyph outlines have no byte budget (decoded images do, `MAX_DECODED_IMAGE_BYTES`), and a
+/// long document can embed new subset fonts on every page (a thousand merged invoices): kept
+/// for every page, they would all stay parsed. Checked between pages, so a page keeps what it
+/// needs, and a document whose pages share their fonts never reaches it.
+const MAX_CACHED_FONTS: usize = 64;
+/// Most glyph outlines (about 1–5 KB each) a render cache kept for a whole document holds.
+/// A CJK document uses a few thousand glyphs; a Latin one a few hundred per font.
+const MAX_CACHED_OUTLINES: usize = 16_384;
+/// Most other objects (colour spaces, functions, patterns, ICC profiles) a render cache kept
+/// for a whole document holds.
+const MAX_CACHED_OBJECTS: usize = 4_096;
+
+/// Whether `cache`, kept from page to page, holds more than it should keep: its owner then
+/// starts a fresh one before the next page (a fresh epoch, as decoded images have when their
+/// budget is spent), which costs only parsing again what later pages use.
+pub(crate) fn cache_is_full(cache: &RenderCache<'_>) -> bool {
+    let interpreter = cache.interpreter_cache();
+    interpreter.font_count() > MAX_CACHED_FONTS || cache.outline_count() > MAX_CACHED_OUTLINES || interpreter.object_count() > MAX_CACHED_OBJECTS
+}
+
+self_cell::self_cell!(
+    /// A parsed document with the cache its pages are rendered and read through: fonts, CMaps,
+    /// glyph outlines and decoded images are parsed once for the document, not once per page.
+    /// The cache borrows from the document, so the two live (and are dropped) together.
+    struct DocCache {
+        owner: Arc<Pdf>,
+        #[not_covariant]
+        dependent: RenderCache,
+    }
+);
+
+/// Most [`DocCache`]s one thread keeps, for the page renderers used on it; past it, the one
+/// used longest ago is dropped (its renderer parses its fonts again on its next page).
+const MAX_DOC_CACHES_PER_THREAD: usize = 4;
+
+/// Tells [`PageRenderer`]s apart, to find their caches.
+static NEXT_RENDERER: AtomicU64 = AtomicU64::new(0);
+
+std::thread_local! {
+    /// The caches of the page renderers used on this thread, by renderer, the most recently
+    /// used last. A cache holds `Rc`s, so it can't move with its renderer, which is `Send` and
+    /// does move (export hands one to a worker thread): it stays on the thread that filled it,
+    /// and a renderer used on another thread gets a cache there. A renderer dropped on this
+    /// thread drops its cache; one dropped elsewhere leaves its cache holding the only
+    /// reference to its document, and such caches are dropped the next time this thread reads a
+    /// page, or when it exits.
+    static DOC_CACHES: std::cell::RefCell<Vec<(u64, DocCache)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `read` on `pdf` through the cache renderer `renderer` keeps for it on this thread (a
+/// fresh one if there is none, or [`cache_is_full`]). The cache is taken out of the thread's
+/// list while `read` runs, so a read that uses another renderer finds the list free; a panic in
+/// `read` drops it, with whatever the panicking page left half-built in it.
+fn with_doc_cache<R>(renderer: u64, pdf: &Arc<Pdf>, read: impl for<'q> FnOnce(&'q Pdf, &RenderCache<'q>) -> R) -> R {
+    let kept = DOC_CACHES
+        .try_with(|caches| {
+            let mut caches = caches.try_borrow_mut().ok()?;
+            // Caches whose renderers are gone (or parsed their bytes again) hold the only
+            // reference to their documents.
+            caches.retain(|(_, doc)| Arc::strong_count(doc.borrow_owner()) > 1);
+            let at = caches.iter().position(|(owner, _)| *owner == renderer)?;
+            Some(caches.remove(at).1)
+        })
+        .ok()
+        .flatten();
+    let mut doc = match kept {
+        Some(doc) if Arc::ptr_eq(doc.borrow_owner(), pdf) => doc,
+        _ => DocCache::new(pdf.clone(), |_| RenderCache::new()),
+    };
+    doc.with_dependent_mut(|_, cache| {
+        if cache_is_full(cache) {
+            *cache = RenderCache::new();
+        }
+    });
+    let out = doc.with_dependent(|pdf, cache| read(pdf, cache));
+    // Not kept when the thread is exiting, or its list is in use (a read nested in another).
+    let _ = DOC_CACHES.try_with(|caches| {
+        if let Ok(mut caches) = caches.try_borrow_mut() {
+            if caches.len() >= MAX_DOC_CACHES_PER_THREAD {
+                caches.remove(0);
+            }
+            caches.push((renderer, doc));
+        }
+    });
+    out
+}
+
+/// Drop the cache renderer `renderer` keeps on this thread, if any.
+fn forget_doc_cache(renderer: u64) {
+    let _ = DOC_CACHES.try_with(|caches| {
+        if let Ok(mut caches) = caches.try_borrow_mut() {
+            caches.retain(|(owner, _)| *owner != renderer);
+        }
+    });
+}
+
+/// A single-threaded renderer over one parsed document (used by the CLI and tests). Every page
+/// is read through one cache for the document (see [`with_doc_cache`]), so a pass over all the
+/// pages (export, print, OCR, word count, find URLs, compare) parses each font once.
 pub struct PageRenderer {
     bytes: Arc<Vec<u8>>,
     config: RenderConfig,
-    pdf: Option<Pdf>,
+    pdf: Option<Arc<Pdf>>,
+    /// Finds this renderer's cache ([`DOC_CACHES`]).
+    id: u64,
     settings: InterpreterSettings,
     stats: RenderStats,
 }
 
+impl Drop for PageRenderer {
+    fn drop(&mut self) {
+        forget_doc_cache(self.id);
+    }
+}
+
 impl PageRenderer {
     pub fn new(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
-        let pdf = parse(&bytes, config.password.as_deref());
+        let pdf = parse(&bytes, config.password.as_deref()).map(Arc::new);
         let settings = config.settings();
-        Self { bytes, config, pdf, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
+        let id = NEXT_RENDERER.fetch_add(1, Ordering::Relaxed);
+        Self { bytes, config, pdf, id, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
     }
 
     pub fn page_count(&self) -> usize {
@@ -599,8 +709,11 @@ impl PageRenderer {
     pub fn filtered_text(&mut self, page: usize, filter: crate::text::TextFilter) -> Result<crate::PageText, String> {
         let pdf = self.pdf.as_ref().ok_or("the document could not be parsed")?;
         self.stats.text_interpretations = self.stats.text_interpretations.saturating_add(1);
-        catch_unwind(AssertUnwindSafe(|| crate::text::extract_page_filtered(pdf, page, &self.settings, filter)))
-            .map_err(|e| format!("text extraction failed: {}", panic_message(&e)))?
+        let settings = &self.settings;
+        catch_unwind(AssertUnwindSafe(|| {
+            with_doc_cache(self.id, pdf, |pdf, cache| crate::text::extract_page_filtered_in(pdf, page, settings, filter, cache.interpreter_cache()))
+        }))
+        .map_err(|e| format!("text extraction failed: {}", panic_message(&e)))?
     }
 
     /// Every glyph and rule of one page for reading mathematics (character codes, font and glyph
@@ -609,8 +722,13 @@ impl PageRenderer {
     pub fn glyph_details(&mut self, page: usize) -> Result<crate::text::math::MathPage, String> {
         let pdf = self.pdf.as_ref().ok_or("the document could not be parsed")?;
         self.stats.text_interpretations = self.stats.text_interpretations.saturating_add(1);
-        catch_unwind(AssertUnwindSafe(|| crate::text::math::extract_math_page(pdf, page, &self.settings)))
-            .map_err(|e| format!("glyph extraction crashed on page {}: {}", page.saturating_add(1), panic_message(&e)))?
+        let settings = &self.settings;
+        catch_unwind(AssertUnwindSafe(|| {
+            with_doc_cache(self.id, pdf, |pdf, cache| {
+                crate::text::math::extract_math_page_in(pdf, page, settings, Default::default(), cache.interpreter_cache())
+            })
+        }))
+        .map_err(|e| format!("glyph extraction crashed on page {}: {}", page.saturating_add(1), panic_message(&e)))?
     }
 
     /// Render one page. Never panics.
@@ -632,16 +750,30 @@ impl PageRenderer {
         let Some(pdf) = self.pdf.as_ref() else {
             return finish(req, start, Err(("the document could not be parsed".into(), false)), Vec::new());
         };
-        let cache = RenderCache::new();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let settings = warning_settings(&self.settings, warnings.clone());
-        let r = render_page(pdf, &cache, &settings, &self.config, req);
+        let config = &self.config;
+        let r = with_doc_cache(self.id, pdf, |pdf, cache| render_page(pdf, cache, &settings, config, req));
         let warnings = take_warnings(&warnings);
         if matches!(r, Err((_, true))) {
-            self.pdf = parse(&self.bytes, self.config.password.as_deref());
+            // The page panicked (caught in `render_page`): a fresh parse, and a fresh cache.
+            forget_doc_cache(self.id);
+            self.pdf = parse(&self.bytes, self.config.password.as_deref()).map(Arc::new);
             self.stats.parser_builds += 1;
         }
         finish(req, start, r, warnings)
+    }
+
+    /// How many fonts this renderer's cache on this thread holds (tests).
+    #[cfg(test)]
+    pub(crate) fn cached_fonts(&self) -> usize {
+        DOC_CACHES.with(|caches| {
+            caches
+                .borrow()
+                .iter()
+                .find(|(owner, _)| *owner == self.id)
+                .map_or(0, |(_, doc)| doc.with_dependent(|_, cache| cache.interpreter_cache().font_count()))
+        })
     }
 }
 

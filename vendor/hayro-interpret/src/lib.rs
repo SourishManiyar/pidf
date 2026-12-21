@@ -55,6 +55,9 @@ pub mod shading;
 pub mod util;
 
 pub use cache::CacheKey;
+/// PiDF patch (107): exported for its regression tests.
+#[doc(hidden)]
+pub use cache::image_decodes_on_this_thread;
 pub use cmyk_group::CmykGroup;
 pub use context::*;
 pub use device::*;

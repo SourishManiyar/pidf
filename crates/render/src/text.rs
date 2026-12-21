@@ -775,9 +775,11 @@ pub mod math;
 mod order;
 pub mod page_layout;
 
+pub(crate) use device::extract_page_filtered_in;
 use device::{CELL_GAP, WORD_GAP};
 #[cfg(test)]
 use device::{MAX_REDRAW_TEXT, REDRAW_TEXT_BYTES, Replaced, TextDevice, ligature_letters};
+#[cfg(test)]
 pub(crate) use device::{extract_page, extract_page_filtered};
 pub use layout::layout;
 #[cfg(test)]
