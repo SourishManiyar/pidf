@@ -791,7 +791,7 @@ fn page_label_limits_keep_other_ranges_when_one_is_too_long() {
     assert!(info.warnings[0].contains("physical page numbers"), "{:?}", info.warnings);
 }
 
-const ATTACHMENTS: &[u8] = b"%PDF-1.7
+pub(super) const ATTACHMENTS: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(notes.txt) 6 0 R] >> >> >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
 3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] /Resources << /Font << /F1 9 0 R >> >> >> endobj
@@ -835,7 +835,7 @@ fn attachments_of_both_kinds_are_listed_and_extracted() {
     );
 }
 
-const LAYERS: &[u8] = b"%PDF-1.7
+pub(super) const LAYERS: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R 7 0 R] /D << /OFF [6 0 R] /RBGroups [[5 0 R 6 0 R] [7 0 R] 8 0 R] >> >> >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
 3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [10 0 R 11 0 R] >> endobj
@@ -851,7 +851,7 @@ trailer << /Root 1 0 R >>
 
 /// `/Trans` and `/Dur` (ISO 32000-2 §12.4.4): read with the spec's defaults for what a page
 /// leaves out, lenient about what is out of range, and only for pages that have either.
-const TRANSITIONS: &[u8] = b"%PDF-1.7
+pub(super) const TRANSITIONS: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 /MediaBox [0 0 200 200] >> endobj
 3 0 obj << /Type /Page /Parent 2 0 R /Trans << /Type /Trans /S /Wipe /D 2.5 /Di 270 >> /Dur 5 >> endobj
@@ -889,7 +889,7 @@ fn page_transitions_and_display_times_are_read() {
     );
 }
 
-const CUSTOM_INFO: &[u8] = b"%PDF-1.7
+pub(super) const CUSTOM_INFO: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >> endobj
 3 0 obj << /Type /Page /Parent 2 0 R >> endobj
@@ -1034,7 +1034,7 @@ trailer << /Root 1 0 R >>
     }
 }
 
-const ORPHAN_FIELDS: &[u8] = b"%PDF-1.7
+pub(super) const ORPHAN_FIELDS: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj
 3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R 6 0 R] >> endobj
@@ -1916,7 +1916,7 @@ fn destination_operands_become_views() {
 
 /// Two 300×400 pages. Bookmarks and links on page 1 go to page 2 in every destination form,
 /// named (`/Names /Dests` and the PDF 1.1 `/Dests`) and malformed.
-const DESTS: &[u8] = b"%PDF-1.7
+pub(super) const DESTS: &[u8] = b"%PDF-1.7
 1 0 obj << /Type /Catalog /Pages 2 0 R /Outlines 10 0 R /Names << /Dests 40 0 R >> /Dests << /old << /D [4 0 R /FitV 120] >> >> >> endobj
 2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 400] >> endobj
 3 0 obj << /Type /Page /Parent 2 0 R /Annots [30 0 R 31 0 R 32 0 R 33 0 R] >> endobj

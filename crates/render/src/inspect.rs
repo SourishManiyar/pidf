@@ -99,6 +99,8 @@ pub struct DocInfo {
 }
 
 #[cfg(test)]
+mod differential_tests;
+#[cfg(test)]
 mod portfolio_tests;
 #[cfg(test)]
 mod tests;

@@ -553,47 +553,7 @@ pub struct NamedDestinations {
 /// document's text allowance, and the list by [`MAX_NAMED_DESTINATIONS`]. `None` when the
 /// document can't be read. Read like [`named_destination`].
 pub fn named_destinations(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Option<NamedDestinations> {
-    let find = |doc: &dyn Structure| {
-        let insp = Inspector::new(doc);
-        let mut out = NamedDestinations::default();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut text_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
-        let catalog_dests = insp.doc.catalog().ok().and_then(|c| c.get(b"Dests").ok()).and_then(|o| insp.dict(o));
-        let tree = insp.named.iter().map(|(k, v)| (k.as_slice(), *v));
-        let old = catalog_dests.into_iter().flat_map(|d| d.iter().map(|(k, v)| (k.as_slice(), v)));
-        // The tree's own order is a hash map's: sort its keys, so which of two keys reading as
-        // one name is kept does not change from run to run.
-        let mut keys: Vec<(&[u8], &Object)> = tree.collect();
-        keys.sort_by(|a, b| a.0.cmp(b.0));
-        for (key, value) in keys.into_iter().chain(old) {
-            if out.list.len() >= MAX_NAMED_DESTINATIONS || key.len() > MAX_DEST_NAME_BYTES {
-                out.left_out = out.left_out.saturating_add(1);
-                continue;
-            }
-            let Some(name) = spend(key, &mut text_budget, text_string) else {
-                out.left_out = out.left_out.saturating_add(1);
-                continue;
-            };
-            if seen.contains(&name) {
-                continue;
-            }
-            match insp.dest(value, 1).filter(|(page, _)| *page < insp.page_ids.len()) {
-                Some((page, view)) => {
-                    seen.insert(name.clone());
-                    out.list.push(NamedDestination { name, page, view });
-                }
-                None => out.unresolved = out.unresolved.saturating_add(1),
-            }
-        }
-        // Top to bottom: a larger user-space `top` is higher on the page; one with none first.
-        let top = |d: &NamedDestination| match d.view {
-            DestView::Xyz { top, .. } | DestView::FitH { top } => top.filter(|t| t.is_finite()).unwrap_or(f32::INFINITY),
-            DestView::FitR { rect } => rect[1].max(rect[3]),
-            DestView::Top | DestView::Fit | DestView::FitV { .. } => f32::INFINITY,
-        };
-        out.list.sort_by(|a, b| a.page.cmp(&b.page).then(top(b).total_cmp(&top(a))).then_with(|| a.name.cmp(&b.name)));
-        out
-    };
+    let find = named_destinations_in;
     let lazy = catch_unwind(AssertUnwindSafe(|| {
         let doc = LazyStructure::new(bytes.clone(), password).ok()?;
         let found = find(&doc);
@@ -605,6 +565,49 @@ pub fn named_destinations(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Option
         return lazy;
     }
     catch_unwind(AssertUnwindSafe(|| Some(find(&Document::load_mem_with_options(&bytes, load_options(password)).ok()?)))).ok().flatten()
+}
+
+/// [`named_destinations`] read from `doc`.
+pub(super) fn named_destinations_in(doc: &dyn Structure) -> NamedDestinations {
+    let insp = Inspector::new(doc);
+    let mut out = NamedDestinations::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut text_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
+    let catalog_dests = insp.doc.catalog().ok().and_then(|c| c.get(b"Dests").ok()).and_then(|o| insp.dict(o));
+    let tree = insp.named.iter().map(|(k, v)| (k.as_slice(), *v));
+    let old = catalog_dests.into_iter().flat_map(|d| d.iter().map(|(k, v)| (k.as_slice(), v)));
+    // The tree's own order is a hash map's: sort its keys, so which of two keys reading as
+    // one name is kept does not change from run to run.
+    let mut keys: Vec<(&[u8], &Object)> = tree.collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, value) in keys.into_iter().chain(old) {
+        if out.list.len() >= MAX_NAMED_DESTINATIONS || key.len() > MAX_DEST_NAME_BYTES {
+            out.left_out = out.left_out.saturating_add(1);
+            continue;
+        }
+        let Some(name) = spend(key, &mut text_budget, text_string) else {
+            out.left_out = out.left_out.saturating_add(1);
+            continue;
+        };
+        if seen.contains(&name) {
+            continue;
+        }
+        match insp.dest(value, 1).filter(|(page, _)| *page < insp.page_ids.len()) {
+            Some((page, view)) => {
+                seen.insert(name.clone());
+                out.list.push(NamedDestination { name, page, view });
+            }
+            None => out.unresolved = out.unresolved.saturating_add(1),
+        }
+    }
+    // Top to bottom: a larger user-space `top` is higher on the page; one with none first.
+    let top = |d: &NamedDestination| match d.view {
+        DestView::Xyz { top, .. } | DestView::FitH { top } => top.filter(|t| t.is_finite()).unwrap_or(f32::INFINITY),
+        DestView::FitR { rect } => rect[1].max(rect[3]),
+        DestView::Top | DestView::Fit | DestView::FitV { .. } => f32::INFINITY,
+    };
+    out.list.sort_by(|a, b| a.page.cmp(&b.page).then(top(b).total_cmp(&top(a))).then_with(|| a.name.cmp(&b.name)));
+    out
 }
 
 #[cfg(test)]
