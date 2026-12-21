@@ -1052,7 +1052,7 @@ fn the_open_picker_defaults_to_pdf_and_offers_images_office_text_and_all_files()
 
 /// The worker's answer for a recent file that is gone: the entry leaves the list with a notice
 /// that names the file. Any other read error keeps it (the inline path is tested in
-/// `tests/it/recent_files.rs`).
+/// `tests/documents/recent_files.rs`).
 #[test]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 fn a_recent_file_the_worker_finds_gone_leaves_the_list() {
