@@ -2707,3 +2707,102 @@ fn find_agrees_with_a_plain_window_search() {
         assert_eq!(find(&hay, needle, from, to), naive(&hay, needle, from, to), "{hay:?} {needle:?} {from} {to}");
     }
 }
+
+/// The in-use numbers of `index`, found by looking each number up: what `object_numbers` must
+/// give.
+fn numbers_by_lookup(index: &super::xref::XrefIndex, file: &[u8], up_to: u32) -> Vec<u32> {
+    (0..=up_to).filter(|&n| index.lookup(n, file).is_some_and(|e| !matches!(e, super::xref::XrefEntry::Free { .. }))).collect()
+}
+
+/// A compact index of one revision per section given, each `(primary, hybrid)`.
+fn compact_index(revisions: Vec<(super::xref::XrefSection, Option<super::xref::XrefSection>)>) -> super::xref::XrefIndex {
+    use super::xref::{XrefIndex, XrefRevisionSection};
+    let max_num = revisions.iter().map(|(p, _)| p.max_num).max().unwrap_or(0);
+    XrefIndex::Compact {
+        revisions: revisions.into_iter().map(|(primary, hybrid)| XrefRevisionSection { primary, hybrid }).collect(),
+        max_num,
+        has_entries: true,
+    }
+}
+
+/// A section reading `ranges` (start, count, offset) of a table or of a stream of 5-byte rows.
+fn xref_section(stream: Option<Vec<u8>>, ranges: &[(u32, u32, usize)]) -> super::xref::XrefSection {
+    use super::xref::{XrefRange, XrefSection, XrefSectionData};
+    let (data, stride) = match stream {
+        Some(bytes) => (XrefSectionData::Stream { bytes: Arc::new(bytes), widths: [1, 2, 2] }, 5),
+        None => (XrefSectionData::Table, 20),
+    };
+    XrefSection {
+        data,
+        ranges: ranges.iter().map(|&(start, count, offset)| XrefRange { start, count, offset, stride }).collect(),
+        row_count: ranges.iter().map(|r| r.1 as usize).sum(),
+        max_num: ranges.iter().map(|r| r.0 + r.1).max().unwrap_or(1) - 1,
+        has_entries: true,
+        renumbered: false,
+    }
+}
+
+/// `object_numbers` reads every section's rows once and gives the numbers `lookup` finds in use:
+/// the newest revision with an entry decides a number, and within a revision a free table row
+/// yields to the hybrid stream.
+#[test]
+fn compact_xref_object_numbers_follow_revision_and_hybrid_shadowing() {
+    let table = b"\
+0000000000 65535 f\r\n\
+0000000010 00000 n\r\n\
+0000000020 00000 n\r\n\
+0000000000 00001 f\r\n";
+    let single = compact_index(vec![(xref_section(None, &[(0, 4, 0)]), None)]);
+    assert_eq!(single.object_numbers(table), vec![1, 2]);
+    assert_eq!(single.object_numbers(table), numbers_by_lookup(&single, table, 10));
+
+    // Revision 0 (newest): table 1 in use, 2 and 3 free; its hybrid stream has 2 in an object
+    // stream, over the free row. Revision 1: 2, 3 and 4 in use; 3 stays free (revision 0 decides).
+    let rev0_table = b"\
+0000000050 00000 n\r\n\
+0000000000 00001 f\r\n\
+0000000000 00001 f\r\n";
+    let multi = compact_index(vec![
+        (xref_section(None, &[(1, 3, 0)]), Some(xref_section(Some(vec![2, 0, 10, 0, 0]), &[(2, 1, 0)]))),
+        (xref_section(Some(vec![1, 0, 80, 0, 0, 1, 0, 90, 0, 0, 1, 0, 99, 0, 0]), &[(2, 3, 0)]), None),
+    ]);
+    assert_eq!(multi.object_numbers(rev0_table), vec![1, 2, 4]);
+    assert_eq!(multi.object_numbers(rev0_table), numbers_by_lookup(&multi, rev0_table, 10));
+}
+
+/// Subsections overlapping within one section (the reader keeps compact ones apart, but nothing
+/// here may rely on it): `lookup` reads a number from the last subsection starting at or before
+/// it, so a subsection ends where the next one starts, and a number past the end of a subsection
+/// inside another is in neither. `object_numbers` gives exactly those numbers, each once, for a
+/// table and a stream, alone and under a newer revision.
+#[test]
+fn compact_xref_object_numbers_match_lookup_with_overlapping_subsections() {
+    let row = |entry: &str| format!("{entry}\r\n");
+    // Rows 0-9 for numbers 0-9 (odd ones in use), then rows for 3-5 (3 free, 4 and 5 in use).
+    let mut table = String::new();
+    for n in 0..10 {
+        table.push_str(&row(&if n % 2 == 1 { format!("{:010} 00000 n", 100 + n) } else { "0000000000 00001 f".to_owned() }));
+    }
+    for entry in ["0000000000 00001 f", "0000000204 00000 n", "0000000205 00000 n"] {
+        table.push_str(&row(entry));
+    }
+    let table = table.into_bytes();
+    let stream_rows = |kinds: &[u8]| -> Vec<u8> { kinds.iter().flat_map(|&k| [k, 0, 40, 0, 0]).collect() };
+    let mut stream = stream_rows(&[0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
+    stream.extend(stream_rows(&[0, 1, 1]));
+    for (what, section) in [
+        // 0-9 and 3-5: 3-5 come from the second, 6-9 from neither.
+        ("table, one inside another", xref_section(None, &[(0, 10, 0), (3, 3, 200)])),
+        ("stream, one inside another", xref_section(Some(stream.clone()), &[(0, 10, 0), (3, 3, 50)])),
+        // 0-4 and 3-5: the first ends at 3.
+        ("table, partly overlapping", xref_section(None, &[(0, 5, 0), (3, 3, 200)])),
+        ("stream, partly overlapping", xref_section(Some(stream.clone()), &[(0, 5, 0), (3, 3, 50)])),
+    ] {
+        let alone = compact_index(vec![(section.clone(), None)]);
+        let expected = numbers_by_lookup(&alone, &table, 20);
+        assert_eq!(alone.object_numbers(&table), expected, "{what}");
+        assert_eq!(expected, vec![1, 4, 5], "{what}: 3 is free in the later subsection, 7 and 9 are past it");
+        let under_newer = compact_index(vec![(xref_section(Some(stream_rows(&[1])), &[(8, 1, 0)]), None), (section, None)]);
+        assert_eq!(under_newer.object_numbers(&table), numbers_by_lookup(&under_newer, &table, 20), "{what}, under a newer revision");
+    }
+}

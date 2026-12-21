@@ -1,4 +1,56 @@
+use std::collections::HashSet;
+
 use super::{Arc, BTreeMap, Lexer};
+
+/// The entry of the table row at `offset` in `file`.
+fn table_entry(file: &[u8], offset: usize) -> Option<XrefEntry> {
+    let mut lexer = Lexer::new(file, offset);
+    lexer.skip_ws();
+    let object_offset = lexer.token();
+    lexer.skip_ws();
+    let generation = lexer.token();
+    lexer.skip_ws();
+    let kind = lexer.token();
+    match kind {
+        b"n" => {
+            let object_offset = std::str::from_utf8(object_offset).ok()?.parse::<u64>().ok()?;
+            if object_offset == 0 {
+                return None;
+            }
+            let generation = std::str::from_utf8(generation).ok()?.parse::<u32>().unwrap_or(0).min(u16::MAX as u32) as u16;
+            Some(XrefEntry::InFile { offset: object_offset, generation })
+        }
+        b"f" => {
+            let generation = std::str::from_utf8(generation).ok()?.parse::<u32>().unwrap_or(0).min(u16::MAX as u32) as u16;
+            Some(XrefEntry::Free { next_generation: generation })
+        }
+        _ => None,
+    }
+}
+
+/// The entry of the stream row at `offset` in the decoded `bytes`, its fields `widths` wide.
+fn stream_entry(bytes: &[u8], widths: [usize; 3], offset: usize) -> Option<XrefEntry> {
+    let row_width = widths.iter().sum::<usize>();
+    let end = offset.checked_add(row_width)?;
+    let row = bytes.get(offset..end)?;
+    let field = |from: usize, width: usize, default: u64| -> Option<u64> {
+        if width == 0 {
+            return Some(default);
+        }
+        let end = from.checked_add(width)?;
+        Some(row.get(from..end)?.iter().fold(0u64, |acc, byte| acc.wrapping_shl(8) | u64::from(*byte)))
+    };
+    let kind = field(0, widths[0], 1)?;
+    let a = field(widths[0], widths[1], 0)?;
+    let b = field(widths[0].checked_add(widths[1])?, widths[2], 0)?;
+    let entry = match kind {
+        0 => XrefEntry::Free { next_generation: b.min(u16::MAX as u64) as u16 },
+        1 => XrefEntry::InFile { offset: a, generation: b.min(u16::MAX as u64) as u16 },
+        2 => XrefEntry::InStream { stream: a.min(u32::MAX as u64) as u32, index: b.min(u32::MAX as u64) as u32 },
+        _ => return None,
+    };
+    (!matches!(entry, XrefEntry::InFile { offset: 0, .. })).then_some(entry)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XrefEntry {
@@ -99,58 +151,23 @@ impl XrefSection {
         }
         let row = usize::try_from(num.checked_sub(range.start)?).ok()?;
         let offset = range.offset.checked_add(row.checked_mul(range.stride)?)?;
+        self.entry_at(file, offset)
+    }
+
+    /// The entry in the row at `offset`: of the file for a table, of the decoded stream (and
+    /// `file` unused) for a stream.
+    fn entry_at(&self, file: &[u8], offset: usize) -> Option<XrefEntry> {
         match &self.data {
-            XrefSectionData::Table => {
-                let mut lexer = Lexer::new(file, offset);
-                lexer.skip_ws();
-                let object_offset = lexer.token();
-                lexer.skip_ws();
-                let generation = lexer.token();
-                lexer.skip_ws();
-                let kind = lexer.token();
-                match kind {
-                    b"n" => {
-                        let object_offset = std::str::from_utf8(object_offset).ok()?.parse::<u64>().ok()?;
-                        if object_offset == 0 {
-                            return None;
-                        }
-                        let generation = std::str::from_utf8(generation).ok()?.parse::<u32>().unwrap_or(0).min(u16::MAX as u32) as u16;
-                        Some(XrefEntry::InFile { offset: object_offset, generation })
-                    }
-                    b"f" => {
-                        let generation = std::str::from_utf8(generation).ok()?.parse::<u32>().unwrap_or(0).min(u16::MAX as u32) as u16;
-                        Some(XrefEntry::Free { next_generation: generation })
-                    }
-                    _ => None,
-                }
-            }
-            XrefSectionData::Stream { bytes, widths } => {
-                let row_width = widths.iter().sum::<usize>();
-                let end = offset.checked_add(row_width)?;
-                let row = bytes.get(offset..end)?;
-                let field = |from: usize, width: usize, default: u64| -> Option<u64> {
-                    if width == 0 {
-                        return Some(default);
-                    }
-                    let end = from.checked_add(width)?;
-                    Some(row.get(from..end)?.iter().fold(0u64, |acc, byte| acc.wrapping_shl(8) | u64::from(*byte)))
-                };
-                let kind = field(0, widths[0], 1)?;
-                let a = field(widths[0], widths[1], 0)?;
-                let b = field(widths[0] + widths[1], widths[2], 0)?;
-                let entry = match kind {
-                    0 => XrefEntry::Free { next_generation: b.min(u16::MAX as u64) as u16 },
-                    1 => XrefEntry::InFile { offset: a, generation: b.min(u16::MAX as u64) as u16 },
-                    2 => XrefEntry::InStream { stream: a.min(u32::MAX as u64) as u32, index: b.min(u32::MAX as u64) as u32 },
-                    _ => return None,
-                };
-                (!matches!(entry, XrefEntry::InFile { offset: 0, .. })).then_some(entry)
-            }
+            XrefSectionData::Table => table_entry(file, offset),
+            XrefSectionData::Stream { bytes, widths } => stream_entry(bytes, *widths, offset),
         }
     }
 
-    pub(super) fn numbers(&self) -> impl Iterator<Item = u32> + '_ {
-        self.ranges.iter().flat_map(|range| {
+    /// Every row [`Self::lookup`] can read, in order, as its object number and offset: a
+    /// subsection runs until the next one starts, as `lookup` finds a number in the last
+    /// subsection starting at or before it (the reader keeps them in order of their starts).
+    fn rows(&self) -> impl Iterator<Item = (u32, usize)> + '_ {
+        self.ranges.iter().enumerate().flat_map(move |(k, range)| {
             let available = match &self.data {
                 XrefSectionData::Table => range.count as usize,
                 XrefSectionData::Stream { bytes, widths } => {
@@ -158,8 +175,25 @@ impl XrefSection {
                     bytes.len().saturating_sub(range.offset).checked_div(row_width).unwrap_or(0)
                 }
             };
-            (0..available.min(range.count as usize)).filter_map(move |i| u32::try_from(i).ok().and_then(|i| range.start.checked_add(i)))
+            let next = self.ranges.get(k + 1).map(|next| next.start);
+            (0..available.min(range.count as usize)).map_while(move |i| {
+                let num = u32::try_from(i).ok().and_then(|i| range.start.checked_add(i))?;
+                if next.is_some_and(|next| num >= next) {
+                    return None;
+                }
+                Some((num, range.offset.checked_add(i.checked_mul(range.stride)?)?))
+            })
         })
+    }
+
+    /// Every entry [`Self::lookup`] reads, in one pass over the rows instead of a search per
+    /// number.
+    fn entries<'s>(&'s self, file: &'s [u8]) -> impl Iterator<Item = (u32, XrefEntry)> + 's {
+        self.rows().filter_map(move |(num, offset)| Some((num, self.entry_at(file, offset)?)))
+    }
+
+    pub(super) fn numbers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows().map(|(num, _)| num)
     }
 
     pub(super) fn extend_numbers(&self, numbers: &mut Vec<u32>) {
@@ -239,22 +273,38 @@ impl XrefIndex {
             Self::Materialized(entries, _) => {
                 entries.iter().filter_map(|(&num, entry)| (!matches!(entry, XrefEntry::Free { .. })).then_some(num)).collect()
             }
+            // Each section's rows are read once, in order, instead of looking every number up
+            // again in every section.
             Self::Compact { revisions, .. } => {
+                let in_use = |entry: &XrefEntry| !matches!(entry, XrefEntry::Free { .. });
                 if let [revision] = revisions.as_slice()
                     && revision.hybrid.is_none()
                 {
                     let mut numbers = Vec::with_capacity(revision.primary.row_count);
-                    revision.primary.extend_numbers(&mut numbers);
-                    numbers.retain(|num| self.lookup(*num, file).is_some_and(|entry| !matches!(entry, XrefEntry::Free { .. })));
+                    numbers.extend(revision.primary.entries(file).filter_map(|(num, entry)| in_use(&entry).then_some(num)));
                     return numbers;
                 }
+                // As `lookup` reads them: the newest revision with an entry for a number decides
+                // it, and within a revision a free table row yields to the hybrid stream's.
+                let mut decided = HashSet::new();
                 let mut numbers = Vec::new();
+                let mut primary_free = Vec::new();
                 for revision in revisions {
-                    revision.extend_numbers(&mut numbers);
+                    for (num, entry) in revision.primary.entries(file) {
+                        if !in_use(&entry) {
+                            primary_free.push(num);
+                        } else if decided.insert(num) {
+                            numbers.push(num);
+                        }
+                    }
+                    for (num, entry) in revision.hybrid.iter().flat_map(|hybrid| hybrid.entries(file)) {
+                        if decided.insert(num) && in_use(&entry) {
+                            numbers.push(num);
+                        }
+                    }
+                    decided.extend(primary_free.drain(..));
                 }
                 numbers.sort_unstable();
-                numbers.dedup();
-                numbers.retain(|num| self.lookup(*num, file).is_some_and(|entry| !matches!(entry, XrefEntry::Free { .. })));
                 numbers
             }
         }
