@@ -7,13 +7,12 @@ fn locked_package(root: &std::path::Path, name: &str) -> String {
         .unwrap_or_else(|| panic!("{name} is not in Cargo.lock"))
 }
 
-/// Interim graph check for the window stack while the reviewed fork revision is not yet
-/// published. The old `vendor/winit` / `vendor/egui-wgpu` path patches were removed from the
-/// published manifest; local integration supplies the reviewed worktrees through an external
-/// Cargo config patch. A git source must name the public storytold fork; a path source is the
-/// local integration graph. Behaviour (surface fitting, error scopes, scroll phases) is tested
-/// directly elsewhere; the retained vendor copies keep provenance until the fork revision is
-/// pinned. No public revision is invented here.
+/// Graph check for the window stack. The root manifest pins `winit` and the egui crates to
+/// storytold fork revisions; their patch history is in each fork's `PATCHES.md`. Local
+/// integration may supply the reviewed worktrees through an external Cargo config patch: a git
+/// source must name the public storytold fork; a path source is the local integration graph.
+/// Behaviour (surface fitting, error scopes) is tested directly elsewhere; `tests/vendor_graph.rs`
+/// checks the exact pinned revisions.
 fn assert_window_stack_graph(root: &std::path::Path, name: &str, version: &str) -> String {
     let package = locked_package(root, name);
     assert!(package.contains(&format!("\nversion = \"{version}\"\n")), "{name} must resolve to {version}: {package}");
@@ -43,7 +42,7 @@ fn endpoint() -> std::io::Result<Endpoint> {
 /// graphics libraries at a time. The test threads otherwise run them together, and on
 /// FreeBSD's CI machine the test process then died with SIGSEGV, in about half the runs:
 /// the first device was still being set up when the second test began its own. The UI
-/// tests take turns the same way (`crates/ui-egui/tests/it/main.rs`). Hold it for the whole
+/// tests take turns the same way (`crates/ui-egui/tests/common/mod.rs`). Hold it for the whole
 /// test (declared before the instance, so it's released after the device is dropped).
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -315,27 +314,24 @@ fn surface_fit_never_empties_or_overflows_a_surface() {
     }
 }
 
-/// Regression test: the lockfile resolves egui-wgpu 0.37.0 through an allowed source, the root manifest
-/// does not path-patch the vendor copy, and that copy stays as provenance for the surface-fit patch.
+/// Regression test: the lockfile resolves egui-wgpu 0.37.0 through an allowed source, and the root
+/// manifest does not path-patch it, so the app runs the fork that carries the surface-fit patch.
 #[test]
-fn vendor_provenance_egui_wgpu_surface_fit_identity() {
+fn egui_wgpu_surface_fit_comes_from_the_pinned_fork() {
     // Issue #577: egui-wgpu configured a window's surface at the window's size, and
     // `Surface::configure` panics when that's beyond the device's `max_texture_dimension_2d`
-    // (emilk/egui#8361). The reviewed egui 0.37 worktree carries E2 (`surface_fit`); the
-    // behavioural test above exercises it. The old 0.36 vendor copy is retained for
-    // provenance only and is no longer a published path patch, so reading it would not prove
-    // what the app runs.
+    // (emilk/egui#8361). The pinned egui 0.37 fork carries E2 (`surface_fit`); the
+    // behavioural test above exercises it.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     assert_window_stack_graph(&root, "egui-wgpu", "0.37.0");
-    assert!(root.join("vendor/egui-wgpu/src/winit.rs").exists(), "the vendor copy and its provenance stay until the fork revision is pinned");
 }
 
 #[test]
 fn a_gpu_error_while_a_window_is_set_up_is_returned_not_a_panic() {
     // Issue #519: on a 2015 Intel GPU, wgpu's GL backend couldn't configure the window's
     // surface (`GpuWaitTimeout`), and wgpu's default error handler panicked before the app was
-    // created, so PiDF never got to retry with OpenGL. vendor/egui-wgpu configures a new
-    // window's surface inside `catch_errors`. A real device on PiDF's own GPU settings,
+    // created, so PiDF never got to retry with OpenGL. The pinned egui-wgpu fork (E3) configures
+    // a new window's surface inside `catch_errors`. A real device on PiDF's own GPU settings,
     // and an error wgpu raises before anything reaches the driver: a texture one pixel wider
     // than the device allows.
     use eframe::wgpu;
@@ -381,20 +377,18 @@ fn a_gpu_error_while_a_window_is_set_up_is_returned_not_a_panic() {
     assert!(matches!(caught, Err(wgpu::Error::Validation { .. })), "outer: {caught:?}");
 }
 
-/// Regression test: the lockfile resolves egui-wgpu 0.37.0 through an allowed source, the root manifest
-/// does not path-patch the vendor copy, and that copy stays as provenance for the catch-errors patch.
+/// Regression test: the lockfile resolves egui-wgpu 0.37.0 through an allowed source, and the root
+/// manifest does not path-patch it, so the app runs the fork that carries the catch-errors patch.
 #[test]
-fn vendor_provenance_egui_wgpu_catch_errors_identity() {
+fn egui_wgpu_catch_errors_comes_from_the_pinned_fork() {
     // Issue #519: E3 (`catch_errors`) is tested above against a real device. The reviewed 0.37
     // worktree carries it around the first configure of every new window's surface, and its
     // error reaches eframe as `WgpuError` (eframe then returns `Error::Wgpu`, which `main`
     // retries with OpenGL). Without it a failed configure panics before the app is created.
     // `catch_errors` is exercised against a real device in the test above and below; the
-    // graph check makes sure the app runs the reviewed 0.37 worktree (the retained vendor
-    // copy is not read as proof of behaviour).
+    // graph check makes sure the app runs the pinned 0.37 fork.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     assert_window_stack_graph(&root, "egui-wgpu", "0.37.0");
-    assert!(root.join("vendor/egui-wgpu/src/winit.rs").exists(), "the vendor copy and its provenance stay until the fork revision is pinned");
 }
 
 #[test]
@@ -428,33 +422,17 @@ fn pipeline_creation_error_is_returned_and_device_remains_usable() {
     }
 }
 
-/// Regression test: winit resolves to 0.30.13 without a published vendor path patch, the retained copy
-/// still carries the W1 Windows 11 monitor-scale fix, and its upstream base is recorded.
+/// Regression test: winit resolves to 0.30.13 from the storytold fork, which carries the W1 Windows 11
+/// monitor-scale fix, and not from crates.io or a path patch.
 #[test]
 fn winit_carries_the_windows_11_monitor_scale_fix() {
     // Issue #324: winit 0.30.13 as released nudges a window dragged onto a monitor with another
     // scale factor back onto the one it is leaving, so on Windows 11 it ends up on the wrong
-    // monitor, at the wrong size and scale. vendor/winit carries the fix from winit master. A
-    // dependency bump that resolves winit from crates.io again, or a re-vendored copy without
-    // the patch, would silently bring the bug back: re-apply the patch, or drop the copy once a
-    // winit 0.30 release has the fix (vendor/README.md).
-    // W1 (and W2–W13) were audited against the reviewed winit worktree: the vendor rows in
-    // `vendor/README.md` match the fork's PATCHES.md entries W1–W13. The vendor source is no
-    // longer a published path patch, so this checks the actual graph, not the old copy.
+    // monitor, at the wrong size and scale. The pinned winit fork carries the fix from winit
+    // master as W1 (its `PATCHES.md`). A dependency bump that resolves winit from crates.io
+    // again would silently bring the bug back: keep the fork until a winit 0.30 release has it.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     assert_window_stack_graph(&root, "winit", "0.30.13");
-    let event_loop = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/windows/event_loop.rs")).unwrap();
-    // The audited W1 hunk itself, not merely the file's presence: Windows 11 applies the
-    // rect Windows suggests, while Windows 10 keeps the old adjustment.
-    for marker in [
-        "PiDF patch: from Windows 11 (build 22000) on, apply the rect Windows suggests",
-        "if !WIN10_BUILD_VERSION.is_some_and(|build| build < 22000) {",
-        "new_outer_rect = suggested_rect;",
-    ] {
-        assert!(event_loop.contains(marker), "vendor/winit lost the W1 monitor-scale patch: {marker}");
-    }
-    let provenance = std::fs::read_to_string(root.join("vendor/winit/.cargo_vcs_info.json")).unwrap();
-    assert!(provenance.contains("e9809ef54b18499bb4f2cac945719ecc2a61061b"), "vendor/winit keeps its upstream base provenance");
 }
 
 const NVIDIA: (u32, u32) = (0x10de, 0x2684);
@@ -722,6 +700,9 @@ fn the_desktop_entry_names_the_window_class() {
     let entry = include_str!("../../../packaging/linux/io.github.sourishmaniyar.pidf.desktop");
     let class = entry.lines().find_map(|line| line.strip_prefix("StartupWMClass="));
     assert_eq!(class, Some(super::APP_ID));
+    // The winit fork's X11 scale factor comes from the server DPI first (W11, pdfcraft#1150);
+    // forcing a factor in the launcher would override it.
+    assert!(!entry.contains("WINIT_X11_SCALE_FACTOR"), "the desktop entry must not force a scale factor");
 }
 
 /// Both flatpak manifests build with the craft-i18n commit `craft-i18n.rev` pins: CI and

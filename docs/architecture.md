@@ -58,7 +58,7 @@ The PDF object graph *is* the model (`crates/engine/README.md` §The editing mod
 
 - Pages are rasterized on the CPU by the vendored `hayro` family (`hayro`, `hayro-interpret`,
   `hayro-syntax`, `hayro-jbig2`), with local patches for appearance states, layers, resource
-  limits, cancellation, tiles and `/UserUnit` (`vendor/README.md`). A render pool renders visible
+  limits, cancellation, tiles and `/UserUnit` (`vendor/*/PATCHES.md`). A render pool renders visible
   pages first, then neighbours and thumbnails; tiles keep deep zoom sharp; a watchdog skips
   pathological pages.
 - The raster is uploaded to the GPU as a texture; egui draws the interface through wgpu (OpenGL

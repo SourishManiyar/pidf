@@ -121,5 +121,5 @@ rotated/cropped/UserUnit pages and refusal), `crates/edit/src/objects/clip_tests
 render the same pixels, renamed resources, hostile content), `crates/engine/src/tests.rs` and
 `crates/engine/src/object_clip_tests.rs` (permissions, history, rendering, save/reopen, pastes into
 another document, cycles and the size limit), `crates/automation/tests/it/automation.rs` (generation
-guards, hostile references, copy/cut/paste tools), and `crates/ui-egui/tests/it/object_selection.rs`
+guards, hostile references, copy/cut/paste tools), and `crates/ui-egui/tests/editing/object_selection.rs`
 (real-shell selection, gestures, ⌘A and the clipboard keys).

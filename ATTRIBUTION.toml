@@ -2928,7 +2928,7 @@ source = "Contributor-original: hand-written PDF objects, no third-party content
 licence = "MIT OR Apache-2.0"
 licence_file = "LICENSE-MIT"
 kind = "document"
-usage = "Form-filling UI tests (crates/ui-egui/tests/it/forms.rs, commands.rs)"
+usage = "Form-filling UI tests (crates/ui-egui/tests/forms/forms.rs, commands.rs)"
 sha256 = "c6f8b656e225101129aa36bd5467adc8dba16730915f19caca17f6a546d0b040"
 
 [[asset]]
@@ -3285,7 +3285,7 @@ source = "Contributor-original LaTeX source (crates/render/tests/data/hyperref/o
 licence = "(MIT OR Apache-2.0) AND OFL-1.1"
 licence_file = "crates/render/tests/data/math/OFL-AMSFonts.txt"
 kind = "document"
-usage = "Reference preview tests (crates/engine/tests/it/reference_blocks.rs, crates/automation/tests/it/reference_preview.rs, crates/ui-egui/tests/it/link_preview.rs): named destinations, link names and the blocks they name"
+usage = "Reference preview tests (crates/engine/tests/it/reference_blocks.rs, crates/automation/tests/it/reference_preview.rs, crates/ui-egui/tests/comments/link_preview.rs): named destinations, link names and the blocks they name"
 sha256 = "5da490d57ce7ff9ddf150750178eb54811ff560eabb19cb4e0b9340292c7cb24"
 
 [[asset]]
@@ -3296,7 +3296,7 @@ source = "Contributor-original LaTeX source (crates/render/tests/data/hyperref/t
 licence = "(MIT OR Apache-2.0) AND OFL-1.1"
 licence_file = "crates/render/tests/data/math/OFL-AMSFonts.txt"
 kind = "document"
-usage = "Reference preview tests (crates/engine/tests/it/reference_blocks.rs, crates/automation/tests/it/reference_preview.rs, crates/ui-egui/tests/it/link_preview.rs): named destinations, link names and the blocks they name"
+usage = "Reference preview tests (crates/engine/tests/it/reference_blocks.rs, crates/automation/tests/it/reference_preview.rs, crates/ui-egui/tests/comments/link_preview.rs): named destinations, link names and the blocks they name"
 sha256 = "d58adffeccedc9253e5398abf5e259edd9f437d7ccbf23ad83d4f75ca215ee8d"
 
 [[asset]]

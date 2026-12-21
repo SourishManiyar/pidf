@@ -46,8 +46,8 @@ tree does not use an external Cargo config.
 
 `Cargo.toml` pins those revisions directly and `Cargo.lock` resolves them to the
 same immutable git sources; no `local-integration-config.toml` is read. The
-retained `vendor/winit` and `vendor/egui-wgpu` copies remain provenance for the
-patch text and source guards, not runtime path patches.
+former `vendor/winit` and `vendor/egui-wgpu` copies and their source guards were
+removed on 2026-12-21; the forks' `PATCHES.md` files hold the patch history.
 
 The pinned egui `6d518fc` tree contains the `TextEdit` outgoing
 surrounding-text/`IMEOutput` producer and egui-winit calls
@@ -81,7 +81,7 @@ Entry points:
 - Native: `apps/pidf/src/main.rs::main` calls `eframe::run_native`; `app_creator` (`main.rs:365`) builds `PiDFApp` and wires storage, control, recovery and GPU state.
 - Web: `apps/pidf-web/src/main.rs::main` uses `eframe::WebRunner::start` with `WebOptions { renderer: Glow }`, `?file=`, `?host=parent` and the before-unload warning.
 - Headless: `crates/ui-egui/examples/shot.rs` uses `egui_kittest::Harness::build_eframe` plus `Harness::render`; `apps/pidf-cli` has no egui/eframe dependency.
-- Tests: `crates/ui-egui/tests/it/main.rs` links the integrated UI tests; `apps/pidf/tests/it/main.rs` links twelve winit source guards; `crates/ui-egui/src/control.rs` has the in-crate control/pointer probes; `crates/ui-egui/tests/perf.rs` is the existing timing harness.
+- Tests: `crates/ui-egui/tests/<area>/main.rs` (editing, comments, view, forms, documents, shell; once the single `tests/it` binary) link the integrated UI tests; `apps/pidf/tests/vendor_graph.rs` checks the pinned fork revisions (the twelve winit source guards were removed on 2026-12-21); `crates/ui-egui/src/control.rs` has the in-crate control/pointer probes; `crates/ui-egui/tests/perf.rs` is the existing timing harness.
 
 Targets to keep green:
 
@@ -143,7 +143,7 @@ No `run_ui_with_logic`/E22 scheduler API is adopted. There is no stable one-fram
 
 ### 2.5 Control channel and screenshots
 
-`crates/ui-egui/src/control.rs` is the user-observable automation surface. Today it installs `ControlPlugin`, stores the AccessKit tree and injects queued input in hooks, handles requests in `Control::tick`, receives screenshots as `egui::Event::Screenshot`, sends `ViewportCommand::Screenshot(UserData::new(tag))`, crops and PNG-encodes in `screenshot_png`, and times out after 5 seconds. Its tests live both in `src/control.rs` cfg-test modules and `crates/ui-egui/tests/it/control.rs` (65 tests, linked by `tests/it/main.rs`), including discard handling and `screenshots_of_window_and_region`. PR 1 updates both sets.
+`crates/ui-egui/src/control.rs` is the user-observable automation surface. Today it installs `ControlPlugin`, stores the AccessKit tree and injects queued input in hooks, handles requests in `Control::tick`, receives screenshots as `egui::Event::Screenshot`, sends `ViewportCommand::Screenshot(UserData::new(tag))`, crops and PNG-encodes in `screenshot_png`, and times out after 5 seconds. Its tests live both in `src/control.rs` cfg-test modules and `crates/ui-egui/tests/view/control.rs` (65 tests, linked by `tests/view/main.rs`), including discard handling and `screenshots_of_window_and_region`. PR 1 updates both sets.
 
 egui 0.37 removes `Event::Screenshot` and changes `ViewportCommand::Screenshot` to a one-shot `ScreenshotCallback`. A pending screenshot command itself asks the integration to paint a hidden window; `RequestPaintWhileHidden` is additionally required when injected input must be applied without a screenshot.
 
@@ -215,6 +215,10 @@ The egui fork requires companion winit APIs on their target platforms. Integrate
 
 ### 3.4 Source-guard migration and exact inventory
 
+Done on 2026-12-21: the twelve guards below and both vendored copies were deleted. The winit
+fork's W17 tests own W2–W13 (its W13 scroll-phase unit tests replace `winit_wayland_scroll`), and
+`apps/pidf/tests/vendor_graph.rs` checks the resolved revisions. The text below is the plan as written.
+
 `apps/pidf/tests/it/main.rs` links twelve winit guard modules. All twelve must be transferred to the winit fork (or replaced by equivalent fork-owned immutable tests), and only behavioral/ABI tests remain in PiDF:
 
 `winit_macos_emoji_picker`, `winit_macos_ime_commit`, `winit_macos_ime_discard`, `winit_macos_korean_first_key`, `winit_macos_korean_space`, `winit_macos_title_bar_drag` (W12), `winit_wayland_scroll` (W13), `winit_wayland_text_input` (W2), `winit_windows_hidden_maximized` (W4), `winit_windows_ime_cursor` (W3), `winit_x11_dpi` (W11), `winit_x11_ime_focus` (W5).
@@ -227,9 +231,9 @@ PiDF keeps the retained `vendor/winit` and `vendor/egui-wgpu` copies as provenan
 
 - `apps/pidf/src/main.rs::a_window_larger_than_the_gpu_limit_gets_a_surface_within_it`
 - `apps/pidf/src/main.rs::surface_fit_never_empties_or_overflows_a_surface`
-- `apps/pidf/src/main.rs::vendor_provenance_egui_wgpu_surface_fit_identity`
+- `apps/pidf/src/main.rs::egui_wgpu_surface_fit_comes_from_the_pinned_fork`
 - `apps/pidf/src/main.rs::a_gpu_error_while_a_window_is_set_up_is_returned_not_a_panic`
-- `apps/pidf/src/main.rs::vendor_provenance_egui_wgpu_catch_errors_identity`
+- `apps/pidf/src/main.rs::egui_wgpu_catch_errors_comes_from_the_pinned_fork`
 - `apps/pidf/src/main.rs::pipeline_creation_error_is_returned_and_device_remains_usable`
 
 Integrate E2+E3 and the behavioral regressions into the central 0.37 fork, then consume the approved revision. Replace the source-path/source-absence assertions with immutable package identity checks. `surface_texture_limits` and `configure_gpu` remain: the first raises the enabled 2D limit, the second preserves adapter selection, DX12 presentation and indirect-validation behavior.
@@ -576,14 +580,14 @@ PR4 may be rebased alongside PR2/PR3, but do not land two PRs that both rewrite 
 
 ### 8.1 Existing suites to keep green
 
-- `crates/ui-egui/tests/it` (one binary): accessibility, actions, panels, controls, comments, content, editing, export, fonts, forms, links, pickers, print, recovery, signing, text selection, viewer, XFA.
+- `crates/ui-egui/tests/{editing,comments,view,forms,documents,shell}` (one binary, `tests/it`, until 2026-12-21): accessibility, actions, panels, controls, comments, content, editing, export, fonts, forms, links, pickers, print, recovery, signing, text selection, viewer, XFA.
 - `crates/ui-egui/tests/perf.rs`: collapsed comments, 500-page scrolling and panel budget tests.
-- `apps/pidf/tests/it`: twelve winit guards (transferred/replaced), and the Wayland scroll-policy compile test.
+- `apps/pidf/tests/vendor_graph.rs`: the resolved fork revisions (the twelve winit guards and the Wayland scroll-policy compile test were removed on 2026-12-21).
 - `apps/pidf/src/main.rs`: GPU/surface/adapter guards.
 - `examples/shot.rs`: headless screenshot of the real shell.
 - `crates/ui-egui/src/control.rs`: in-crate control, pointer and multi-pass probes.
 
-Include `crates/ui-egui/tests/it/control.rs`, its discarded-pass requests and `screenshots_of_window_and_region` in PR 1 migration and the existing-suite gate.
+Include `crates/ui-egui/tests/view/control.rs`, its discarded-pass requests and `screenshots_of_window_and_region` in PR 1 migration and the existing-suite gate.
 
 ### 8.2 New or strengthened assertions
 
@@ -782,7 +786,7 @@ PiDF:
 - `Cargo.toml`, `Cargo.lock`, `deny.toml`, `ATTRIBUTION.toml`, `xtask/src/assets.rs`.
 - `apps/pidf/Cargo.toml`, `apps/pidf-web/Cargo.toml`, `apps/pidf/src/main.rs`, `apps/pidf/src/decorations.rs`, `apps/pidf/tests/it/*.rs`.
 - `crates/ui-egui/Cargo.toml`, `crates/ui-egui/src/lib.rs`, `control.rs`, `canvas.rs`, `chrome.rs`, `window_controls.rs`, `window_state.rs`, `theme.rs`, `system_fonts.rs`, `motion.rs`, `recovery.rs`, `fling.rs`, `wheel_pager.rs`, `wheel_boost.rs`, `scroll_speed.rs`, `bidi.rs`, `widgets.rs`, `print_ui.rs`.
-- `crates/print/src/tests.rs`, `crates/ui-egui/tests/it/*.rs`, `crates/ui-egui/tests/perf.rs`, `crates/ui-egui/examples/shot.rs`.
+- `crates/print/src/tests.rs`, `crates/ui-egui/tests/it/*.rs` (now `tests/<area>/*.rs`), `crates/ui-egui/tests/perf.rs`, `crates/ui-egui/examples/shot.rs`.
 - `vendor/README.md`, `vendor/winit`, `vendor/egui-wgpu`, retained `vendor/hayro*`, `vendor/lopdf`, `vendor/vello_common`.
 
 Target/reference source:
