@@ -72,7 +72,10 @@ pidf-prc-render = { path = "crates/prc-render", version = "0.1.0" }
 # pdf
 hayro = "0.7.1"
 hayro-syntax = "0.7.2"
-lopdf = "0.45"
+# No default features: `rayon` only parallelised lopdf's eager object load, and `chrono`/
+# `chrono-clock` only add DateTime <-> Object conversions, which nothing here calls. Encryption's
+# random bytes come from `getrandom`, a non-optional lopdf dependency.
+lopdf = { version = "0.45", default-features = false }
 # zlib-rs: miniz_oxide took about 1.7 µs for every fixed-Huffman block, empty or not
 # (`pidf_filters::FLATE_READ_WORK`). Other dependencies still build flate2's default
 # miniz_oxide backend; flate2 prefers zlib-rs when both are built. `flate::tests::a_copy_from_before_the_start_is_damage` shows which runs.
@@ -139,6 +142,12 @@ incremental = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# Smaller downloads: no symbol table in the shipped binaries (cargo already drops debug info by
+# default). Nothing reads release symbols: no crash reporter or symbol upload, and the Linux and
+# FreeBSD packages already run `strip`. A RUST_BACKTRACE report from a release build shows
+# addresses, not function names; the panic message keeps its file and line. wasm32 overrides this
+# with `strip=debuginfo` in .cargo/config.toml. panic stays "unwind" (the default; AGENTS.md §4).
+strip = "symbols"
 
 # Vendored, patched third-party crates (see vendor/README.md). Each patch is meant to go upstream.
 [patch.crates-io]
