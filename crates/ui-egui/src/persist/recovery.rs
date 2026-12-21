@@ -19,6 +19,11 @@
 //! names it in the snapshots it writes, so a second instance can tell live autosaves from a
 //! crash's leftovers and neither offers nor discards them (#2166). The OS releases the lock
 //! when the process dies.
+//!
+//! The periodic autosave hands its snapshots to a background writer ([`writer`]), so the window
+//! doesn't wait for the write. Removing an entry, `autosave_now` and quitting wait for it.
+
+pub(crate) mod writer;
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -56,6 +61,9 @@ pub struct RecoveryStore {
     /// one instance). Unset until [`claim`](Self::claim); `Some(None)` when claiming failed
     /// (the folder can't be written, or the platform has no file locks).
     lock: Arc<OnceLock<Option<InstanceLock>>>,
+    /// Tests: holds each write until it is opened, like a slow disk.
+    #[cfg(test)]
+    gate: Option<Arc<test_gate::Gate>>,
 }
 
 /// An open, exclusively locked `instance-<pid>-<n>.lock` in the folder, released and removed
@@ -79,7 +87,12 @@ static CLAIMS: AtomicU64 = AtomicU64::new(0);
 
 impl RecoveryStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), lock: Arc::default() }
+        Self {
+            dir: dir.into(),
+            lock: Arc::default(),
+            #[cfg(test)]
+            gate: None,
+        }
     }
 
     /// Create the folder if it is missing. On Unix only the owner may open it: snapshots are
@@ -212,6 +225,10 @@ impl RecoveryStore {
     /// Write (or replace) an entry. The PDF is written before its metadata, both atomically, so
     /// a listed entry always has complete bytes.
     pub fn write(&self, meta: &RecoveryMeta, bytes: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(gate) = &self.gate {
+            gate.pass();
+        }
         self.create_dir()?;
         crate::editing::write_atomically(&self.dir.join(format!("{}.pdf", meta.key)).to_string_lossy(), bytes)?;
         let json = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
@@ -347,20 +364,78 @@ impl PiDFApp {
         self.recovery = Some(store);
     }
 
-    /// Write snapshots of documents changed since the last autosave (called periodically).
+    /// Write snapshots of documents changed since the last autosave, and wait until they, and
+    /// every snapshot the background writer still holds, are on disk (for at most
+    /// [`writer::FLUSH_WAIT`]). For what must be on disk before going on: the snapshot after a
+    /// frame panic, a renewed entry, and tests.
     pub fn autosave_now(&mut self) {
+        self.autosave(false);
+        self.flush_autosaves();
+    }
+
+    /// Snapshot documents changed since the last autosave. With `in_background` the snapshots go
+    /// to the background writer, which is started if needed, and the frame doesn't wait for them.
+    /// Once the writer runs, every snapshot goes through it, so an older one never lands after a
+    /// newer one. Without a writer (jobs that run inline, no window yet, no threads, or the OS
+    /// refused one), they are written here.
+    fn autosave(&mut self, in_background: bool) {
         let Some(store) = self.recovery.clone() else { return };
+        if in_background {
+            self.start_autosave_writer();
+        }
         for snap in self.session.autosave_snapshots() {
             let key = self.recovery_keys.entry(snap.doc).or_insert_with(|| format!("{}-{}-{}", now_secs(), std::process::id(), snap.doc.0)).clone();
             let meta =
                 RecoveryMeta { key, name: snap.name, path: snap.path, saved_at: now_secs(), encrypted: snap.encrypted, instance: store.instance() };
-            if let Err(e) = store.write(&meta, &snap.bytes) {
-                log::warn!("autosave failed: {e}");
-                // Still due: the next autosave writes it. After `renew_recovery` there is no
-                // older snapshot to fall back on.
-                self.session.autosave_failed(snap.doc);
+            let job = writer::Job { doc: snap.doc, store: store.clone(), meta, bytes: snap.bytes };
+            match &self.autosave_writer {
+                Some(w) => w.submit(job),
+                None => {
+                    if let Err(e) = job.write() {
+                        log::warn!("autosave failed: {e}");
+                        // Still due: the next autosave writes it. After `renew_recovery` there is no
+                        // older snapshot to fall back on.
+                        self.session.autosave_failed(snap.doc);
+                    }
+                }
             }
         }
+        self.take_autosave_failures();
+    }
+
+    /// Start the background writer, as other background jobs start: with a window to wake, and
+    /// not when jobs run inline.
+    fn start_autosave_writer(&mut self) {
+        if self.autosave_writer.is_some() || self.run_inline {
+            return;
+        }
+        let Some(ctx) = self.ctx.clone() else { return };
+        match writer::AutosaveWriter::start(ctx) {
+            Ok(w) => self.autosave_writer = Some(w),
+            Err(e) => log::warn!("autosave writes on the app's thread: no background writer ({e})"),
+        }
+    }
+
+    /// Take in the background writer's failures. The document is due again, so the next autosave
+    /// retries it, as when a write here fails. A result for a document closed, saved or renewed
+    /// meanwhile no longer matches its key and is dropped.
+    fn take_autosave_failures(&mut self) {
+        let Some(w) = &self.autosave_writer else { return };
+        for failed in w.take_failures() {
+            log::warn!("autosave failed: {}", failed.error);
+            if self.recovery_keys.get(&failed.doc) == Some(&failed.key) {
+                self.session.autosave_failed(failed.doc);
+            }
+        }
+    }
+
+    /// Wait (for at most [`writer::FLUSH_WAIT`]) until the snapshots handed to the background
+    /// writer are on disk: in `autosave_now` and when quitting.
+    pub(crate) fn flush_autosaves(&mut self) {
+        if let Some(w) = &self.autosave_writer {
+            w.flush(writer::FLUSH_WAIT);
+        }
+        self.take_autosave_failures();
     }
 
     /// Drop a document's recovery entry (it was saved, discarded or closed).
@@ -369,13 +444,14 @@ impl PiDFApp {
         // no longer only what the sidecar said.
         self.recovered_paths.remove(&doc);
         if let (Some(store), Some(key)) = (&self.recovery, self.recovery_keys.remove(&doc)) {
-            store.remove(&key);
+            remove_entry(store, self.autosave_writer.as_ref(), &key);
         }
     }
 
     /// Replace a document's recovery snapshot with its current state now. After an edit that takes
     /// content out (Apply Redactions, Sanitize, Remove Hidden Information), the last snapshot still
     /// holds what went, until the next autosave, and for good if the app is killed before then.
+    /// The old entry is off the disk, and the new one on it, before this returns.
     pub(crate) fn renew_recovery(&mut self, doc: pidf_engine::DocId) {
         self.forget_recovery(doc);
         self.autosave_now();
@@ -389,6 +465,9 @@ impl PiDFApp {
         if self.recovery.is_none() {
             return;
         }
+        // A background write that failed makes its document due again before the deadline is
+        // looked at.
+        self.take_autosave_failures();
         // The first tick starts the interval, as the old zero clock did: it does not snapshot
         // immediately just because no deadline had been recorded yet.
         let Some(last) = self.last_autosave else {
@@ -400,7 +479,7 @@ impl PiDFApp {
         };
         if now.duration_since(last).as_secs_f64() >= AUTOSAVE_SECS {
             self.last_autosave = Some(now);
-            self.autosave_now();
+            self.autosave(true);
         }
         // An idle native window has no input-driven frames. Wake it at the existing
         // autosave deadline, without keeping clean or already-snapshotted documents awake.
@@ -480,7 +559,7 @@ impl PiDFApp {
     pub fn discard_recovered(&mut self, keys: &[String]) {
         if let Some(store) = &self.recovery {
             for k in keys {
-                store.remove(k);
+                remove_entry(store, self.autosave_writer.as_ref(), k);
             }
         }
         self.recoverable.retain(|m| !keys.contains(&m.key));
@@ -492,9 +571,79 @@ impl PiDFApp {
             && let Some(store) = &self.recovery
         {
             for key in self.recovery_keys.values() {
-                store.remove(key);
+                remove_entry(store, self.autosave_writer.as_ref(), key);
             }
             self.recovery_keys.clear();
+        }
+    }
+}
+
+/// Remove `key`'s entry now. Its snapshot still waiting in the background writer is dropped, and
+/// one being written ends first, so no write brings the entry back afterwards ([`writer`]).
+fn remove_entry(store: &RecoveryStore, writer: Option<&writer::AutosaveWriter>, key: &str) {
+    if let Some(w) = writer {
+        w.cancel(key);
+    }
+    store.remove(key);
+}
+
+/// Tests: a gate that holds the store's writes, like a slow disk.
+#[cfg(test)]
+pub(crate) mod test_gate {
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    /// Writes wait at the gate until it opens, or for [`Gate::HOLD`] at most, so a test that
+    /// fails can't hang.
+    #[derive(Debug, Default)]
+    pub(crate) struct Gate {
+        /// Whether it is open, and how many writes have reached it.
+        state: Mutex<(bool, usize)>,
+        changed: Condvar,
+    }
+
+    impl Gate {
+        pub(crate) const HOLD: Duration = Duration::from_secs(5);
+
+        pub(super) fn pass(&self) {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.1 += 1;
+            self.changed.notify_all();
+            let deadline = std::time::Instant::now() + Self::HOLD;
+            while !state.0 {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return;
+                }
+                state = self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+            }
+        }
+
+        pub(crate) fn open(&self) {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner).0 = true;
+            self.changed.notify_all();
+        }
+
+        /// Wait until `n` writes have reached the gate.
+        pub(crate) fn reached(&self, n: usize) -> bool {
+            let deadline = std::time::Instant::now() + Self::HOLD;
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while state.1 < n {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                state = self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+            }
+            true
+        }
+    }
+
+    impl super::RecoveryStore {
+        /// This store with its writes held at `gate`.
+        pub(crate) fn gated(mut self, gate: &std::sync::Arc<Gate>) -> Self {
+            self.gate = Some(gate.clone());
+            self
         }
     }
 }
@@ -759,5 +908,232 @@ mod sidecar_tests {
         // A sidecar of ordinary size is still read.
         store.write(&RecoveryMeta { name: "work.pdf".into(), ..meta.clone() }, b"%PDF-1.7\n").unwrap();
         assert_eq!(store.list()[0].path, meta.path);
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::idle_tests::TestDir;
+    use super::test_gate::Gate;
+    use super::writer::{AutosaveWriter, Job};
+    use super::*;
+    use pidf_engine::{DocId, Edit};
+    use std::time::Duration;
+
+    /// An app with a window to wake, so its periodic autosave runs in the background, autosaving
+    /// into `store`, with one unsaved document.
+    fn app_with_window(store: &RecoveryStore) -> (PiDFApp, DocId, egui::Context) {
+        let mut app = PiDFApp::new();
+        let ctx = egui::Context::default();
+        app.ctx = Some(ctx.clone());
+        app.enable_recovery(store.clone());
+        let bytes = app.session.create_blank(200.0, 300.0, 1).unwrap();
+        let id = app.session.open_new("Untitled.pdf", bytes).unwrap();
+        (app, id, ctx)
+    }
+
+    /// A frame whose autosave interval has just passed.
+    fn periodic(app: &mut PiDFApp, ctx: &egui::Context) {
+        let now = web_time::Instant::now();
+        app.last_autosave = Some(now.checked_sub(Duration::from_secs_f64(AUTOSAVE_SECS)).unwrap());
+        app.autosave_tick(ctx, now);
+    }
+
+    /// A frame before the next deadline.
+    fn frame(app: &mut PiDFApp, ctx: &egui::Context) {
+        app.autosave_tick(ctx, web_time::Instant::now());
+    }
+
+    /// Open `gate` in a moment, from another thread, while this one waits.
+    fn open_soon(gate: &Arc<Gate>) -> std::thread::JoinHandle<()> {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            gate.open();
+        })
+    }
+
+    /// Snapshot files (PDFs and sidecars) in the folder, not the instance's lock file.
+    fn snapshot_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "pdf" || x == "json")).count()).unwrap_or(0)
+    }
+
+    fn title_of(bytes: Vec<u8>) -> Option<String> {
+        let mut session = pidf_engine::Session::new();
+        let id = session.open("Snapshot.pdf", None, bytes.into(), None).unwrap();
+        session.get(id).unwrap().info_value("Title")
+    }
+
+    /// A slow disk no longer holds up the frame: the periodic autosave hands the snapshot over and
+    /// returns, and the snapshot is on disk once the writer is flushed.
+    #[test]
+    fn the_periodic_autosave_does_not_wait_for_a_slow_write() {
+        let dir = TestDir::new();
+        let gate = Arc::new(Gate::default());
+        let store = RecoveryStore::new(dir.path()).gated(&gate);
+        let (mut app, _, ctx) = app_with_window(&store);
+        let started = std::time::Instant::now();
+        periodic(&mut app, &ctx);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "the frame waited {took:?} for the write");
+        assert!(gate.reached(1), "the write started in the background");
+        assert!(store.list().is_empty(), "the write is still held");
+        assert!(!app.session.has_pending_autosave(), "the snapshot was handed over");
+        gate.open();
+        app.flush_autosaves();
+        assert_eq!(store.list().len(), 1);
+    }
+
+    /// Save, close or reload while the document's snapshot is being written: the write ends
+    /// before the entry is removed, so it can't bring the entry back.
+    #[test]
+    fn a_write_in_progress_does_not_bring_back_an_entry_removed_after_it() {
+        let dir = TestDir::new();
+        let gate = Arc::new(Gate::default());
+        let store = RecoveryStore::new(dir.path()).gated(&gate);
+        let (mut app, id, ctx) = app_with_window(&store);
+        periodic(&mut app, &ctx);
+        assert!(gate.reached(1));
+        let opener = open_soon(&gate);
+        app.forget_recovery(id);
+        opener.join().unwrap();
+        app.flush_autosaves();
+        assert_eq!(snapshot_files(dir.path()), 0, "the removed entry stays removed");
+    }
+
+    /// When the write outlasts the removal's wait, the writer removes the entry as soon as it ends,
+    /// and reports nothing for it.
+    #[test]
+    fn an_entry_removed_while_a_long_write_runs_is_removed_when_the_write_ends() {
+        let dir = TestDir::new();
+        let gate = Arc::new(Gate::default());
+        let store = RecoveryStore::new(dir.path()).gated(&gate);
+        let writer = AutosaveWriter::start(egui::Context::default()).unwrap();
+        let meta = RecoveryMeta { key: "k".into(), name: "k.pdf".into(), path: None, saved_at: 1, encrypted: false, instance: None };
+        writer.submit(Job { doc: DocId(1), store: store.clone(), meta, bytes: Arc::new(b"%PDF-1.7\n".to_vec()) });
+        assert!(gate.reached(1));
+        writer.cancel_within("k", Duration::from_millis(50));
+        store.remove("k");
+        gate.open();
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert_eq!(snapshot_files(dir.path()), 0);
+        assert!(writer.take_failures().is_empty());
+    }
+
+    /// Apply Redactions and the like: the snapshot being written when the entry is renewed (it
+    /// still holds what was taken out) doesn't survive, and only the new one is on disk.
+    #[test]
+    fn renewing_an_entry_while_its_snapshot_is_written_leaves_only_the_new_snapshot() {
+        let dir = TestDir::new();
+        let gate = Arc::new(Gate::default());
+        let store = RecoveryStore::new(dir.path()).gated(&gate);
+        let (mut app, id, ctx) = app_with_window(&store);
+        // A key from an earlier second (keys are `<seconds>-<process>-<document>`), so the renewed
+        // entry gets a key of its own, as it does unless both fall in the same second.
+        let old_key = format!("1-{}-{}", std::process::id(), id.0);
+        app.recovery_keys.insert(id, old_key.clone());
+        app.session.apply(id, Edit::SetInfo { key: "Title".into(), value: "Before".into() }).unwrap();
+        periodic(&mut app, &ctx);
+        assert!(gate.reached(1));
+        app.session.apply(id, Edit::SetInfo { key: "Title".into(), value: "After".into() }).unwrap();
+        let opener = open_soon(&gate);
+        app.renew_recovery(id);
+        opener.join().unwrap();
+        let entries = store.list();
+        assert_eq!(entries.len(), 1, "only the new snapshot: {entries:?}");
+        assert_ne!(entries[0].key, old_key);
+        assert!(!dir.path().join(format!("{old_key}.pdf")).exists());
+        assert_eq!(title_of(store.read(&entries[0].key).unwrap()).as_deref(), Some("After"));
+    }
+
+    /// While a snapshot is written, newer ones of the same document don't pile up: the newest
+    /// waits in the place of the one before, and is what ends up on disk.
+    #[test]
+    fn a_newer_snapshot_takes_the_place_of_one_still_waiting() {
+        let dir = TestDir::new();
+        let gate = Arc::new(Gate::default());
+        let store = RecoveryStore::new(dir.path()).gated(&gate);
+        let (mut app, id, ctx) = app_with_window(&store);
+        periodic(&mut app, &ctx);
+        assert!(gate.reached(1));
+        for title in ["Second", "Third"] {
+            app.session.apply(id, Edit::SetInfo { key: "Title".into(), value: title.into() }).unwrap();
+            periodic(&mut app, &ctx);
+        }
+        assert_eq!(app.autosave_writer.as_ref().map(AutosaveWriter::waiting), Some(1));
+        gate.open();
+        app.flush_autosaves();
+        let entries = store.list();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(title_of(store.read(&entries[0].key).unwrap()).as_deref(), Some("Third"));
+    }
+
+    /// A background write that fails leaves its document due once a frame takes the result in,
+    /// and the next autosave writes it.
+    #[test]
+    fn a_failed_background_write_leaves_the_document_due_and_the_next_autosave_retries() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("recovery");
+        // A file where the folder belongs: the folder can't be made, so nothing can be written.
+        std::fs::write(&folder, b"").unwrap();
+        let store = RecoveryStore::new(&folder);
+        let (mut app, _, ctx) = app_with_window(&store);
+        periodic(&mut app, &ctx);
+        let writer = app.autosave_writer.as_ref().expect("the write went to the background");
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert!(!app.session.has_pending_autosave(), "not taken in before a frame");
+        frame(&mut app, &ctx);
+        assert!(app.session.has_pending_autosave(), "the failure leaves the document due");
+        std::fs::remove_file(&folder).unwrap();
+        periodic(&mut app, &ctx);
+        app.flush_autosaves();
+        assert_eq!(store.list().len(), 1, "the next autosave wrote it");
+        assert!(!app.session.has_pending_autosave());
+    }
+
+    /// A failure that arrives after its document was closed is dropped without harm.
+    #[test]
+    fn a_failure_for_a_document_closed_meanwhile_is_dropped() {
+        let dir = TestDir::new();
+        let folder = dir.path().join("recovery");
+        std::fs::write(&folder, b"").unwrap();
+        let store = RecoveryStore::new(&folder);
+        let (mut app, id, ctx) = app_with_window(&store);
+        periodic(&mut app, &ctx);
+        assert!(app.autosave_writer.as_ref().unwrap().flush(Duration::from_secs(5)));
+        app.forget_recovery(id);
+        app.session.close(id);
+        frame(&mut app, &ctx);
+        assert!(app.session.get(id).is_none());
+        assert!(!app.session.has_pending_autosave());
+    }
+
+    /// Quitting: a snapshot handed to the writer is on disk when `on_exit` returns.
+    #[test]
+    fn quitting_writes_the_snapshot_still_queued() {
+        let dir = TestDir::new();
+        let gate = Arc::new(Gate::default());
+        let store = RecoveryStore::new(dir.path()).gated(&gate);
+        let (mut app, _, ctx) = app_with_window(&store);
+        periodic(&mut app, &ctx);
+        let opener = open_soon(&gate);
+        eframe::App::on_exit(&mut app, None);
+        assert_eq!(store.list().len(), 1, "on disk when on_exit returns");
+        opener.join().unwrap();
+    }
+
+    /// The app going away without `on_exit` (eframe skipped it, or a test's app is dropped) still
+    /// writes a snapshot handed to the writer.
+    #[test]
+    fn dropping_the_app_writes_the_snapshot_still_queued() {
+        let dir = TestDir::new();
+        let gate = Arc::new(Gate::default());
+        let store = RecoveryStore::new(dir.path()).gated(&gate);
+        let (mut app, _, ctx) = app_with_window(&store);
+        periodic(&mut app, &ctx);
+        let opener = open_soon(&gate);
+        drop(app);
+        assert_eq!(snapshot_files(dir.path()), 2, "the PDF and its sidecar are on disk once the app is gone");
+        opener.join().unwrap();
     }
 }

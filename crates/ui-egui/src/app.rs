@@ -309,6 +309,7 @@ impl PiDFApp {
             recovery: None,
             recoverable: Vec::new(),
             recovery_keys: Default::default(),
+            autosave_writer: None,
             recovered_paths: Default::default(),
             last_autosave: None,
             allow_quit: false,
@@ -555,6 +556,11 @@ impl eframe::App for PiDFApp {
             raw.events.push(egui::Event::PointerMoved(pos));
         }
         ctx.request_repaint();
+    }
+
+    /// Quitting: snapshots the background autosave writer still holds reach the disk first.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_autosaves();
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

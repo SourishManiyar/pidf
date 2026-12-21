@@ -766,6 +766,8 @@ pub struct PiDFApp {
     /// Entries left by a previous session, offered in the Recovery dialog.
     pub recoverable: Vec<RecoveryMeta>,
     recovery_keys: std::collections::HashMap<DocId, String>,
+    /// Writes the periodic autosaves off the UI thread; started with the first one (`recovery`).
+    autosave_writer: Option<recovery::writer::AutosaveWriter>,
     /// Recovered documents whose path came from a recovery sidecar and no save has confirmed
     /// yet: their first Save asks where, starting at that path, instead of writing it (#3923).
     recovered_paths: std::collections::HashSet<DocId>,
