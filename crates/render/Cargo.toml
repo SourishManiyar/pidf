@@ -17,7 +17,6 @@ hayro ={ workspace = true }
 hayro-syntax = { workspace = true }
 # Picks the face of an installed font collection (the version pidf-fonts already uses).
 skrifa = "0.44"
-lopdf = { workspace = true }
 kurbo = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
@@ -35,11 +34,10 @@ unicode-bidi = "0.3"
 # without `unsafe` of our own (AGENTS.md §4); already in the tree through epaint.
 self_cell = "1.3"
 
-# lopdf (bootstrap) draws random bytes for encryption; on the web they come from the browser.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { version = "0.4", features = ["wasm_js"] }
-
 [dev-dependencies]
+# The compatibility reader the inspector replaced, kept as the oracle of
+# `src/inspect/differential_tests.rs` and to build documents in tests (`inspect::compatibility`).
+lopdf = { workspace = true }
 # The content crate's parser, compared operator by operator against hayro's in
 # `tests/content_differential.rs` (L3 may depend on L2).
 pidf-content = { workspace = true }

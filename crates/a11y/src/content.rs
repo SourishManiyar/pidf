@@ -146,7 +146,7 @@ fn catalog(doc: &Document) -> Dict {
 }
 
 /// The most references one value may be written through. A chain is unusual but legal, and the
-/// render inspector follows them (lopdf's `dereference` has a limit of its own), so the two
+/// render inspector follows them (its walk has a limit of its own), so the two
 /// readers of a flag must agree about one.
 const MAX_REFERENCE_CHAIN: usize = 32;
 

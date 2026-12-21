@@ -72,9 +72,11 @@ pidf-prc-render = { path = "crates/prc-render", version = "0.2.0" }
 # pdf
 hayro = "0.7.1"
 hayro-syntax = "0.7.2"
-# No default features: `rayon` only parallelised lopdf's eager object load, and `chrono`/
-# `chrono-clock` only add DateTime <-> Object conversions, which nothing here calls. Encryption's
-# random bytes come from `getrandom`, a non-optional lopdf dependency.
+# Not in the app: a dev-dependency of pidf-render (the inspector's test oracle and test
+# documents) and used by xtask. No default features: `rayon` only parallelised lopdf's eager
+# object load, and `chrono`/`chrono-clock` only add DateTime <-> Object conversions, which
+# nothing here calls. Encryption's random bytes come from `getrandom`, a non-optional lopdf
+# dependency.
 lopdf = { version = "0.45", default-features = false }
 # zlib-rs: miniz_oxide took about 1.7 µs for every fixed-Huffman block, empty or not
 # (`pidf_filters::FLATE_READ_WORK`). Other dependencies still build flate2's default

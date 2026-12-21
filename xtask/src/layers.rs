@@ -299,7 +299,7 @@ mod tests {
     fn current_graph_shape_passes() {
         let g = [
             c("pidf-geom", &[]),
-            c("pidf-render", &[("hayro", Normal, false), ("lopdf", Normal, false)]),
+            c("pidf-render", &[("hayro", Normal, false), ("lopdf", Dev, false)]),
             c("pidf-engine", &[("pidf-render", Normal, true)]),
             c("pidf-ui-egui", &[("pidf-engine", Normal, true), ("egui", Normal, false), ("egui_kittest", Dev, false)]),
             c("pidf", &[("pidf-ui-egui", Normal, true)]),
