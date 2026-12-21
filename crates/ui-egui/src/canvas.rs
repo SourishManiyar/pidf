@@ -837,6 +837,8 @@ pub struct DocView {
     /// The current page the Pages panel last followed: it scrolls to the current page's
     /// thumbnail only when the page changes.
     pub(crate) panel_followed: Option<usize>,
+    /// Where the Pages panel's thumbnails go, kept between frames (`panels::PageRows`).
+    pub(crate) pages_rows: crate::panels::PageRows,
     /// Scale of the thumbnails in the Pages inspector, independent of document and grid zoom.
     thumbnail_zoom: f32,
     /// How large the page grid draws its pages (1.0 = the usual thumbnails).
@@ -1192,6 +1194,7 @@ impl DocView {
             pages_panel: None,
             panel_gap: None,
             panel_followed: None,
+            pages_rows: Default::default(),
             thumbnail_zoom: 1.0,
             grid_zoom: 1.0,
             grid_zoom_request: None,
