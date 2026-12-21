@@ -560,3 +560,15 @@ fn an_installed_family_draws_once_its_faces_are_in() {
     }
     assert_eq!(fonts.families[&FontFamily::Proportional][1], "Inter", "Inter for what it lacks");
 }
+
+/// The interface text size is per thread: an app drawing at 130 % on one thread (a kittest
+/// harness running in parallel) doesn't change the sizes another thread lays out at.
+#[test]
+fn the_text_size_set_on_one_thread_does_not_reach_another() {
+    let changed = std::thread::spawn(|| (set_text_scale(130), ui_size(13.5))).join().unwrap();
+    assert_eq!(changed, (true, 18.0), "130 % on its own thread");
+    assert_eq!(text_scale(), 1.0, "this thread still draws at 100 %");
+    assert_eq!(ui_size(13.5), 14.0, "body text at 100 %");
+    let other = std::thread::spawn(text_scale).join().unwrap();
+    assert_eq!(other, 1.0, "a new thread starts at 100 %");
+}

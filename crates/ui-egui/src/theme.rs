@@ -1,8 +1,8 @@
 //! Design tokens and egui style (plan/acrobat/02-ui-ux.md §1: neutral chrome, white panels,
 //! one blue accent; Dark Gray keeps pages white). Every custom widget reads `Tokens::get`.
 
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use egui::epaint::text::{FallbackAlign, FontTweak, HintingTarget, SmoothHinting};
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect, Response, Stroke, Vec2, Visuals};
@@ -617,20 +617,24 @@ pub fn ui_size(size: f32) -> f32 {
 /// Preferences ▸ Appearance ▸ Interface text size, in percent: what it offers.
 pub const TEXT_SIZES: [u16; 5] = [90, 100, 110, 120, 130];
 
-/// The interface text size in effect, as `f32` bits (1.0 until [`set_text_scale`]). One for the
-/// whole app, as the fonts are: every widget reads it through [`ui_size`].
-static TEXT_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000);
+thread_local! {
+    /// The interface text size in effect (1.0 until [`set_text_scale`]); every widget reads it
+    /// through [`ui_size`]. Per thread, as the drawing language is (`i18n::current`): the app
+    /// draws on one thread, and app or test threads running side by side (kittest harnesses run
+    /// in parallel) must not change each other's text size mid-frame.
+    static TEXT_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
 
 /// The interface text size in effect, as a factor.
 pub fn text_scale() -> f32 {
-    f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed))
+    TEXT_SCALE.get()
 }
 
 /// Make `percent` (one of [`TEXT_SIZES`]; anything else is 100) the interface text size. Returns
 /// whether it changed, so the caller can lay the styles out again ([`apply`]).
 pub fn set_text_scale(percent: u16) -> bool {
     let factor = if TEXT_SIZES.contains(&percent) { f32::from(percent) / 100.0 } else { 1.0 };
-    TEXT_SCALE.swap(factor.to_bits(), Ordering::Relaxed) != factor.to_bits()
+    TEXT_SCALE.replace(factor).to_bits() != factor.to_bits()
 }
 
 /// A ramp step at the interface text size `scale`, on whole half points so text stays on the
