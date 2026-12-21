@@ -238,6 +238,15 @@ impl<'a> InterpreterCache<'a> {
         self.object_cache.indexed_lookup_reads()
     }
 
+    /// PiDF patch (108): a new interpreter cache whose decoded images are `images`, shared with
+    /// the other caches made from them; its fonts and other objects are its own.
+    pub fn with_decoded_images(images: &DecodedImages) -> Self {
+        Self {
+            decoded_cache: images.0.clone(),
+            ..Self::new()
+        }
+    }
+
     /// PiDF patch (107): how many fonts this cache holds (fonts that failed to load
     /// included). With [`Self::object_count`], what lets an owner that keeps the cache for a
     /// whole document start a fresh one once it has grown too large: unlike decoded images,
@@ -253,6 +262,33 @@ impl<'a> InterpreterCache<'a> {
     /// cache holds. 0 when its lock is poisoned.
     pub fn object_count(&self) -> usize {
         self.object_cache.len()
+    }
+}
+
+/// PiDF patch (108): decoded images that the interpreter caches of several threads share
+/// ([`InterpreterCache::with_decoded_images`]): a render pool's workers drawing tiles of one
+/// page decode its images once, within one budget, instead of once per worker within a budget
+/// each. A thread that needs an image another one is decoding waits for it. The keys hold
+/// where an image's dictionary lies in memory: share these only among the caches of one parsed
+/// document, and drop them with it.
+#[derive(Clone)]
+pub struct DecodedImages(DecodedImageCache);
+
+impl Default for DecodedImages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecodedImages {
+    /// Create an empty set of decoded images.
+    pub fn new() -> Self {
+        Self(DecodedImageCache::new())
+    }
+
+    /// How many images were decoded into these (misses), for diagnostics and tests.
+    pub fn decodes(&self) -> usize {
+        self.0.decodes()
     }
 }
 

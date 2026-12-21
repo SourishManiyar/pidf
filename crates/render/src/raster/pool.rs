@@ -5,6 +5,8 @@ use super::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::{AtomicBool, Receiver, sync_channel};
+#[cfg(not(target_arch = "wasm32"))]
+use hayro::hayro_interpret::DecodedImages;
 
 /// How long one page may render before the pool gives up on it (the watchdog).
 pub const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
@@ -97,6 +99,9 @@ pub(super) struct Shared {
     pub(super) busy_publish_gate: Mutex<Option<BusyPublishGate>>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) parser_stage_entries: Mutex<Vec<RenderRequest>>,
+    /// Test hook: the images the workers decoded, together, whichever caches they used.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) image_decodes: std::sync::atomic::AtomicUsize,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     shared_render_delay: Mutex<Option<std::time::Duration>>,
 }
@@ -155,12 +160,22 @@ pub(super) struct PoolParser {
     pub(super) state: Mutex<ParserState>,
     ready: std::sync::Condvar,
     pub(super) valid: Arc<AtomicBool>,
+    /// The decoded images the workers rendering with the shared parse share (see
+    /// [`WorkerCache`]): one cache, and one budget, for the pool, where each worker had its
+    /// own. `None` once the shared parse is retired; its workers' copies go with their caches.
+    /// Lock after `state` when holding both.
+    images: Mutex<Option<DecodedImages>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Default for PoolParser {
     fn default() -> Self {
-        Self { state: Mutex::default(), ready: std::sync::Condvar::new(), valid: Arc::new(AtomicBool::new(true)) }
+        Self {
+            state: Mutex::default(),
+            ready: std::sync::Condvar::new(),
+            valid: Arc::new(AtomicBool::new(true)),
+            images: Mutex::new(Some(DecodedImages::new())),
+        }
     }
 }
 
@@ -210,6 +225,11 @@ impl PoolParser {
         self.retire();
     }
 
+    /// The decoded images of the shared parse, for a worker rendering with it.
+    pub(super) fn shared_images(&self) -> Option<DecodedImages> {
+        lock(&self.images).clone()
+    }
+
     /// After a shared render failed or timed out: later work parses privately, per worker
     /// (for the rest of the pool's life: the old one-parser-per-worker memory use). A parser
     /// that never became ready stays failed.
@@ -220,6 +240,8 @@ impl PoolParser {
             ParserState::Loading | ParserState::Empty | ParserState::Failed => ParserState::Failed,
             _ => ParserState::Private,
         };
+        // No worker renders with the shared parse from now on.
+        *lock(&self.images) = None;
         self.ready.notify_all();
     }
 }
@@ -547,6 +569,37 @@ impl Drop for RenderPool {
     }
 }
 
+/// A worker's render cache, kept from request to request (text requests included). A worker
+/// rendering with the shared parse shares its decoded images with the pool's other workers on
+/// it (`PoolParser::shared_images`): tiles of one page on several workers decode its images
+/// once, within one budget. A private parse's cache is its own: decoded images are keyed by
+/// where their dictionaries lie in one parse's memory.
+#[cfg(not(target_arch = "wasm32"))]
+struct WorkerCache<'a> {
+    images: Option<DecodedImages>,
+    cache: std::cell::RefCell<RenderCache<'a>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> WorkerCache<'a> {
+    fn new(images: Option<DecodedImages>) -> Self {
+        let cache = std::cell::RefCell::new(Self::fresh(images.as_ref()));
+        Self { images, cache }
+    }
+
+    fn fresh(images: Option<&DecodedImages>) -> RenderCache<'a> {
+        images.map_or_else(RenderCache::new, RenderCache::with_decoded_images)
+    }
+
+    /// Start a fresh cache once this one holds too much (`cache_is_full`); shared images stay.
+    fn refresh_if_full(&self) {
+        let full = super::cache_is_full(&self.cache.borrow());
+        if full {
+            *self.cache.borrow_mut() = Self::fresh(self.images.as_ref());
+        }
+    }
+}
+
 /// A worker's interpreter settings: the document's, stopping once the request is cancelled.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn worker_settings(config: &RenderConfig, stop: &Arc<std::sync::atomic::AtomicBool>) -> InterpreterSettings {
@@ -661,7 +714,8 @@ pub(super) fn worker(
                         }) {
                             Some(pdf) => {
                                 let shared_generation = pdf.is_some();
-                                (pdf, std::cell::RefCell::new(RenderCache::new()), shared_generation)
+                                let images = shared.parser.shared_images().filter(|_| shared_generation);
+                                (pdf, WorkerCache::new(images), shared_generation)
                             }
                             None => {
                                 let pdf = if !request_cancelled.load(Ordering::Acquire)
@@ -672,7 +726,7 @@ pub(super) fn worker(
                                 } else {
                                     None
                                 };
-                                (pdf, std::cell::RefCell::new(RenderCache::new()), false)
+                                (pdf, WorkerCache::new(None), false)
                             }
                         }
                     };
@@ -747,24 +801,24 @@ pub(super) fn worker(
                     gate.entered.wait();
                     gate.release.wait();
                 }
-                // The cache is kept from request to request, text requests included: start a
-                // fresh one once it holds too much (`cache_is_full`).
-                if super::cache_is_full(&cache.borrow()) {
-                    *cache.borrow_mut() = RenderCache::new();
-                }
+                cache.refresh_if_full();
                 let settings = warning_settings(&worker_settings(&config, &request_cancelled), warnings.clone());
                 lock(&warnings).clear();
+                #[cfg(test)]
+                let decodes = hayro::hayro_interpret::image_decodes_on_this_thread();
                 let r = catch_unwind(AssertUnwindSafe(|| {
                     #[cfg(test)]
                     if *lock(&shared.panic_page) == Some(req.page) {
                         panic!("injected page panic");
                     }
                     match pdf {
-                        Some(pdf) => render_page(pdf, &cache.borrow(), &settings, &config, req),
+                        Some(pdf) => render_page(pdf, &cache.cache.borrow(), &settings, &config, req),
                         None => Err(("the document could not be parsed".into(), false)),
                     }
                 }))
                 .unwrap_or_else(|panic| Err((format!("renderer crashed on page {}: {}", req.page + 1, panic_message(&panic)), true)));
+                #[cfg(test)]
+                shared.image_decodes.fetch_add(hayro::hayro_interpret::image_decodes_on_this_thread().saturating_sub(decodes), Ordering::Relaxed);
                 let request_warnings = take_warnings(&warnings);
                 // If the watchdog cleared our slot meanwhile, it already answered for this request
                 // and started a replacement: drop the late result and retire.

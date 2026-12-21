@@ -36,6 +36,7 @@ This crate has one optional feature:
 use crate::renderer::Renderer;
 use hayro_interpret::Device;
 use hayro_interpret::FillRule;
+use hayro_interpret::DecodedImages;
 use hayro_interpret::InterpreterCache;
 use hayro_interpret::InterpreterSettings;
 use hayro_interpret::hayro_syntax::Pdf;
@@ -87,6 +88,16 @@ impl<'a> RenderCache<'a> {
     pub fn new() -> Self {
         Self {
             interpreter_cache: InterpreterCache::new(),
+            outline_cache: Rc::new(RefCell::new(HashMap::new())),
+        }
+    }
+
+    /// PiDF patch (35): a new render cache whose decoded images are `images`, shared with the
+    /// render caches of other threads made from them (a render pool's workers); its fonts and
+    /// glyph outlines are its own.
+    pub fn with_decoded_images(images: &DecodedImages) -> Self {
+        Self {
+            interpreter_cache: InterpreterCache::with_decoded_images(images),
             outline_cache: Rc::new(RefCell::new(HashMap::new())),
         }
     }

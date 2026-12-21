@@ -203,3 +203,84 @@ fn a_renderer_stays_send_and_leaves_no_cache_behind() {
     assert!(other.filtered_text(0, Default::default()).is_ok());
     assert_eq!(caches_on_this_thread(), before + 1, "only the cache of the renderer still alive");
 }
+
+/// A one-page scan: an image of 1200 × 1200 samples (about 4 MB decoded), compressed, over the
+/// whole 400 × 400 pt page.
+fn scan() -> Vec<u8> {
+    const SIDE: usize = 1200;
+    let samples: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let (x, y) = (i % SIDE, i / SIDE);
+            [(x * 7 + y) as u8, (y * 3) as u8 ^ x as u8, ((x ^ y) * 13) as u8]
+        })
+        .collect();
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut z, &samples).expect("compressed in memory");
+    let image = z.finish().expect("compressed in memory");
+    assemble(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Contents 4 0 R /Resources << /XObject << /Im 5 0 R >> >> >>".to_vec(),
+        stream("", b"q 400 0 0 400 0 0 cm /Im Do Q"),
+        stream(
+            &format!("/Type /XObject /Subtype /Image /Width {SIDE} /Height {SIDE} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode"),
+            &image,
+        ),
+    ])
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn two_workers_rendering_tiles_of_one_scan_decode_it_once() {
+    use std::sync::Barrier;
+    let bytes = Arc::new(scan());
+    let pool = RenderPool::new(bytes.clone(), 2, RenderConfig::default());
+    // Each worker takes one tile and waits at the render boundary; they go on together, so
+    // both are drawing the scan at once (perf audit B2: zoomed into a scan, the tiles of a page
+    // go to different workers).
+    let (entered, release) = (Arc::new(Barrier::new(3)), Arc::new(Barrier::new(3)));
+    let gate = || RenderGate {
+        page: 0,
+        shared_generation: true,
+        claimed: Arc::default(),
+        entered: entered.clone(),
+        release: release.clone(),
+        finished: Arc::new(Barrier::new(2)),
+    };
+    *lock(&pool.shared.render_gates) = vec![gate(), gate()];
+    let tile = |x| RenderRequest { page: 0, tile: Some(Tile { x, y: 0, w: 200, h: 200 }), scale: 1.0, ..Default::default() };
+    pool.set_queue(vec![tile(0), tile(200)]);
+    entered.wait();
+    release.wait();
+    let mut tiles = [receive_before_deadline(&pool), receive_before_deadline(&pool)];
+    tiles.sort_by_key(|page| page.request.tile.map(|t| t.x));
+    assert_eq!(pool.shared.image_decodes.load(Ordering::Relaxed), 1, "the two workers decode the scan once between them");
+    // As one renderer draws them.
+    let mut renderer = PageRenderer::new(bytes, RenderConfig::default());
+    for page in &tiles {
+        assert!(page.error.is_none(), "{:?}", page.error);
+        assert!(page.rgba == renderer.render(page.request).rgba, "the tile at {:?} draws as one renderer draws it", page.request.tile);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pool_worker_starts_a_fresh_cache_once_it_holds_too_many_fonts_and_keeps_its_images() {
+    // Every page has a font of its own, and all draw one image.
+    let pages = MAX_CACHED_FONTS + 8;
+    let bytes = Arc::new(document(pages, true));
+    let pool = RenderPool::new(bytes.clone(), 1, RenderConfig::default());
+    let mut renderer = PageRenderer::new(bytes, RenderConfig::default());
+    for page in 0..pages {
+        pool.set_queue(vec![page_request(page, RequestKind::Text), page_request(page, RequestKind::Pixels)]);
+        for _ in 0..2 {
+            let read = receive_before_deadline(&pool);
+            assert!(read.error.is_none(), "{:?}", read.error);
+            match read.request.kind {
+                RequestKind::Text => assert!(read.text.is_some_and(|t| t.plain_text().contains(&format!("Page {}", page + 1)))),
+                _ => assert!(read.rgba == renderer.render(read.request).rgba, "page {} draws as one renderer draws it", page + 1),
+            }
+        }
+    }
+    assert_eq!(pool.shared.image_decodes.load(Ordering::Relaxed), 1, "a fresh cache keeps the decoded images it shares");
+}

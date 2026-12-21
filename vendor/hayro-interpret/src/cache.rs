@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 type CacheMap = HashMap<u128, Option<Box<dyn Any + Send + Sync>>>;
 /// The objects read from a document, by key. PiDF patch (48): the second field counts the
@@ -102,9 +102,13 @@ impl Cache {
 /// for a limit its stream reaches by itself is kept, with the image it takes along (patch 73,
 /// [`note_stream_limited`]): decoding them again would only refuse them again, and an image of
 /// any size under such a mask was decoded again at every draw.
+///
+/// PiDF patch (108): one cache can serve several threads (`DecodedImages`, which a render
+/// pool's workers share): a thread that needs an image another thread is decoding waits for
+/// that decode instead of decoding the image as well (see [`DecodedEntry::Pending`]).
 #[derive(Clone)]
 pub(crate) struct DecodedImageCache {
-    inner: Arc<Mutex<DecodedImageCacheInner>>,
+    inner: Arc<DecodedImageShared>,
     /// Whether the render this handle serves is a preview (`InterpreterSettings::preview`).
     /// Part of every key, so a preview's entries are never handed to a final render.
     pub(crate) preview: bool,
@@ -186,6 +190,60 @@ enum DecodedEntry {
     Decoded(Box<dyn Any + Send + Sync>),
     /// The decode failed, reporting these warnings ([`warning_bit`] flags).
     Failed(u8),
+    /// PiDF patch (108): a thread is decoding it ([`PendingDecode`]); another thread that needs
+    /// it waits for the result. A thread that is itself decoding an image (a mask within its
+    /// image's decode) never waits, and decodes on its own instead: a waiting thread then holds
+    /// no decode another one could be waiting for, so no two threads ever wait for each other.
+    Pending,
+}
+
+/// PiDF patch (108): the entries of a [`DecodedImageCache`], and what wakes the threads that
+/// wait for a decode under way when it ends.
+#[derive(Default)]
+struct DecodedImageShared {
+    state: Mutex<DecodedImageCacheInner>,
+    ended: Condvar,
+}
+
+std::thread_local! {
+    // PiDF patch (108): how many decodes for a `DecodedImageCache` are under way on this thread.
+    static DECODING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// PiDF patch (108): a decode under way on this thread, for as long as it lives.
+struct Decoding;
+
+impl Decoding {
+    fn start() -> Self {
+        DECODING.with(|decoding| decoding.set(decoding.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        DECODING.with(|decoding| decoding.set(decoding.get().saturating_sub(1)));
+    }
+}
+
+/// PiDF patch (108): the decode of `key` this thread marked [`DecodedEntry::Pending`]. However
+/// the decode ends (kept, not kept, or in a panic), dropping this removes the mark if it is still
+/// there and wakes the threads waiting for it, which then find the image or decode it themselves.
+/// It takes the cache's lock: drop it only with the lock released.
+struct PendingDecode<'c> {
+    shared: &'c DecodedImageShared,
+    key: DecodedImageKey,
+}
+
+impl Drop for PendingDecode<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut locked) = self.shared.state.lock()
+            && matches!(locked.map.get(&self.key), Some(DecodedEntry::Pending))
+        {
+            locked.map.remove(&self.key);
+        }
+        self.shared.ended.notify_all();
+    }
 }
 
 /// PiDF patch (91): `warning` as a flag in a set of warnings.
@@ -227,7 +285,7 @@ struct DecodedImageCacheInner {
 impl DecodedImageCache {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(DecodedImageCacheInner::default())),
+            inner: Arc::default(),
             preview: false,
         }
     }
@@ -235,13 +293,18 @@ impl DecodedImageCache {
     /// PiDF patch (32): how many decodes the cache was asked to keep (its misses), for
     /// diagnostics and tests. 0 when the lock is poisoned.
     pub(crate) fn decodes(&self) -> usize {
-        self.inner.lock().map(|locked| locked.decodes).unwrap_or(0)
+        self.inner
+            .state
+            .lock()
+            .map(|locked| locked.decodes)
+            .unwrap_or(0)
     }
 
     /// PiDF patch (82): how many of [`Self::decodes`] were of soft masks and `/Mask` images,
     /// for tests. 0 when the lock is poisoned.
     pub(crate) fn mask_decodes(&self) -> usize {
         self.inner
+            .state
             .lock()
             .map(|locked| locked.mask_decodes)
             .unwrap_or(0)
@@ -268,26 +331,46 @@ impl DecodedImageCache {
         f: impl FnOnce(&WarningSinkFn) -> Option<T>,
     ) -> Option<T> {
         let Some(key) = key else { return f(sink) };
-        // Fast path: a hit clones the pixels without decoding, and a kept failure reports its
-        // warnings again without decoding.
-        let hit = match self.inner.lock() {
-            Ok(locked) => match locked.map.get(&key) {
-                Some(DecodedEntry::Decoded(val)) => val.downcast_ref::<T>().cloned().map(Ok),
-                Some(DecodedEntry::Failed(bits)) => Some(Err(*bits)),
-                None => None,
-            },
-            // A thread panicked while holding the lock: decode without the cache.
-            Err(_) => return f(sink),
+        // A thread panicked while holding the lock: decode without the cache.
+        let Ok(mut locked) = self.inner.state.lock() else {
+            return f(sink);
         };
-        match hit {
-            Some(Ok(hit)) => return Some(hit),
-            Some(Err(bits)) => {
-                note_stream_limited(bits & STREAM_LIMITED != 0);
-                warnings_in(bits).for_each(|warning| sink(warning));
-                return None;
+        // Fast path: a hit clones the pixels without decoding, and a kept failure reports its
+        // warnings again without decoding. PiDF patch (108): an image another thread is
+        // decoding is waited for (see `DecodedEntry::Pending`), and a miss marks the decode
+        // this thread starts.
+        let claimed = loop {
+            match locked.map.get(&key) {
+                Some(DecodedEntry::Decoded(val)) => match val.downcast_ref::<T>() {
+                    Some(hit) => return Some(hit.clone()),
+                    None => break false,
+                },
+                Some(DecodedEntry::Failed(bits)) => {
+                    let bits = *bits;
+                    drop(locked);
+                    note_stream_limited(bits & STREAM_LIMITED != 0);
+                    warnings_in(bits).for_each(|warning| sink(warning));
+                    return None;
+                }
+                Some(DecodedEntry::Pending) if DECODING.with(std::cell::Cell::get) == 0 => {
+                    match self.inner.ended.wait(locked) {
+                        Ok(relocked) => locked = relocked,
+                        Err(_) => return f(sink),
+                    }
+                }
+                Some(DecodedEntry::Pending) => break false,
+                None => {
+                    locked.map.insert(key, DecodedEntry::Pending);
+                    break true;
+                }
             }
-            None => {}
-        }
+        };
+        drop(locked);
+        // Declared before the lock taken again below, so that it is dropped after it.
+        let _pending = claimed.then_some(PendingDecode {
+            shared: &self.inner,
+            key,
+        });
         // Miss: decode without holding the lock (decoding must never deadlock the cache),
         // noting the warnings it reports.
         let reported = Arc::new(AtomicU8::new(0));
@@ -298,10 +381,13 @@ impl DecodedImageCache {
                 sink(warning);
             })
         };
-        let val = f(&recording);
+        let val = {
+            let _decoding = Decoding::start();
+            f(&recording)
+        };
         IMAGE_DECODES.with(|decodes| decodes.set(decodes.get().saturating_add(1)));
         let reported = reported.load(Ordering::Relaxed);
-        let Ok(mut locked) = self.inner.lock() else {
+        let Ok(mut locked) = self.inner.state.lock() else {
             return val;
         };
         locked.decodes = locked.decodes.saturating_add(1);
@@ -332,7 +418,10 @@ impl DecodedImageCache {
             return val;
         }
         if locked.bytes.saturating_add(size) > budget {
-            locked.map.clear();
+            // PiDF patch (108): decodes under way keep their marks.
+            locked
+                .map
+                .retain(|_, entry| matches!(entry, DecodedEntry::Pending));
             locked.bytes = 0;
         }
         let entry = match &val {
@@ -456,5 +545,70 @@ impl CacheKey for Affine {
 impl CacheKey for u128 {
     fn cache_key(&self) -> u128 {
         hash128(self)
+    }
+}
+
+#[cfg(test)]
+mod decoded_image_cache_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn key() -> DecodedImageKey {
+        DecodedImageKey {
+            mask_output: false,
+            dict_at: 1,
+            dict_len: 1,
+            dict_hash: 1,
+            obj: None,
+            is_mask: false,
+            is_stencil_mask: false,
+            interpolate: false,
+            default_space: None,
+            target: None,
+            preview: false,
+            shrunk_to: None,
+        }
+    }
+
+    /// PiDF patch (108): a thread that needs an image another thread is decoding waits for
+    /// that decode and gets its pixels; when the decode panics, the waiting thread decodes the
+    /// image itself instead of waiting forever.
+    #[test]
+    fn a_decode_under_way_is_waited_for_and_a_panicking_one_releases_its_waiters() {
+        for panics in [false, true] {
+            let cache = DecodedImageCache::new();
+            let sink: WarningSinkFn = Arc::new(|_| {});
+            let started = Arc::new(Barrier::new(2));
+            let decoder = {
+                let (cache, sink, started) = (cache.clone(), sink.clone(), started.clone());
+                std::thread::spawn(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cache.get_or_insert_with(Some(key()), 1 << 20, Vec::len, &sink, |_| {
+                            started.wait();
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            assert!(!panics, "injected decode panic");
+                            Some(vec![1_u8, 2, 3])
+                        })
+                    }))
+                    .ok()
+                    .flatten()
+                })
+            };
+            // The other thread's decode is under way: this one waits for it.
+            started.wait();
+            let mut decoded_here = false;
+            let got = cache.get_or_insert_with(Some(key()), 1 << 20, Vec::len, &sink, |_| {
+                decoded_here = true;
+                Some(vec![9_u8])
+            });
+            let theirs = decoder.join().expect("the decoding thread ends");
+            if panics {
+                assert_eq!((theirs, got, decoded_here), (None, Some(vec![9]), true));
+            } else {
+                let pixels = Some(vec![1, 2, 3]);
+                assert_eq!((theirs, got, decoded_here), (pixels.clone(), pixels, false));
+            }
+            assert_eq!(cache.decodes(), 1);
+        }
     }
 }
