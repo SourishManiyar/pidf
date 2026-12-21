@@ -1,9 +1,12 @@
+use super::core::Inspector;
 #[cfg(test)]
 use super::core::inspect;
-use super::core::{Inspector, load_options};
 use super::model::{Attachment, AttachmentSource, FontInfo, Layer, LayerItem, LayerRow, PageTransition, TransitionStyle};
 use super::navigation::{NameTreeSeen, text_string};
-use super::{AssertUnwindSafe, Dictionary, DocInfo, Document, HashMap, HashSet, Object, ObjectId, catch_unwind};
+use super::{
+    AssertUnwindSafe, BTreeMap, Dictionary, DocInfo, HashMap, HashSet, LazyStructure, Object, ObjectId, Structure, as_dict, as_f32, as_i64,
+    as_reference, as_stream, catch_unwind,
+};
 
 /// Decoded bytes read from an XFA form's configuration packet (or a whole-XDP `/XFA` stream) to
 /// find `dynamicRender`. Designer's packets are a few kilobytes; a whole XDP can hold the template.
@@ -31,6 +34,15 @@ thread_local! {
     pub(super) static LABEL_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fonts read by [`Inspector::fonts`] on this thread.
+    pub(super) static FONT_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A page's fonts by resource name, with the object each was read from.
+type PageFonts<'a> = BTreeMap<&'a [u8], (Option<ObjectId>, &'a Dictionary)>;
+
 impl<'a> Inspector<'a> {
     // ── object helpers ──────────────────────────────────────────────────────────────────────
 
@@ -39,9 +51,9 @@ impl<'a> Inspector<'a> {
     /// not listed. Bounded by the page count.
     pub(super) fn transitions(&self, info: &mut DocInfo) {
         for (page, &pid) in self.page_ids.iter().enumerate() {
-            let Ok(d) = self.doc.get_dictionary(pid) else { continue };
-            let display = d.get(b"Dur").ok().and_then(|o| self.resolve(o).as_float().ok()).filter(|s| s.is_finite() && *s >= 0.0);
-            let trans = d.get(b"Trans").ok().and_then(|o| self.dict(o));
+            let Some(d) = self.doc.get_dictionary(pid) else { continue };
+            let display = d.get(b"Dur").and_then(|o| as_f32(self.resolve(o))).filter(|s| s.is_finite() && *s >= 0.0);
+            let trans = d.get(b"Trans").and_then(|o| self.dict(o));
             if trans.is_none() && display.is_none() {
                 continue;
             }
@@ -58,13 +70,13 @@ impl<'a> Inspector<'a> {
             };
             if let Some(tr) = trans {
                 t.style = Some(self.name(tr, b"S").map_or(TransitionStyle::Replace, |n| TransitionStyle::from_name(&n)));
-                let num = |key: &[u8]| tr.get(key).ok().and_then(|o| self.resolve(o).as_float().ok()).filter(|v| v.is_finite());
+                let num = |key: &[u8]| tr.get(key).and_then(|o| as_f32(self.resolve(o))).filter(|v| v.is_finite());
                 t.duration = num(b"D").filter(|d| *d >= 0.0).unwrap_or(1.0);
                 t.horizontal = self.name(tr, b"Dm").as_deref() != Some("V");
                 t.inward = self.name(tr, b"M").as_deref() != Some("O");
                 t.direction = match tr.get(b"Di").map(|o| self.resolve(o)) {
-                    Ok(Object::Name(n)) if n.as_slice() == b"None" => None,
-                    Ok(o) => match o.as_i64().ok() {
+                    Some(Object::Name(n)) if n.as_slice() == b"None" => None,
+                    Some(o) => match as_i64(o) {
                         Some(0) => Some(0),
                         Some(90) => Some(90),
                         Some(180) => Some(180),
@@ -72,10 +84,10 @@ impl<'a> Inspector<'a> {
                         Some(315) => Some(315),
                         _ => Some(0),
                     },
-                    Err(_) => Some(0),
+                    None => Some(0),
                 };
                 t.scale = num(b"SS").filter(|s| *s > 0.0).unwrap_or(1.0);
-                t.opaque = matches!(tr.get(b"B").map(|o| self.resolve(o)), Ok(Object::Boolean(true)));
+                t.opaque = matches!(tr.get(b"B").map(|o| self.resolve(o)), Some(Object::Bool(true)));
             }
             info.transitions.push(t);
         }
@@ -89,16 +101,16 @@ impl<'a> Inspector<'a> {
     pub(super) fn xfa_dynamic_render(&self, xfa: &'a Object) -> Option<String> {
         let stream = match self.resolve(xfa) {
             Object::Array(items) => {
-                let at = items.iter().position(|o| matches!(self.resolve(o), Object::String(name, _) if name.as_slice() == b"config"))?;
+                let at = items.iter().position(|o| matches!(self.resolve(o), Object::String(name) if name.bytes.as_slice() == b"config"))?;
                 self.resolve(items.get(at.checked_add(1)?)?)
             }
             whole => whole,
         };
-        let stream = stream.as_stream().ok()?;
-        let bytes = if stream.dict.get(b"Filter").is_ok() {
-            stream.decompressed_content_with_limit(MAX_XFA_CONFIG_BYTES).ok()?
+        let stream = as_stream(stream)?;
+        let bytes = if stream.dict.contains(b"Filter") {
+            self.doc.decoded(stream, MAX_XFA_CONFIG_BYTES).ok()?
         } else {
-            stream.content.get(..stream.content.len().min(MAX_XFA_CONFIG_BYTES))?.to_vec()
+            stream.raw.get(..stream.raw.len().min(MAX_XFA_CONFIG_BYTES))?.to_vec()
         };
         xfa_config_dynamic_render(&xfa_packet_text(&bytes))
     }
@@ -106,25 +118,25 @@ impl<'a> Inspector<'a> {
     // ── optional content ────────────────────────────────────────────────────────────────────
 
     pub(super) fn layers(&self, catalog: &Dictionary, out: &mut Vec<Layer>) {
-        let Some(props) = catalog.get(b"OCProperties").ok().and_then(|o| self.dict(o)) else { return };
-        let config = props.get(b"D").ok().and_then(|o| self.dict(o));
+        let Some(props) = catalog.get(b"OCProperties").and_then(|o| self.dict(o)) else { return };
+        let config = props.get(b"D").and_then(|o| self.dict(o));
         let off: HashSet<ObjectId> = config
-            .and_then(|c| c.get(b"OFF").ok())
-            .and_then(|o| self.resolve(o).as_array().ok())
-            .map(|a| a.iter().filter_map(|x| x.as_reference().ok()).collect())
+            .and_then(|c| c.get(b"OFF"))
+            .and_then(|o| self.resolve(o).as_array())
+            .map(|a| a.iter().filter_map(as_reference).collect())
             .unwrap_or_default();
         let base_off = config.and_then(|c| self.name(c, b"BaseState")).as_deref() == Some("OFF");
         let on: HashSet<ObjectId> = config
-            .and_then(|c| c.get(b"ON").ok())
-            .and_then(|o| self.resolve(o).as_array().ok())
-            .map(|a| a.iter().filter_map(|x| x.as_reference().ok()).collect())
+            .and_then(|c| c.get(b"ON"))
+            .and_then(|o| self.resolve(o).as_array())
+            .map(|a| a.iter().filter_map(as_reference).collect())
             .unwrap_or_default();
         let auto = config.map(|c| self.view_auto_state(c)).unwrap_or_default();
-        let Ok(Object::Array(ocgs)) = props.get(b"OCGs").map(|o| self.resolve(o)) else { return };
+        let Some(Object::Array(ocgs)) = props.get(b"OCGs").map(|o| self.resolve(o)) else { return };
         let mut seen = HashSet::new();
         for g in ocgs {
             let Some(d) = self.dict(g) else { continue };
-            let id = g.as_reference().ok();
+            let id = as_reference(g);
             // A group listed twice is one layer (and its name is read once).
             if id.is_some_and(|id| !seen.insert(id)) {
                 continue;
@@ -150,31 +162,31 @@ impl<'a> Inspector<'a> {
     /// Other categories (`/Zoom`, `/User`, `/Language`) give no recommendation here.
     fn view_auto_state(&self, config: &Dictionary) -> HashMap<ObjectId, bool> {
         let mut out: HashMap<ObjectId, bool> = HashMap::new();
-        let Some(applications) = config.get(b"AS").ok().and_then(|o| self.resolve(o).as_array().ok()) else { return out };
+        let Some(applications) = config.get(b"AS").and_then(|o| self.resolve(o).as_array()) else { return out };
         let mut groups_left = MAX_AUTO_STATE_GROUPS;
         for application in applications.iter().take(MAX_AUTO_STATE_APPLICATIONS) {
             let Some(application) = self.dict(application) else { continue };
             if self.name(application, b"Event").as_deref() != Some("View") {
                 continue;
             }
-            let views = application.get(b"Category").ok().and_then(|o| self.resolve(o).as_array().ok()).is_some_and(|categories| {
+            let views = application.get(b"Category").and_then(|o| self.resolve(o).as_array()).is_some_and(|categories| {
                 categories.iter().take(MAX_AUTO_STATE_CATEGORIES).any(|c| matches!(c, Object::Name(n) if n.as_slice() == b"View"))
             });
             if !views {
                 continue;
             }
-            let Some(groups) = application.get(b"OCGs").ok().and_then(|o| self.resolve(o).as_array().ok()) else { continue };
+            let Some(groups) = application.get(b"OCGs").and_then(|o| self.resolve(o).as_array()) else { continue };
             for g in groups {
                 if groups_left == 0 {
                     return out;
                 }
                 groups_left -= 1;
-                let Ok(id) = g.as_reference() else { continue };
+                let Some(id) = as_reference(g) else { continue };
                 let state = self
                     .dict(g)
-                    .and_then(|d| d.get(b"Usage").ok())
+                    .and_then(|d| d.get(b"Usage"))
                     .and_then(|o| self.dict(o))
-                    .and_then(|u| u.get(b"View").ok())
+                    .and_then(|u| u.get(b"View"))
                     .and_then(|o| self.dict(o))
                     .and_then(|v| self.name(v, b"ViewState"));
                 let on = match state.as_deref() {
@@ -199,17 +211,16 @@ impl<'a> Inspector<'a> {
     /// arrays it heads.
     pub(super) fn layer_order(&self, catalog: &Dictionary, layers: &[Layer]) -> Vec<LayerRow> {
         let mut out = Vec::new();
-        let Some(config) = catalog.get(b"OCProperties").ok().and_then(|o| self.dict(o)).and_then(|p| p.get(b"D").ok()).and_then(|o| self.dict(o))
-        else {
+        let Some(config) = catalog.get(b"OCProperties").and_then(|o| self.dict(o)).and_then(|p| p.get(b"D")).and_then(|o| self.dict(o)) else {
             return out;
         };
-        let Some(order) = config.get(b"Order").ok() else { return out };
+        let Some(order) = config.get(b"Order") else { return out };
         let index: HashMap<ObjectId, usize> = layers.iter().enumerate().map(|(i, l)| ((l.id.0, l.id.1), i)).collect();
         let mut seen = HashSet::new();
-        if let Object::Reference(id) = order {
-            seen.insert(*id);
+        if let Some(id) = as_reference(order) {
+            seen.insert(id);
         }
-        if let Ok(items) = self.resolve(order).as_array() {
+        if let Some(items) = self.resolve(order).as_array() {
             self.layer_order_rows(items, 0, &index, &mut seen, &mut HashMap::new(), &mut out);
         }
         out
@@ -233,32 +244,32 @@ impl<'a> Inspector<'a> {
             if out.len() >= MAX_LAYER_ORDER_ROWS {
                 return;
             }
-            if let Object::Reference(id) = item {
-                if let Some(&layer) = index.get(id) {
+            if let Some(id) = as_reference(item) {
+                if let Some(&layer) = index.get(&id) {
                     out.push(LayerRow { depth, item: LayerItem::Layer(layer) });
                     continue;
                 }
                 // An indirect nested array, read once.
-                if !seen.insert(*id) {
+                if !seen.insert(id) {
                     continue;
                 }
             }
-            let Ok(nested) = self.resolve(item).as_array() else { continue };
+            let Some(nested) = self.resolve(item).as_array() else { continue };
             let rest = match nested.split_first() {
-                Some((first, rest)) if let Object::String(bytes, _) = self.resolve(first) => {
+                Some((first, rest)) if let Object::String(s) = self.resolve(first) => {
                     let decode = || {
                         #[cfg(test)]
                         LABEL_DECODES.with(|n| n.set(n.get().saturating_add(1)));
-                        text_string(bytes).chars().take(MAX_LAYER_LABEL_CHARS).collect::<String>()
+                        text_string(&s.bytes).chars().take(MAX_LAYER_LABEL_CHARS).collect::<String>()
                     };
-                    let label = match first {
-                        Object::Reference(id) => labels.entry(*id).or_insert_with(decode).clone(),
-                        _ => decode(),
+                    let label = match as_reference(first) {
+                        Some(id) => labels.entry(id).or_insert_with(decode).clone(),
+                        None => decode(),
                     };
                     out.push(LayerRow { depth, item: LayerItem::Label(label) });
                     rest
                 }
-                _ => nested.as_slice(),
+                _ => nested,
             };
             self.layer_order_rows(rest, depth.saturating_add(1), index, seen, labels, out);
         }
@@ -268,17 +279,16 @@ impl<'a> Inspector<'a> {
     pub(super) fn layer_groups(&self, catalog: &Dictionary) -> Vec<Vec<ObjectId>> {
         let groups = catalog
             .get(b"OCProperties")
-            .ok()
             .and_then(|o| self.dict(o))
-            .and_then(|p| p.get(b"D").ok())
+            .and_then(|p| p.get(b"D"))
             .and_then(|o| self.dict(o))
-            .and_then(|c| c.get(b"RBGroups").ok())
-            .and_then(|o| self.resolve(o).as_array().ok());
+            .and_then(|c| c.get(b"RBGroups"))
+            .and_then(|o| self.resolve(o).as_array());
         let mut left = MAX_LAYER_GROUP_ENTRIES;
         let mut out = Vec::new();
         for g in groups.into_iter().flatten() {
-            let Ok(members) = self.resolve(g).as_array() else { continue };
-            let group: Vec<ObjectId> = members.iter().filter_map(|x| x.as_reference().ok()).take(left).collect();
+            let Some(members) = self.resolve(g).as_array() else { continue };
+            let group: Vec<ObjectId> = members.iter().filter_map(as_reference).take(left).collect();
             left = left.saturating_sub(group.len());
             if group.len() > 1 {
                 out.push(group);
@@ -292,38 +302,39 @@ impl<'a> Inspector<'a> {
 
     pub(super) fn fonts(&self, out: &mut Vec<FontInfo>) {
         let mut seen = HashSet::new();
+        // A font many pages share is read once.
+        let mut seen_ids = HashSet::new();
         for &pid in &self.page_ids {
-            let Ok(fonts) = self.doc.get_page_fonts(pid) else { continue };
-            for (_, f) in fonts {
+            let Some(fonts) = self.page_fonts(pid) else { continue };
+            for (id, f) in fonts.into_values() {
+                if id.is_some_and(|id| !seen_ids.insert(id)) {
+                    continue;
+                }
+                #[cfg(test)]
+                FONT_RESOLVES.with(|c| c.set(c.get().saturating_add(1)));
                 let base = f
                     .get(b"BaseFont")
-                    .ok()
-                    .and_then(|o| o.as_name().ok())
+                    .and_then(Object::as_name)
                     .map(|n| String::from_utf8_lossy(n).into_owned())
                     .unwrap_or_else(|| "(unnamed)".into());
                 let kind = self.name(f, b"Subtype").unwrap_or_default();
                 let encoding = match f.get(b"Encoding").map(|o| self.resolve(o)) {
-                    Ok(Object::Name(n)) => Some(String::from_utf8_lossy(n).into_owned()),
-                    Ok(Object::Dictionary(_)) => Some("Custom".into()),
-                    Ok(Object::Stream(_)) => Some("Embedded CMap".into()),
+                    Some(Object::Name(n)) => Some(String::from_utf8_lossy(n).into_owned()),
+                    Some(Object::Dict(_)) => Some("Custom".into()),
+                    Some(Object::Stream(_)) => Some("Embedded CMap".into()),
                     _ => None,
                 };
                 // Embedded: FontFile/2/3 in the descriptor (for Type0, in the descendant font).
-                let descriptor_of = |d: &'a Dictionary| d.get(b"FontDescriptor").ok().and_then(|o| self.dict(o));
+                let descriptor_of = |d: &'a Dictionary| d.get(b"FontDescriptor").and_then(|o| self.dict(o));
                 let descendant =
-                    f.get(b"DescendantFonts").ok().and_then(|o| self.resolve(o).as_array().ok()).and_then(|a| a.first()).and_then(|o| self.dict(o));
+                    f.get(b"DescendantFonts").and_then(|o| self.resolve(o).as_array()).and_then(|a| a.first()).and_then(|o| self.dict(o));
                 let desc = descriptor_of(f).or_else(|| descendant.and_then(descriptor_of));
                 let embedded =
-                    kind == "Type3" || desc.is_some_and(|d| d.get(b"FontFile").is_ok() || d.get(b"FontFile2").is_ok() || d.get(b"FontFile3").is_ok());
+                    kind == "Type3" || desc.is_some_and(|d| d.contains(b"FontFile") || d.contains(b"FontFile2") || d.contains(b"FontFile3"));
                 // What the substitution chain needs beyond the name: the descriptor flags, and for
                 // a composite font the script its descendant declares (ISO 32000-2 9.7.3).
-                let flags = desc
-                    .and_then(|d| d.get(b"Flags").ok())
-                    .and_then(|o| self.resolve(o).as_i64().ok())
-                    .and_then(|n| u32::try_from(n).ok())
-                    .unwrap_or(0);
-                let ordering =
-                    descendant.and_then(|d| d.get(b"CIDSystemInfo").ok()).and_then(|o| self.dict(o)).and_then(|c| self.text(c, b"Ordering"));
+                let flags = desc.and_then(|d| d.get(b"Flags")).and_then(|o| as_i64(self.resolve(o))).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+                let ordering = descendant.and_then(|d| d.get(b"CIDSystemInfo")).and_then(|o| self.dict(o)).and_then(|c| self.text(c, b"Ordering"));
                 let subset = base.len() > 7 && base.as_bytes()[6] == b'+' && base[..6].bytes().all(|b| b.is_ascii_uppercase());
                 let name = if subset { base[7..].to_string() } else { base };
                 let chosen = pidf_fonts::fallback::substitute(&pidf_fonts::fallback::Request {
@@ -349,6 +360,39 @@ impl<'a> Inspector<'a> {
         out.sort_by(|a, b| a.name.cmp(&b.name));
     }
 
+    /// A page's fonts: its direct resources, then its indirect resources and its ancestors',
+    /// the first of a name winning.
+    /// `None` for a page whose `/Parent` chain is unreadable, cyclic or over 100 deep.
+    fn page_fonts(&self, page: ObjectId) -> Option<PageFonts<'a>> {
+        let mut resources = Vec::new();
+        let mut current = Some(page);
+        let mut seen = HashSet::new();
+        while let Some(id) = current {
+            if !seen.insert(id) || seen.len() > 100 {
+                return None;
+            }
+            let dict = self.doc.get_dictionary(id)?;
+            match dict.get(b"Resources") {
+                Some(Object::Dict(dict)) if id == page => resources.push(dict),
+                Some(Object::Ref(r)) => resources.extend(self.doc.get_dictionary((r.num, r.generation))),
+                _ => {}
+            }
+            current = dict.get(b"Parent").and_then(as_reference);
+        }
+        let mut fonts = BTreeMap::new();
+        for resources in resources {
+            let Some(dict) = resources.get(b"Font").and_then(|o| self.doc.dereference(o)).and_then(|(_, o)| as_dict(o)) else { continue };
+            for (name, font) in dict.iter() {
+                if let Some((id, font)) = self.doc.dereference(font)
+                    && let Some(font) = as_dict(font)
+                {
+                    fonts.entry(name.as_slice()).or_insert((id, font));
+                }
+            }
+        }
+        Some(fonts)
+    }
+
     /// The attachment's name is the file specification's, else `fallback`'s, else a generic one.
     pub(super) fn attachment(
         &self,
@@ -358,66 +402,67 @@ impl<'a> Inspector<'a> {
         fallback: impl FnOnce(&mut usize) -> Option<String>,
     ) -> Attachment {
         let d = self.dict(spec);
-        let size =
-            d.and_then(|d| d.get(b"EF").ok()).and_then(|o| self.dict(o)).and_then(|ef| ef.get(b"F").ok().or_else(|| ef.get(b"UF").ok())).and_then(
-                |f| match self.resolve(f) {
-                    Object::Stream(s) => s
-                        .dict
-                        .get(b"Params")
-                        .ok()
-                        .and_then(|p| self.dict(p))
-                        .and_then(|p| p.get(b"Size").ok())
-                        .and_then(|s| s.as_i64().ok())
-                        .map(|s| s as usize)
-                        .or(Some(s.content.len())),
-                    _ => None,
-                },
-            );
+        let size = d.and_then(|d| d.get(b"EF")).and_then(|o| self.dict(o)).and_then(|ef| ef.get(b"F").or_else(|| ef.get(b"UF"))).and_then(|f| {
+            match self.resolve(f) {
+                Object::Stream(s) => s
+                    .dict
+                    .get(b"Params")
+                    .and_then(|p| self.dict(p))
+                    .and_then(|p| p.get(b"Size"))
+                    .and_then(as_i64)
+                    .map(|s| s as usize)
+                    .or(Some(s.raw.len())),
+                _ => None,
+            }
+        });
         let display = d
             .and_then(|d| self.budgeted_text(d, b"UF", text_budget).or_else(|| self.budgeted_text(d, b"F", text_budget)))
             .or_else(|| fallback(text_budget))
             .unwrap_or_else(|| "attachment".into());
-        let has_description = d.is_some_and(|d| d.get(b"Desc").is_ok());
+        let has_description = d.is_some_and(|d| d.contains(b"Desc"));
         Attachment { name: display, description: d.and_then(|d| self.budgeted_text(d, b"Desc", text_budget)), has_description, size, source }
     }
 }
 
-/// Fetch an attachment's bytes (decoded). Capped at 1 GiB to defuse decompression bombs. A
-/// document opened without the password its embedded files need (`/AuthEvent /EFOpen`, ISO
-/// 32000-2 §7.6.6) holds them encrypted: asking for one is an error, never its encrypted bytes.
+/// Most an attachment decodes to: past it, a decompression bomb.
+const MAX_ATTACHMENT_BYTES: usize = 1 << 30;
+
+/// Fetch an attachment's bytes (decoded), opening `bytes`. Capped at 1 GiB to defuse
+/// decompression bombs; damaged data is an error, never a shorter file. A document opened
+/// without the password its embedded files need (`/AuthEvent /EFOpen`, ISO 32000-2 §7.6.6)
+/// holds them encrypted: asking for one is an error, never its encrypted bytes.
 pub fn attachment_data(bytes: &[u8], password: Option<&str>, att: &Attachment) -> Result<Vec<u8>, String> {
-    let run = || -> Result<Vec<u8>, String> {
-        // Read through lopdf, which can't read a document opened without its key at all.
-        if pidf_cos::Document::open_with_password(std::sync::Arc::new(bytes.to_vec()), password).is_ok_and(|d| d.embedded_files_locked()) {
-            return Err("the attachment is encrypted: open the document with its password to read it".into());
-        }
-        let options = load_options(password);
-        let doc = Document::load_mem_with_options(bytes, options).map_err(|e| e.to_string())?;
-        let insp = Inspector::new(&doc);
-        let spec: &Object = match &att.source {
-            AttachmentSource::Document { key } => {
-                let names = doc.catalog().ok().and_then(|c| c.get(b"Names").ok()).and_then(|o| insp.dict(o)).ok_or("no /Names")?;
-                let ef = names.get(b"EmbeddedFiles").ok().and_then(|o| insp.dict(o)).ok_or("no /EmbeddedFiles")?;
-                insp.name_tree_find(ef, key, &mut NameTreeSeen::default(), 0).ok_or("attachment not found")?
-            }
-            AttachmentSource::Annotation { page, index } => {
-                let (&pid, _) = insp.page_index.iter().find(|(_, i)| **i == *page).ok_or("page not found")?;
-                let annots = doc.get_dictionary(pid).map_err(|e| e.to_string())?.get(b"Annots").map_err(|e| e.to_string())?;
-                let a = insp.resolve(annots).as_array().map_err(|e| e.to_string())?.get(*index).ok_or("annotation not found")?;
-                insp.dict(a).and_then(|d| d.get(b"FS").ok()).ok_or("annotation has no file")?
-            }
-        };
-        let fs = insp.dict(spec).ok_or("bad file specification")?;
-        let ef = fs.get(b"EF").ok().and_then(|o| insp.dict(o)).ok_or("the file is not embedded (external reference)")?;
-        let stream = ef.get(b"UF").ok().or_else(|| ef.get(b"F").ok()).map(|o| insp.resolve(o)).ok_or("no embedded stream")?;
-        let stream = stream.as_stream().map_err(|e| e.to_string())?;
-        if stream.dict.get(b"Filter").is_ok() {
-            stream.decompressed_content_with_limit(1 << 30).map_err(|e| e.to_string())
-        } else {
-            Ok(stream.content.clone())
-        }
+    let run = || {
+        let structure = LazyStructure::new(std::sync::Arc::new(bytes.to_vec()), password)?;
+        read_attachment(&structure, att)
     };
     catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|p| Err(format!("reading the attachment crashed: {}", crate::raster::panic_message(&p))))
+}
+
+/// The decoded bytes of the attachment `att` names in `structure`.
+pub(super) fn read_attachment(structure: &LazyStructure, att: &Attachment) -> Result<Vec<u8>, String> {
+    if structure.embedded_files_locked() {
+        return Err("the attachment is encrypted: open the document with its password to read it".into());
+    }
+    let insp = Inspector::without_destinations(structure);
+    let spec: &Object = match &att.source {
+        AttachmentSource::Document { key } => {
+            let names = structure.catalog().and_then(|c| c.get(b"Names")).and_then(|o| insp.dict(o)).ok_or("no /Names")?;
+            let ef = names.get(b"EmbeddedFiles").and_then(|o| insp.dict(o)).ok_or("no /EmbeddedFiles")?;
+            insp.name_tree_find(ef, key, &mut NameTreeSeen::default(), 0).ok_or("attachment not found")?
+        }
+        AttachmentSource::Annotation { page, index } => {
+            let pid = insp.page_ids.get(*page).ok_or("page not found")?;
+            let annots = structure.get_dictionary(*pid).ok_or("page not found")?.get(b"Annots").ok_or("annotation not found")?;
+            let a = insp.resolve(annots).as_array().ok_or("annotation not found")?.get(*index).ok_or("annotation not found")?;
+            insp.dict(a).and_then(|d| d.get(b"FS")).ok_or("annotation has no file")?
+        }
+    };
+    let fs = insp.dict(spec).ok_or("bad file specification")?;
+    let ef = fs.get(b"EF").and_then(|o| insp.dict(o)).ok_or("the file is not embedded (external reference)")?;
+    let stream = ef.get(b"UF").or_else(|| ef.get(b"F")).map(|o| insp.resolve(o)).ok_or("no embedded stream")?;
+    let stream = as_stream(stream).ok_or("the embedded file is not a stream")?;
+    structure.decoded_strict(stream, MAX_ATTACHMENT_BYTES)
 }
 
 /// An XFA packet's bytes as text: UTF-16 (little- or big-endian, told by a byte order mark or by

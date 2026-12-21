@@ -363,10 +363,16 @@ impl Session {
 
     /// Read document `id`'s font list again if content edits since the last full inspection may
     /// have changed it (Document Properties ▸ Fonts, `doc_info`). A no-op otherwise.
+    /// Read from the open document, edits and all, without parsing the file again; a document
+    /// opened without one (read-only) is inspected again.
     pub fn refresh_fonts(&mut self, id: DocId) {
         let Some(doc) = self.docs.iter_mut().find(|d| d.id == id && d.fonts_stale) else { return };
-        if let Ok(info) = pidf_render::inspect(doc.bytes.clone(), doc.password.as_deref()) {
-            doc.info.fonts = info.fonts;
+        let fonts = match &doc.editor {
+            Some(editor) => pidf_render::inspect_fonts(&editor.cos),
+            None => pidf_render::inspect(doc.bytes.clone(), doc.password.as_deref()).map(|info| info.fonts),
+        };
+        if let Ok(fonts) = fonts {
+            doc.info.fonts = fonts;
         }
         doc.fonts_stale = false;
     }
@@ -482,5 +488,24 @@ mod tests {
                 assert!((got - exp).abs() < 1e-2, "rotation {step} deg: got {r:?}, expected {expected_rect:?}");
             }
         }
+    }
+
+    /// F-09: the fonts a content edit adds are listed after `refresh_fonts`, read from the open
+    /// document, as a full inspection of the saved bytes lists them.
+    #[test]
+    fn refresh_fonts_reads_the_fonts_inspect_reads() {
+        let mut session = Session::new();
+        let bytes = session.create_blank(200.0, 200.0, 1).expect("creates");
+        let id = session.open("test.pdf", None, bytes, None).expect("opens");
+        let text = pidf_edit::AddedText { rect: [20.0, 150.0, 180.0, 180.0], text: "Hello".into(), ..Default::default() };
+        session.apply(id, Edit::AddText { page: 0, text }).expect("adds text");
+        let doc = session.get(id).expect("doc");
+        assert!(doc.fonts_stale, "a content edit marks the fonts stale");
+        assert!(doc.info.fonts.is_empty(), "and doesn't read them");
+        session.refresh_fonts(id);
+        let doc = session.get(id).expect("doc");
+        assert!(!doc.fonts_stale);
+        assert!(!doc.info.fonts.is_empty(), "the added text's font is listed");
+        assert_eq!(doc.info.fonts, pidf_render::inspect(doc.bytes.clone(), None).expect("inspects").fonts);
     }
 }

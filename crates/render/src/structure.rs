@@ -1,63 +1,130 @@
-//! Read-only structure inspection backed by the lazy COS reader. Keep the existing
-//! inspector's lopdf object vocabulary while loading only the objects its queries use.
+//! Read-only structure inspection over the lazy `pidf-cos` reader: the objects inspection asks
+//! for are read once and shared (`Arc<Object>`, stream data included), never converted or copied.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
-use lopdf::{Dictionary, Error, Object, ObjectId, Result};
-use pidf_cos::{Document, Object as CosObject};
+use pidf_cos::{Dict, Document, ObjRef, Object, Stream};
 
+/// An object's number and generation.
+pub(crate) type ObjectId = (u32, u16);
+
+/// The most inspection decodes from one object stream, and, opening a file itself, from one
+/// cross-reference stream: real ones are far below it, and a few hundred bytes of nested
+/// FlateDecode would otherwise inflate to gigabytes. Inspection keeps this limit when it reads
+/// through a document opened for editing, whose own is higher ([`pidf_cos::MAX_DECODED`]).
+pub(crate) const INSPECT_STREAM_LIMIT: usize = 256 << 20;
+
+/// A number, integer or real.
+pub(crate) fn as_f32(o: &Object) -> Option<f32> {
+    match o {
+        Object::Int(i) => Some(*i as f32),
+        Object::Real(r) => Some(*r as f32),
+        _ => None,
+    }
+}
+
+/// An integer: unlike [`Object::as_int`], a whole real is not read as one.
+pub(crate) fn as_i64(o: &Object) -> Option<i64> {
+    match o {
+        Object::Int(i) => Some(*i),
+        _ => None,
+    }
+}
+
+pub(crate) fn as_bool(o: &Object) -> Option<bool> {
+    match o {
+        Object::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+pub(crate) fn as_reference(o: &Object) -> Option<ObjectId> {
+    match o {
+        Object::Ref(r) => Some((r.num, r.generation)),
+        _ => None,
+    }
+}
+
+/// A dictionary: unlike [`Object::as_dict`], a stream's is not read as one.
+pub(crate) fn as_dict(o: &Object) -> Option<&Dict> {
+    match o {
+        Object::Dict(d) => Some(d),
+        _ => None,
+    }
+}
+
+pub(crate) fn as_stream(o: &Object) -> Option<&Stream> {
+    match o {
+        Object::Stream(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// The objects inspection reads, by reference.
 pub(crate) trait Structure {
-    fn trailer(&self) -> &Dictionary;
-    fn get_object(&self, id: ObjectId) -> Result<&Object>;
+    fn trailer(&self) -> &Dict;
+    /// The object `id`, or `None` when the document has none (or it can't be read).
+    fn get_object(&self, id: ObjectId) -> Option<&Object>;
     fn encrypted(&self) -> bool;
 
-    fn dereference<'a>(&'a self, mut object: &'a Object) -> Result<(Option<ObjectId>, &'a Object)> {
+    /// `object`, or the object a chain of references from it ends at, with the last reference
+    /// followed; `None` for a broken or overlong chain.
+    fn dereference<'a>(&'a self, mut object: &'a Object) -> Option<(Option<ObjectId>, &'a Object)> {
         let mut id = None;
         for _ in 0..128 {
             match object {
-                Object::Reference(reference) => {
-                    id = Some(*reference);
-                    object = self.get_object(*reference)?;
+                Object::Ref(r) => {
+                    id = Some((r.num, r.generation));
+                    object = self.get_object((r.num, r.generation))?;
                 }
-                _ => return Ok((id, object)),
+                _ => return Some((id, object)),
             }
         }
-        Err(Error::ReferenceLimit)
+        None
     }
 
-    fn get_dictionary(&self, id: ObjectId) -> Result<&Dictionary> {
-        self.get_object(id).and_then(|o| self.dereference(o)).and_then(|(_, o)| o.as_dict())
+    /// `stream`'s data, decoded within `max` bytes as viewers decode it (what decoded before
+    /// damage).
+    fn decoded(&self, stream: &Stream, max: usize) -> Result<Vec<u8>, String> {
+        stream.decoded_within(max).map_err(|e| e.to_string())
     }
 
-    fn catalog(&self) -> Result<&Dictionary> {
-        self.trailer().get(b"Root").and_then(Object::as_reference).and_then(|id| self.get_dictionary(id))
+    fn get_dictionary(&self, id: ObjectId) -> Option<&Dict> {
+        self.get_object(id).and_then(|o| self.dereference(o)).and_then(|(_, o)| as_dict(o))
     }
 
+    fn catalog(&self) -> Option<&Dict> {
+        self.trailer().get(b"Root").and_then(as_reference).and_then(|id| self.get_dictionary(id))
+    }
+
+    /// The pages of the page tree, in order, each once. Bounded by depth and by the real pages,
+    /// never by `/Count`: a hostile `/Count` (a fuzz finding: 4294967295) once made a reader
+    /// allocate 48 GiB.
     fn page_ids(&self) -> Vec<ObjectId> {
         let mut pages = Vec::new();
-        let Ok(root) = self.catalog().and_then(|c| c.get(b"Pages")).and_then(Object::as_reference) else { return pages };
+        let Some(root) = self.catalog().and_then(|c| c.get(b"Pages")).and_then(as_reference) else { return pages };
         let mut pending = vec![(root, 0usize)];
         let mut seen = HashSet::new();
         while let Some((id, depth)) = pending.pop() {
             if depth > 256 || !seen.insert(id) {
                 continue;
             }
-            let Ok(dict) = self.get_dictionary(id) else { continue };
-            match dict.get_type() {
-                Ok(b"Page") => {
+            let Some(dict) = self.get_dictionary(id) else { continue };
+            match dict.name(b"Type") {
+                Some(b"Page") => {
                     // Keep the effective u32 page-count bound without trusting /Count.
                     if u32::try_from(pages.len()).ok().and_then(|n| n.checked_add(1)).is_none() {
                         return pages;
                     }
                     pages.push(id);
                 }
-                Ok(b"Pages") => {
-                    if let Ok(kids) = dict.get(b"Kids").and_then(|o| self.dereference(o)).and_then(|(_, o)| o.as_array()) {
-                        pending.extend(kids.iter().rev().filter_map(|k| k.as_reference().ok()).map(|id| (id, depth + 1)));
+                Some(b"Pages") => {
+                    if let Some(kids) = dict.get(b"Kids").and_then(|o| self.dereference(o)).and_then(|(_, o)| o.as_array()) {
+                        pending.extend(kids.iter().rev().filter_map(as_reference).map(|id| (id, depth + 1)));
                     }
                 }
                 _ => {}
@@ -65,76 +132,16 @@ pub(crate) trait Structure {
         }
         pages
     }
-
-    // Match lopdf's font-resource precedence: a page's direct resources, then its
-    // indirect resources and ancestors. Stop cycles and excessive inheritance depth.
-    fn get_page_fonts(&self, page: ObjectId) -> Result<BTreeMap<Vec<u8>, &Dictionary>> {
-        let mut resources = Vec::new();
-        let mut current = Some(page);
-        let mut seen = HashSet::new();
-        while let Some(id) = current {
-            if !seen.insert(id) {
-                return Err(Error::ReferenceCycle(id));
-            }
-            if seen.len() > 100 {
-                return Err(Error::RecursionLimit);
-            }
-            let dict = self.get_dictionary(id)?;
-            if let Ok(resource) = dict.get(b"Resources") {
-                match resource {
-                    Object::Dictionary(dict) if id == page => resources.push(dict),
-                    Object::Reference(id) => {
-                        if let Ok(dict) = self.get_dictionary(*id) {
-                            resources.push(dict);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            current = dict.get(b"Parent").and_then(Object::as_reference).ok();
-        }
-        let mut fonts = BTreeMap::new();
-        for resources in resources {
-            if let Ok(dict) = resources.get(b"Font").and_then(|o| self.dereference(o)).and_then(|(_, o)| o.as_dict()) {
-                for (name, font) in dict.iter() {
-                    if let Ok(font) = self.dereference(font).and_then(|(_, o)| o.as_dict()) {
-                        fonts.entry(name.clone()).or_insert(font);
-                    }
-                }
-            }
-        }
-        Ok(fonts)
-    }
 }
 
-impl Structure for lopdf::Document {
-    fn trailer(&self) -> &Dictionary {
-        &self.trailer
-    }
-    fn get_object(&self, id: ObjectId) -> Result<&Object> {
-        self.get_object(id)
-    }
-    // lopdf's `get_object` already follows an indirect object that holds a reference, so the
-    // trait's walk would report the first object of a chain. lopdf's own walk reports the last.
-    fn dereference<'a>(&'a self, object: &'a Object) -> Result<(Option<ObjectId>, &'a Object)> {
-        lopdf::Document::dereference(self, object)
-    }
-    fn encrypted(&self) -> bool {
-        self.is_encrypted() || self.was_encrypted() || self.trailer.has(b"Encrypt")
-    }
-    // `page_ids` is not overridden: lopdf's own page-tree walk trusts /Count and pre-allocates
-    // by it, so a hostile /Count (a fuzz finding: 4294967295) aborted the process with a 48 GiB
-    // allocation. The trait's bounded default walk counts the real pages instead.
-    fn get_page_fonts(&self, page: ObjectId) -> Result<BTreeMap<Vec<u8>, &Dictionary>> {
-        self.get_page_fonts(page)
-    }
-}
+type Slot = (u32, OnceLock<Option<Arc<Object>>>);
 
-type Slot = (u32, OnceLock<Option<Box<Object>>>);
-
+/// A document's objects as inspection reads them: each loaded from `pidf-cos` on first use and
+/// kept, shared, for the inspection's lifetime.
 pub(crate) struct LazyStructure {
     source: Document,
-    trailer: Dictionary,
+    /// The trailer without `/PieceInfo`, when it has one; else the source's is used.
+    stripped_trailer: Option<Dict>,
     // Sorted slots keep returned references stable, without allocating by the largest
     // input object number (which can be sparse or hostile). Only queried objects fill slots.
     objects: Vec<Slot>,
@@ -142,105 +149,149 @@ pub(crate) struct LazyStructure {
 }
 
 impl LazyStructure {
-    pub(crate) fn new(bytes: Arc<Vec<u8>>, password: Option<&str>) -> std::result::Result<Self, String> {
-        let source = Document::open_with_stream_limit(bytes, password, 256 << 20).map_err(|e| e.to_string())?;
-        // A file rebuilt because its last update has no `/Prev` is read here as rebuilt: the
-        // renderer rebuilds it too, and the fallback reader would follow the cut-off chain.
-        if !source.repair_log().is_empty() && !source.rebuilt_unlinked_update() {
-            return Err("the structure requires compatibility repair".into());
-        }
-        let trailer = convert_dict(source.trailer(), 0).map_err(|e| e.to_string())?;
-        let objects = source.object_numbers().into_iter().map(|n| (n, OnceLock::new())).collect();
-        Ok(Self { source, trailer, objects, failed: AtomicBool::new(false) })
+    /// Open `bytes` for inspection, within [`INSPECT_STREAM_LIMIT`].
+    pub(crate) fn new(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<Self, String> {
+        Document::open_with_stream_limit(bytes, password, INSPECT_STREAM_LIMIT).map(Self::over).map_err(|e| e.to_string())
     }
 
+    /// Inspect `doc`, an open document (the editor's, edits included), without parsing its
+    /// file again, within [`INSPECT_STREAM_LIMIT`]: objects are read through a view of it with
+    /// that limit and caches of its own ([`Document::with_stream_limit`]).
+    pub(crate) fn from_document(doc: &Document) -> Self {
+        Self::over(doc.with_stream_limit(INSPECT_STREAM_LIMIT))
+    }
+
+    fn over(source: Document) -> Self {
+        let trailer = source.trailer();
+        let stripped_trailer = has_private_data_dict(trailer, 0).then(|| strip_private_data_dict(trailer, 0));
+        let objects = source.object_numbers().into_iter().map(|n| (n, OnceLock::new())).collect();
+        Self { source, stripped_trailer, objects, failed: AtomicBool::new(false) }
+    }
+
+    /// Some object asked for could not be read (see [`Self::unreadable_objects`]).
     pub(crate) fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// The objects asked for that could not be read, as `pidf-cos` reports them.
+    pub(crate) fn unreadable_objects(&self) -> Vec<String> {
+        self.source.unreadable_objects()
+    }
+
+    /// Why the catalog or its page tree can't be read, which leaves inspection with little but
+    /// the document information to show; `None` when both can.
+    pub(crate) fn unreadable_root(&self) -> Option<&'static str> {
+        let Some(root) = self.trailer().get(b"Root") else { return Some("the document has no catalog (/Root)") };
+        let Some((_, catalog)) = self.dereference(root) else { return Some("the document catalog could not be read") };
+        let Some(catalog) = as_dict(catalog) else { return Some("the document catalog is not a dictionary") };
+        let Some(pages) = catalog.get(b"Pages") else { return Some("the document catalog has no page tree (/Pages)") };
+        match self.dereference(pages) {
+            None => Some("the page tree could not be read"),
+            Some((_, pages)) if as_dict(pages).is_none() => Some("the page tree is not a dictionary"),
+            Some(_) => None,
+        }
+    }
+
+    /// The document opened without the password its embedded files need (`/AuthEvent /EFOpen`):
+    /// their data reads as stored, encrypted.
+    pub(crate) fn embedded_files_locked(&self) -> bool {
+        self.source.embedded_files_locked()
+    }
+
+    /// `stream`'s data, decoded within `max` bytes; damage is an error, so a damaged stream
+    /// never passes for a shorter one. For data that is copied out, such as an attachment.
+    pub(crate) fn decoded_strict(&self, stream: &Stream, max: usize) -> Result<Vec<u8>, String> {
+        self.source.with_direct_parms(stream).decoded_strict_within(max).map_err(|e| e.to_string())
     }
 }
 
 impl Structure for LazyStructure {
-    fn trailer(&self) -> &Dictionary {
-        &self.trailer
+    fn trailer(&self) -> &Dict {
+        self.stripped_trailer.as_ref().unwrap_or_else(|| self.source.trailer())
     }
     fn encrypted(&self) -> bool {
-        self.source.security().is_some() || self.trailer.has(b"Encrypt")
+        self.source.security().is_some() || self.trailer().contains(b"Encrypt")
     }
-    /// The object `id`, read from the lazy source and converted once, then kept; a failed
-    /// conversion marks the structure so the caller can fall back to the eager loader.
-    fn get_object(&self, id: ObjectId) -> Result<&Object> {
-        let missing = || Error::ObjectNotFound(id);
-        let slot = self.objects.binary_search_by_key(&id.0, |(n, _)| *n).ok().and_then(|i| self.objects.get(i)).ok_or_else(missing)?;
-        if self.source.generation(id.0) != id.1 {
-            return Err(missing());
+    /// Read as [`Structure::decoded`] reads it, with `/DecodeParms` followed through references.
+    fn decoded(&self, stream: &Stream, max: usize) -> Result<Vec<u8>, String> {
+        self.source.with_direct_parms(stream).decoded_within(max).map_err(|e| e.to_string())
+    }
+    /// The object `id`, read from the source once and kept. A reference resolves as `pidf-cos`
+    /// resolves it: at the slot's generation, or at its object header's when a damaged
+    /// cross-reference row disagrees. An object that can't be read marks the structure.
+    fn get_object(&self, id: ObjectId) -> Option<&Object> {
+        let slot = self.objects.binary_search_by_key(&id.0, |(n, _)| *n).ok().and_then(|i| self.objects.get(i))?;
+        if !self.source.reference_matches(ObjRef::new(id.0, id.1)) {
+            return None;
         }
         slot.1
-            .get_or_init(|| {
-                let result = self.source.try_get(id.0).ok().and_then(|o| convert(&o, 0).ok()).map(Box::new);
-                if result.is_none() {
+            .get_or_init(|| match self.source.try_get(id.0) {
+                Ok(object) => Some(without_private_data(object)),
+                Err(_) => {
                     self.failed.store(true, Ordering::Relaxed);
+                    None
                 }
-                result
             })
             .as_deref()
-            .ok_or_else(missing)
     }
 }
 
-/// Nesting `convert` accepts: the same as `pidf_cos`'s parser (each array or dictionary
-/// one level), so every object cos parsed converts. A lower limit would turn deep but valid
-/// nesting into a lazy-reader failure and force the eager lopdf fallback.
-const CONVERT_DEPTH: usize = 128;
-
-/// Convert a cos dictionary to lopdf's, without `/PieceInfo`. `depth` is the nesting level of
-/// the dictionary itself; its values sit one level deeper.
-fn convert_dict(dict: &pidf_cos::Dict, depth: usize) -> Result<Dictionary> {
-    if depth > CONVERT_DEPTH {
-        return Err(Error::RecursionLimit);
-    }
-    dict.iter()
-        .filter(|(key, _)| key.as_slice() != PRIVATE_DATA)
-        .map(|(key, value)| Ok((key.clone(), convert(value, depth + 1)?)))
-        .collect::<Result<Vec<_>>>()
-        .map(|items| items.into_iter().collect())
-}
+/// How deep `/PieceInfo` is looked for: `pidf-cos`'s parser nesting limit (each array or
+/// dictionary one level), so every object it parsed is searched whole.
+const PRIVATE_DATA_DEPTH: usize = 128;
 
 /// `/PieceInfo`: an application's private data about a page, form or document (ISO 32000-1
 /// §14.5), left out of what inspection keeps. Nothing here reads it, and every object read is
-/// kept converted for the inspection's lifetime: InDesign writes kilobytes of it into every page,
-/// and a 1,412-page book held over a gigabyte of it (#5873). The file and the editing document are
+/// kept for the inspection's lifetime: InDesign writes kilobytes of it into every page, and a
+/// 1,412-page book held over a gigabyte of it (#5873). The file and the editing document are
 /// untouched; this is the read-only view inspection walks.
 const PRIVATE_DATA: &[u8] = b"PieceInfo";
 
-/// Convert a cos object to lopdf's, failing past [`CONVERT_DEPTH`] levels of arrays and
-/// dictionaries.
-fn convert(object: &CosObject, depth: usize) -> Result<Object> {
-    if depth > CONVERT_DEPTH {
-        return Err(Error::RecursionLimit);
+/// `object` as inspection keeps it: the same allocation unless it holds `/PieceInfo`, and
+/// otherwise a copy without it whose streams still share their data.
+fn without_private_data(object: Arc<Object>) -> Arc<Object> {
+    if has_private_data(&object, 0) { Arc::new(strip_private_data(&object, 0)) } else { object }
+}
+
+fn has_private_data(object: &Object, depth: usize) -> bool {
+    match object {
+        _ if depth > PRIVATE_DATA_DEPTH => false,
+        Object::Dict(dict) => has_private_data_dict(dict, depth),
+        Object::Stream(stream) => has_private_data_dict(&stream.dict, depth),
+        Object::Array(items) => items.iter().any(|item| has_private_data(item, depth + 1)),
+        _ => false,
     }
-    Ok(match object {
-        CosObject::Null => Object::Null,
-        CosObject::Bool(value) => Object::Boolean(*value),
-        CosObject::Int(value) => Object::Integer(*value),
-        CosObject::Real(value) => Object::Real(*value as f32),
-        CosObject::Name(value) => Object::Name(value.clone()),
-        CosObject::String(value) => {
-            Object::String(value.bytes.clone(), if value.hex { lopdf::StringFormat::Hexadecimal } else { lopdf::StringFormat::Literal })
-        }
-        CosObject::Ref(value) => Object::Reference((value.num, value.generation)),
-        CosObject::Array(value) => Object::Array(value.iter().map(|o| convert(o, depth + 1)).collect::<Result<_>>()?),
-        CosObject::Dict(value) => Object::Dictionary(convert_dict(value, depth)?),
-        CosObject::Stream(value) => Object::Stream(lopdf::Stream::new(convert_dict(&value.dict, depth)?, value.raw.to_vec())),
-    })
+}
+
+fn has_private_data_dict(dict: &Dict, depth: usize) -> bool {
+    depth <= PRIVATE_DATA_DEPTH && dict.iter().any(|(key, value)| key.as_slice() == PRIVATE_DATA || has_private_data(value, depth + 1))
+}
+
+fn strip_private_data_dict(dict: &Dict, depth: usize) -> Dict {
+    let mut out = Dict::new();
+    for (key, value) in dict.iter().filter(|(key, _)| key.as_slice() != PRIVATE_DATA) {
+        out.set(key.clone(), strip_private_data(value, depth + 1));
+    }
+    out
+}
+
+fn strip_private_data(object: &Object, depth: usize) -> Object {
+    match object {
+        _ if depth > PRIVATE_DATA_DEPTH => object.clone(),
+        Object::Dict(dict) => Object::Dict(strip_private_data_dict(dict, depth)),
+        // The data is shared (`pidf_cos::Bytes`), not copied.
+        Object::Stream(stream) => Object::Stream(Stream { dict: strip_private_data_dict(&stream.dict, depth), raw: stream.raw.clone() }),
+        Object::Array(items) => Object::Array(items.iter().map(|item| strip_private_data(item, depth + 1)).collect()),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A hostile page-tree /Count must not abort the process: lopdf's own `get_pages`
-    /// pre-allocates by it (fuzz finding: /Count 4294967295 -> a 48 GiB allocation),
-    /// the bounded default walk counts the real pages instead.
+    /// A hostile page-tree /Count must not abort the process: the bounded walk counts the real
+    /// pages instead (fuzz finding: /Count 4294967295 made lopdf allocate 48 GiB).
     #[test]
     fn a_hostile_page_count_does_not_abort_inspection() {
         let pdf = b"%PDF-1.7
@@ -256,74 +307,75 @@ endobj
 trailer
 << /Size 4 /Root 1 0 R >>
 %%EOF";
-        let doc = lopdf::Document::load_mem(&pdf[..]).unwrap();
-        let pages = Structure::page_ids(&doc);
-        assert_eq!(pages, [(3, 0)], "the walk counts the one real page, not /Count");
+        let lazy = LazyStructure::new(Arc::new(pdf.to_vec()), None).unwrap();
+        assert_eq!(lazy.page_ids(), [(3, 0)], "the walk counts the one real page, not /Count");
     }
 
-    fn nested_sparse_page_tree(repeated_and_cyclic: bool) -> lopdf::Document {
+    fn nested_sparse_page_tree(repeated_and_cyclic: bool) -> Vec<u8> {
         let mut doc = lopdf::Document::with_version("1.7");
-        let mut catalog = Dictionary::new();
-        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
-        catalog.set("Pages", Object::Reference((5, 0)));
-        doc.objects.insert((17, 0), Object::Dictionary(catalog));
-
-        let mut pages = Dictionary::new();
-        pages.set("Type", Object::Name(b"Pages".to_vec()));
-        pages.set("Kids", vec![Object::Reference((31, 0)), Object::Reference((88, 0))]);
-        pages.set("Count", Object::Integer(if repeated_and_cyclic { 5 } else { 3 }));
-        doc.objects.insert((5, 0), Object::Dictionary(pages));
-
-        let mut nested = Dictionary::new();
-        nested.set("Type", Object::Name(b"Pages".to_vec()));
-        nested.set("Parent", Object::Reference((5, 0)));
-        let kids = if repeated_and_cyclic {
-            vec![Object::Reference((12, 0)), Object::Reference((5, 0)), Object::Reference((31, 0)), Object::Reference((42, 0))]
-        } else {
-            vec![Object::Reference((12, 0)), Object::Reference((42, 0))]
+        let page_tree = |kids: Vec<u32>, count: i64, parent: Option<u32>| {
+            let mut d = lopdf::dictionary! { "Type" => "Pages", "Count" => count };
+            d.set("Kids", kids.into_iter().map(|k| lopdf::Object::Reference((k, 0))).collect::<Vec<_>>());
+            if let Some(p) = parent {
+                d.set("Parent", lopdf::Object::Reference((p, 0)));
+            }
+            lopdf::Object::Dictionary(d)
         };
-        nested.set("Kids", kids);
-        nested.set("Count", Object::Integer(if repeated_and_cyclic { 4 } else { 2 }));
-        doc.objects.insert((88, 0), Object::Dictionary(nested));
-
+        doc.objects.insert((17, 0), lopdf::Object::Dictionary(lopdf::dictionary! { "Type" => "Catalog", "Pages" => (5, 0) }));
+        doc.objects.insert((5, 0), page_tree(vec![31, 88], if repeated_and_cyclic { 5 } else { 3 }, None));
+        let nested = if repeated_and_cyclic { vec![12, 5, 31, 42] } else { vec![12, 42] };
+        doc.objects.insert((88, 0), page_tree(nested, if repeated_and_cyclic { 4 } else { 2 }, Some(5)));
         for (id, parent) in [(31, 5), (12, 88), (42, 88)] {
-            let mut page = Dictionary::new();
-            page.set("Type", Object::Name(b"Page".to_vec()));
-            page.set("Parent", Object::Reference((parent, 0)));
-            doc.objects.insert((id, 0), Object::Dictionary(page));
+            doc.objects.insert((id, 0), lopdf::Object::Dictionary(lopdf::dictionary! { "Type" => "Page", "Parent" => (parent, 0) }));
         }
         doc.max_id = 88;
-        doc.trailer.set("Root", Object::Reference((17, 0)));
-        doc
+        doc.trailer.set("Root", lopdf::Object::Reference((17, 0)));
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
     }
 
+    /// Pages in tree order, each once: a kid repeated, or a cycle back to the root, adds none.
     #[test]
     fn page_walk_keeps_nested_sparse_order_and_first_visit_semantics() {
-        let doc = nested_sparse_page_tree(true);
-        assert_eq!(Structure::page_ids(&doc), [(31, 0), (12, 0), (42, 0)]);
+        for repeated_and_cyclic in [true, false] {
+            let lazy = LazyStructure::new(Arc::new(nested_sparse_page_tree(repeated_and_cyclic)), None).unwrap();
+            assert_eq!(lazy.page_ids(), [(31, 0), (12, 0), (42, 0)], "repeated and cyclic: {repeated_and_cyclic}");
+        }
     }
 
+    /// A reference whose generation is the object header's resolves, as `pidf-cos` resolves
+    /// it, though the damaged cross-reference row says otherwise; any other generation doesn't.
     #[test]
-    fn lazy_and_compatibility_walks_keep_nested_sparse_order() {
-        let mut source = nested_sparse_page_tree(false);
-        let mut bytes = Vec::new();
-        source.save_to(&mut bytes).unwrap();
-        let expected = [(31, 0), (12, 0), (42, 0)];
-        let eager = lopdf::Document::load_mem(&bytes).unwrap();
-        let lazy = LazyStructure::new(Arc::new(bytes), None).unwrap();
-        assert_eq!(Structure::page_ids(&eager), expected);
-        assert_eq!(Structure::page_ids(&lazy), expected);
+    fn a_reference_resolves_at_the_generation_its_object_header_carries() {
+        let good = pidf_testkit::Pdf::new()
+            .obj("<< /Type /Catalog /Pages 2 0 R >>")
+            .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>")
+            .build();
+        let table = good.windows(6).position(|w| w == b"\nxref\n").unwrap();
+        let mut bad = good.clone();
+        for i in table..bad.len() - 9 {
+            if &bad[i..i + 9] == b" 00000 n " {
+                bad[i..i + 9].copy_from_slice(b" 00003 n ");
+            }
+        }
+        let lazy = LazyStructure::new(Arc::new(bad), None).unwrap();
+        assert_eq!(lazy.page_ids(), [(3, 0)]);
+        assert!(lazy.get_object((3, 3)).is_some(), "the row's generation resolves too");
+        assert!(lazy.get_object((3, 1)).is_none());
+        assert!(!lazy.failed());
     }
 
     #[test]
     fn inspection_loads_only_requested_objects_in_a_compressed_document() {
         let mut source = lopdf::Document::with_version("1.7");
         let catalog = source.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => (2, 0) });
-        source.add_object(lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference((3, 0))], "Count" => 1 });
+        source.add_object(lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![lopdf::Object::Reference((3, 0))], "Count" => 1 });
         source
             .add_object(lopdf::dictionary! { "Type" => "Page", "Parent" => (2, 0), "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()] });
         source.trailer.set("Root", catalog);
-        let unused: Vec<_> = (0..300).map(|i| Object::Reference(source.add_object(lopdf::dictionary! { "Unused" => i }))).collect();
+        let unused: Vec<_> = (0..300).map(|i| lopdf::Object::Reference(source.add_object(lopdf::dictionary! { "Unused" => i }))).collect();
         // Keep these objects reachable when the full writer removes orphan objects,
         // through a catalog extension that the panel inspector has no reason to read.
         source.get_dictionary_mut(catalog).unwrap().set("Uninspected", unused);
@@ -331,18 +383,53 @@ trailer
         source.save_to(&mut bytes).unwrap();
         let cos = Document::open(Arc::new(bytes)).unwrap();
         let compressed = pidf_cos::write_full(&cos, &pidf_cos::SaveOptions::default()).unwrap();
-        let eager = lopdf::Document::load_mem(&compressed).unwrap();
-        let expected = Structure::page_ids(&eager);
         let view = LazyStructure::new(Arc::new(compressed), None).unwrap();
         assert_eq!(view.page_ids().len(), 1);
-        assert_eq!(view.page_ids(), expected);
         assert!(!view.failed());
         assert!(
             view.objects.iter().filter(|(_, slot)| slot.get().is_some()).count() <= 3,
             "unused objects must not be materialized to inspect a page tree"
         );
-        let unused = view.catalog().unwrap().get(b"Uninspected").unwrap().as_array().unwrap();
-        let last = unused.last().unwrap().as_reference().unwrap();
-        assert!(matches!(view.get_dictionary(last).unwrap().get(b"Unused"), Ok(Object::Integer(299))));
+        let unused = view.catalog().unwrap().get(b"Uninspected").and_then(Object::as_array).unwrap();
+        let last = unused.last().and_then(as_reference).unwrap();
+        assert!(matches!(view.get_dictionary(last).unwrap().get(b"Unused"), Some(Object::Int(299))));
+    }
+
+    /// An object read for inspection is the one `pidf-cos` holds, stream data and all: nothing is
+    /// converted or copied, unless `/PieceInfo` has to go.
+    #[test]
+    fn objects_are_shared_unless_private_data_is_left_out() {
+        let stream = Arc::new(Object::Stream(Stream::from_raw(Dict::new(), b"raw-bytes".to_vec())));
+        assert!(Arc::ptr_eq(&stream, &without_private_data(stream.clone())));
+
+        let mut dict = Dict::new();
+        dict.set(b"MediaBox".to_vec(), Object::Int(1));
+        dict.set(b"PieceInfo".to_vec(), Object::Dict(Dict::new()));
+        let raw = pidf_cos::Bytes::from(b"stream-payload".to_vec());
+        let data = raw.as_ptr();
+        let out = without_private_data(Arc::new(Object::Stream(Stream { dict, raw })));
+        let Some(stream) = as_stream(&out) else { panic!("a stream stays a stream") };
+        assert!(!stream.dict.contains(b"PieceInfo"));
+        assert!(stream.dict.contains(b"MediaBox"));
+        assert_eq!(stream.raw.as_ptr(), data, "the stream's data is shared, not copied");
+    }
+
+    /// Inspecting through an open document reads within inspection's own limit, through caches
+    /// of its own, and parses nothing again.
+    #[test]
+    fn a_structure_over_an_open_document_keeps_the_inspection_limit() {
+        let bytes = pidf_testkit::Pdf::new()
+            .obj("<< /Type /Catalog /Pages 2 0 R >>")
+            .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>")
+            .build();
+        let editor = Document::open(Arc::new(bytes)).unwrap();
+        let lazy = LazyStructure::from_document(&editor);
+        assert_eq!(lazy.page_ids(), [(3, 0)]);
+        assert!(Arc::ptr_eq(lazy.source.bytes(), editor.bytes()), "the file's bytes are shared");
+        assert!(
+            matches!(pidf_cos::write_incremental(&lazy.source, &pidf_cos::SaveOptions::default()), Err(pidf_cos::CosError::ReadOnlyLimit)),
+            "the view reads within the inspection limit, below the editor's"
+        );
     }
 }

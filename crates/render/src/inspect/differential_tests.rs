@@ -8,19 +8,40 @@
 //! links, comments, form fields, attachments, fonts, named destinations, document information
 //! and the rest of [`DocInfo`].
 //!
-//! A difference is a bug, unless [`EXPECTED`] lists it with the reason lopdf was the one that
-//! was wrong. A listed difference that no longer happens fails too, so the list stays true.
+//! A difference is a bug, unless [`EXPECTED`] lists the file with the reason lopdf was the one
+//! that was wrong; even then, only where lopdf showed nothing at all, so no listed file loses
+//! anything. A listed file that no longer differs fails too, so the list stays true.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::core::load_options;
+use super::compatibility::LopdfStructure;
 use super::navigation::named_destinations_in;
 use super::tests::{ATTACHMENTS, CUSTOM_INFO, DESTS, LAYERS, ORPHAN_FIELDS, TRANSITIONS};
-use super::{DocInfo, Document, Inspector, NamedDestinations, PageInfo, inspect, named_destinations};
+use super::{DocInfo, Inspector, NamedDestinations, PageInfo, inspect, named_destinations};
 
-/// Differences from the compatibility reader that are right: (fixture, category, why).
-const EXPECTED: &[(&str, &str, &str)] = &[];
+/// Files where the compatibility reader showed less than inspection does now, and why it was
+/// wrong: (fixture, why). In every category where the two differ, it showed nothing.
+const EXPECTED: &[(&str, &str)] = &[
+    (
+        "rich: no header",
+        "lopdf refuses a file without a %PDF- header; pidf-cos, like the renderer and other viewers, reads a body that looks like PDF",
+    ),
+    (
+        "rich: cut off after the last object",
+        "with no cross-reference data and no trailer, lopdf finds no trailer and loads nothing; pidf-cos rebuilds the index from the \
+         object headers and finds the catalog by scanning",
+    ),
+    (
+        "rich: the trailer has no /Root",
+        "lopdf keeps the trailer and finds no catalog, so only the document information shows; pidf-cos finds the catalog by \
+         scanning and keeps the trailer's /Info",
+    ),
+    (
+        "rich: object streams, startxref points nowhere",
+        "lopdf's rebuild doesn't read objects inside object streams, so it loads nothing; pidf-cos's rebuild does",
+    ),
+];
 
 /// One document to compare, and the password it opens with.
 struct Fixture {
@@ -61,7 +82,7 @@ fn shown(info: &DocInfo, named: Option<&NamedDestinations>) -> Vec<(&'static str
 /// the file either, the renderer's pages alone, numbered from 1, and no named destinations.
 fn compatibility(bytes: &[u8], password: Option<&str>, pages: Vec<PageInfo>) -> (DocInfo, Option<NamedDestinations>) {
     let mut info = DocInfo { pages, ..Default::default() };
-    let Ok(doc) = Document::load_mem_with_options(bytes, load_options(password)) else { return (info, None) };
+    let Some(doc) = LopdfStructure::load(bytes, password) else { return (info, None) };
     Inspector::new(&doc).fill(&mut info);
     let named = named_destinations_in(&doc);
     (info, Some(named))
@@ -103,7 +124,7 @@ fn page_tree_pages(doc: &pidf_cos::Document) -> usize {
 #[test]
 fn inspection_shows_what_the_compatibility_reader_showed() {
     let fixtures = fixtures();
-    let mut found = BTreeSet::new();
+    let (mut found, mut lost) = (BTreeSet::new(), Vec::new());
     let mut report = String::new();
     let mut unrepaired = Vec::new();
     for f in &fixtures {
@@ -113,18 +134,27 @@ fn inspection_shows_what_the_compatibility_reader_showed() {
             unrepaired.push(f.name.as_str());
         }
         let pages: Vec<PageInfo> = now.pages.iter().enumerate().map(|(i, p)| PageInfo { label: (i + 1).to_string(), ..p.clone() }).collect();
+        let nothing = shown(&DocInfo { pages: pages.clone(), ..Default::default() }, None);
+        let nothing_named = shown(&DocInfo::default(), Some(&NamedDestinations::default()));
         let (then, then_named) = compatibility(&f.bytes, f.password, pages);
         let now_named = named_destinations(bytes, f.password);
-        for ((category, was), (_, is)) in shown(&then, then_named.as_ref()).into_iter().zip(shown(&now, now_named.as_ref())) {
-            if was != is {
-                found.insert((f.name.clone(), category));
-                report.push_str(&format!("{} / {category}:\n  compatibility: {was}\n  now:           {is}\n", f.name));
+        let listed = EXPECTED.iter().any(|(name, _)| *name == f.name);
+        let categories = shown(&then, then_named.as_ref()).into_iter().zip(shown(&now, now_named.as_ref())).zip(nothing.iter().zip(&nothing_named));
+        for (((category, was), (_, is)), ((_, empty), (_, empty_named))) in categories {
+            if was == is {
+                continue;
+            }
+            found.insert(f.name.clone());
+            report.push_str(&format!("{} / {category}:\n  compatibility: {was}\n  now:           {is}\n", f.name));
+            if listed && was != *empty && was != *empty_named {
+                lost.push(format!("{} / {category}", f.name));
             }
         }
     }
     assert!(unrepaired.is_empty(), "fixtures that need no repair: {unrepaired:?}");
-    let expected: BTreeSet<(String, &str)> = EXPECTED.iter().map(|(name, category, _)| ((*name).to_owned(), *category)).collect();
-    assert_eq!(found, expected, "differences from the compatibility reader:\n{report}");
+    assert!(lost.is_empty(), "listed files that show something else than the compatibility reader showed: {lost:?}\n{report}");
+    let expected: BTreeSet<String> = EXPECTED.iter().map(|(name, _)| (*name).to_owned()).collect();
+    assert_eq!(found, expected, "files that differ from the compatibility reader:\n{report}");
 }
 
 // ── fixtures ─────────────────────────────────────────────────────────────────────────────────

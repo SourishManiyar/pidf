@@ -74,6 +74,24 @@ impl Document {
         Self::open_as(data, Credentials::Password(password), stream_limit)
     }
 
+    /// This document, read within a tighter decompression bound for object streams, as
+    /// [`Self::open_with_stream_limit`] would open it: for a reader such as inspection that must
+    /// not decode more than its own limit, through a document that is already open. The bytes,
+    /// the cross-reference index and the edits are shared, nothing is parsed again. With a
+    /// limit below this document's, the copy is read-only and keeps its own object caches and
+    /// list of unreadable objects, so an object stream it may not decode is never kept, or
+    /// reported, as unreadable for this document. A limit at or above this one's changes nothing.
+    pub fn with_stream_limit(&self, stream_limit: usize) -> Self {
+        let mut view = self.clone();
+        if stream_limit < self.stream_limit {
+            view.stream_limit = stream_limit;
+            view.cache = Arc::default();
+            view.objstms = Arc::default();
+            view.unreadable = Arc::default();
+        }
+        view
+    }
+
     /// Open `data`, an earlier revision of this file (the bytes a signature covers) or another
     /// save of it, with this document's credentials: an encrypted one must have the same
     /// `/Encrypt` dictionary and `/ID` as this document, whose file key is then reused, so no

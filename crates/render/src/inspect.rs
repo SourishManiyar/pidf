@@ -1,9 +1,9 @@
 //! Document inspection: everything panels need that is not pixels.
 //!
 //! Page geometry comes from hayro (which resolves inheritance and rotation); the rest comes from
-//! the lazy COS reader through a read-only lopdf object adapter. The original lopdf loader
-//! remains the compatibility fallback. When neither can inspect a renderable file, panels
-//! are empty and `warnings` says why.
+//! the lazy `pidf-cos` reader, the same one that edits and saves, whose objects inspection reads
+//! in place. When the structure of a renderable file can't be read, the panels show what could
+//! be, and `warnings` says what couldn't.
 
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
@@ -15,13 +15,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use hayro::hayro_syntax::DecryptionError;
 use hayro::hayro_syntax::LoadPdfError;
 use hayro::hayro_syntax::Pdf;
-use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 use pidf_cos::page_labels::{
     MAX_LABEL_BYTES, MAX_LABEL_TOTAL_BYTES, MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, alpha, roman,
 };
 
+use pidf_cos::{Dict as Dictionary, Object};
+
 use crate::OpenError;
-use crate::structure::{LazyStructure, Structure};
+use crate::structure::{LazyStructure, ObjectId, Structure, as_bool, as_dict, as_f32, as_i64, as_reference, as_stream};
 
 mod annotations;
 mod core;
@@ -32,7 +33,7 @@ mod resources;
 #[cfg(test)]
 use annotations::{MAX_ANNOTATION_BYTES, MAX_LINK_ATTACHMENT_TEXT_BYTES, MAX_REMOTE_FILE_SPEC_BYTES, retained};
 use core::Inspector;
-pub use core::{check_pages, inspect, pretty_date};
+pub use core::{check_pages, inspect, inspect_fonts, inspect_with_cos, pretty_date};
 #[cfg(test)]
 use core::{inspect_structure, spend};
 pub use model::{
@@ -43,9 +44,9 @@ pub use model::{
 pub use navigation::{MAX_NAMED_DESTINATIONS, NamedDestination, NamedDestinations, named_destination, named_destinations};
 #[cfg(test)]
 use navigation::{OUTLINE_DEPTH, OUTLINE_WINDOW};
-#[cfg(test)]
-use resources::LABEL_DECODES;
 pub use resources::attachment_data;
+#[cfg(test)]
+use resources::{FONT_RESOLVES, LABEL_DECODES};
 #[cfg(test)]
 use resources::{MAX_LAYER_LABEL_CHARS, MAX_LAYER_ORDER_ROWS, xfa_config_dynamic_render, xfa_packet_text};
 
@@ -98,6 +99,8 @@ pub struct DocInfo {
     pub warnings: Vec<String>,
 }
 
+#[cfg(test)]
+mod compatibility;
 #[cfg(test)]
 mod differential_tests;
 #[cfg(test)]

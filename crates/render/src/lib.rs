@@ -1,10 +1,10 @@
 //! pidf-render — page rasterization and document inspection.
 //!
 //! **Bootstrap status (see ADR-0004):** rasterization goes straight through the `hayro` crate
-//! (hayro-interpret + vello_cpu). Inspection uses the lazy `cos` reader with a read-only lopdf
-//! object adapter and retains `lopdf` loading for compatibility repairs. The renderer and that
-//! adapter are replaced by `model` and the DisplayList design in M1–M2. The public API is what the engine and UI rely on, so
-//! the swap stays internal to this crate.
+//! (hayro-interpret + vello_cpu). Inspection reads the lazy `pidf-cos` reader's objects in place,
+//! the same reader that edits and saves. The renderer is replaced by `model` and the DisplayList
+//! design in M1–M2. The public API is what the engine and UI rely on, so the swap stays internal
+//! to this crate.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -22,7 +22,7 @@ pub use inspect::{
     Annotation, Attachment, AttachmentSource, DestView, DocInfo, Field, FieldKind, FontInfo, Layer, LayerItem, LayerOp, LayerRow, Link, LinkTarget,
     MAX_DEST_NAME_BYTES, MAX_GROUP_DEPTH, MAX_NAMED_DESTINATIONS, NamedDestination, NamedDestinations, OutlineItem, PageInfo, PageTransition, Popup,
     Portfolio, PortfolioView, RemoteDestination, ReviewStates, TransitionStyle, Xfa, attachment_data, check_pages, fill_group_text, group_primaries,
-    inspect, link_replies, named_destination, named_destinations, pretty_date, thread_tops,
+    inspect, inspect_fonts, inspect_with_cos, link_replies, named_destination, named_destinations, pretty_date, thread_tops,
 };
 pub use link_area::{MAX_LINK_QUADS, MAX_URI_BASE_BYTES, link_quads, quad_contains, resolve_uri};
 pub use pixels::Pixels;

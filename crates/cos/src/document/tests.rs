@@ -2806,3 +2806,49 @@ fn compact_xref_object_numbers_match_lookup_with_overlapping_subsections() {
         assert_eq!(under_newer.object_numbers(&table), numbers_by_lookup(&under_newer, &table, 20), "{what}, under a newer revision");
     }
 }
+
+/// A damaged file none of whose trailers names a usable catalog: the catalog is found by
+/// scanning, and goes into the last trailer the file has, which keeps the rest of it (`/Info`
+/// here). It used to be a new trailer holding `/Root` alone, so the document lost its title and
+/// author, on screen and in every save. The repair log says how the catalog was found.
+#[test]
+fn a_catalog_found_by_scanning_keeps_the_trailer_it_goes_into() {
+    let good =
+        build(&["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>", "<< /Title (Kept) >>"], "/Root 1 0 R /Info 3 0 R");
+    let at = good.windows(5).position(|w| w == b"/Root").unwrap();
+    let mut bad = good.clone();
+    bad[at..at + 5].copy_from_slice(b"/Xoot");
+    let doc = Document::open(Arc::new(bad)).unwrap();
+    assert_eq!(doc.root(), Some(ObjRef::new(1, 0)));
+    let info = doc.trailer().reference(b"Info").expect("the trailer keeps /Info");
+    assert_eq!(doc.get(info).as_dict().and_then(|d| d.get(b"Title")).and_then(Object::as_string).map(|s| s.to_text()).as_deref(), Some("Kept"));
+    assert!(doc.repair_log().iter().any(|l| l.contains("object 1 0 was found by scanning")), "{:?}", doc.repair_log());
+    // A file with no trailer at all still gets one holding the catalog.
+    let table = good.windows(5).position(|w| w == b"xref\n").unwrap();
+    let doc = Document::open(Arc::new(good[..table].to_vec())).unwrap();
+    assert_eq!(doc.root(), Some(ObjRef::new(1, 0)));
+    assert_eq!(doc.trailer().len(), 1, "{:?}", doc.trailer());
+}
+
+/// A view with a tighter stream limit decodes object streams within it, through caches of its
+/// own: what it can't read stays readable, and unlisted, for the document it was made from.
+#[test]
+fn a_tighter_stream_limit_is_a_read_only_view_with_caches_of_its_own() {
+    let plain =
+        build(&["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>", "<< /Note (in an object stream) >>"], "/Root 1 0 R");
+    let packed =
+        crate::write_full(&Document::open(Arc::new(plain)).unwrap(), &crate::SaveOptions { object_streams: true, ..Default::default() }).unwrap();
+    let doc = Document::open(Arc::new(packed)).unwrap();
+    let packed = doc.object_numbers().into_iter().find(|&n| matches!(doc.xref_entry(n), Some(XrefEntry::InStream { .. })));
+    let num = packed.expect("an object sits in an object stream");
+    let view = doc.with_stream_limit(8);
+    assert!(view.try_get(num).is_err(), "the object stream decodes past the view's limit");
+    assert!(!view.unreadable_objects().is_empty());
+    assert!(doc.unreadable_objects().is_empty(), "the view's failure is its own");
+    assert!(matches!(&*doc.try_get(num).unwrap(), Object::Dict(_)));
+    assert!(matches!(crate::write_incremental(&view, &crate::SaveOptions::default()), Err(CosError::ReadOnlyLimit)));
+    // A limit at or above the document's own is the document.
+    let same = doc.with_stream_limit(usize::MAX);
+    assert!(matches!(&*same.try_get(num).unwrap(), Object::Dict(_)));
+    assert!(crate::write_incremental(&same, &crate::SaveOptions::default()).is_ok());
+}

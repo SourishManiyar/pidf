@@ -203,7 +203,10 @@ impl Document {
         self.try_get_reference(r).unwrap_or_else(|_| Arc::new(Object::Null))
     }
 
-    pub(super) fn reference_matches(&self, r: ObjRef) -> bool {
+    /// Whether `r` resolves (see [`Self::get`]): its number's live slot, at the slot's generation
+    /// or, for a damaged file slot, at the one its object header carries. Allocation-free, for
+    /// readers that look objects up by number and check the generation themselves.
+    pub fn reference_matches(&self, r: ObjRef) -> bool {
         match self.overlay.get(&r.num) {
             Some(Slot::Set(generation, _)) => r.generation == *generation,
             Some(Slot::RepairedSet(generation, alias, _)) => r.generation == *generation || r.generation == *alias,

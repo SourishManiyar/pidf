@@ -498,6 +498,9 @@ fn no_rotate_comments_are_shown_upright_from_their_corner_and_back() {
 }
 
 use super::*;
+// The tests build documents with lopdf, and read them through the compatibility reader.
+use super::compatibility::LopdfStructure;
+use lopdf::{Dictionary, Document, LoadOptions, Object};
 
 #[test]
 fn roman_and_alpha_labels() {
@@ -524,7 +527,7 @@ fn label_info(nums: Vec<Object>, kids: Vec<Object>) -> DocInfo {
         pages: (1..=3).map(|n| PageInfo { width: 200.0, height: 300.0, crop: [0.0, 0.0, 200.0, 300.0], rotation: 0, label: n.to_string() }).collect(),
         ..Default::default()
     };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     info
 }
 
@@ -695,12 +698,12 @@ fn page_label_limits_bound_total_custom_output_atomically() {
     let count = MAX_LABEL_TOTAL_BYTES / MAX_LABEL_BYTES + 1;
     let mut pages: Vec<_> =
         (1..=count).map(|n| PageInfo { width: 200.0, height: 300.0, crop: [0.0, 0.0, 200.0, 300.0], rotation: 0, label: n.to_string() }).collect();
-    let err = Inspector::new(&doc).page_labels(&catalog, &mut pages).unwrap_err();
+    let err = Inspector::new(&compat(&doc)).page_labels(&cos_dict(&catalog), &mut pages).unwrap_err();
     assert!(err.contains("4 MiB"), "{err}");
     assert!(pages.iter().enumerate().all(|(i, p)| p.label == (i + 1).to_string()));
     // Exact aggregate boundary remains supported.
     pages.pop();
-    Inspector::new(&doc).page_labels(&catalog, &mut pages).unwrap();
+    Inspector::new(&compat(&doc)).page_labels(&cos_dict(&catalog), &mut pages).unwrap();
     assert!(pages.iter().all(|p| p.label.len() == MAX_LABEL_BYTES));
 }
 
@@ -725,12 +728,12 @@ fn page_label_limits_bound_the_total_of_decoded_prefixes() {
     // copy per range: 5,000 ranges and a 1,000-byte prefix make 5 MB, past the 4 MiB total.
     // Three pages make three labels, far below the label total: the prefixes alone refuse it.
     let (doc, catalog) = shared(5000, 1000);
-    let err = Inspector::new(&doc).page_labels(&catalog, &mut pages).unwrap_err();
+    let err = Inspector::new(&compat(&doc)).page_labels(&cos_dict(&catalog), &mut pages).unwrap_err();
     assert!(err.contains("prefixes exceed 4 MiB"), "{err}");
     assert!(pages.iter().enumerate().all(|(i, p)| p.label == (i + 1).to_string()));
     // Exactly 4 MiB of prefixes is still read.
     let (doc, catalog) = shared((MAX_PREFIX_TOTAL_BYTES / MAX_LABEL_BYTES) as i64, MAX_LABEL_BYTES);
-    Inspector::new(&doc).page_labels(&catalog, &mut pages).unwrap();
+    Inspector::new(&compat(&doc)).page_labels(&cos_dict(&catalog), &mut pages).unwrap();
     assert!(pages.iter().all(|p| p.label.len() == MAX_LABEL_BYTES));
 }
 
@@ -743,7 +746,7 @@ fn page_label_limits_handle_prefix_only_and_reference_cycles() {
     doc.objects.insert((6, 0), Object::Reference((6, 0)));
     let mut catalog = Dictionary::new();
     catalog.set("PageLabels", Object::Reference((6, 0)));
-    assert!(Inspector::new(&doc).page_labels(&catalog, &mut []).unwrap_err().contains("cyclic"));
+    assert!(Inspector::new(&compat(&doc)).page_labels(&cos_dict(&catalog), &mut []).unwrap_err().contains("cyclic"));
 }
 
 #[test]
@@ -1072,22 +1075,32 @@ trailer << /Root 1 0 R >>
 }
 
 /// A `Structure` that counts the objects read through it.
-struct CountingReads<'a> {
-    doc: &'a Document,
+struct CountingReads {
+    doc: LopdfStructure,
     reads: std::cell::Cell<usize>,
 }
 
-impl Structure for CountingReads<'_> {
-    fn trailer(&self) -> &Dictionary {
-        &self.doc.trailer
+impl Structure for CountingReads {
+    fn trailer(&self) -> &pidf_cos::Dict {
+        self.doc.trailer()
     }
-    fn get_object(&self, id: ObjectId) -> lopdf::Result<&Object> {
+    fn get_object(&self, id: ObjectId) -> Option<&pidf_cos::Object> {
         self.reads.set(self.reads.get() + 1);
         self.doc.get_object(id)
     }
     fn encrypted(&self) -> bool {
         false
     }
+}
+
+/// `doc` read through the compatibility reader.
+fn compat(doc: &Document) -> LopdfStructure {
+    LopdfStructure::from(doc)
+}
+
+/// A lopdf dictionary as a `pidf-cos` one.
+fn cos_dict(dict: &Dictionary) -> pidf_cos::Dict {
+    super::compatibility::convert_dict(dict)
 }
 
 /// A font (or any dictionary whose `/Type` is present and isn't `/Annot`) a page lists in `/Annots`
@@ -1129,7 +1142,7 @@ fn only_usable_quads_are_listed() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     let mark = info.annotations.iter().find(|a| a.subtype == "Redact").expect("listed");
     assert_eq!(mark.quads, vec![[20.0, 110.0, 40.0, 110.0, 20.0, 95.0, 40.0, 95.0]]);
 }
@@ -1153,7 +1166,7 @@ fn repeated_annotations_are_listed_once_within_a_byte_budget() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page.clone(), page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     let notes = &info.annotations;
     assert_eq!(notes.iter().filter(|a| a.contents.as_deref() == Some("note")).count(), 1);
     assert!(notes.iter().all(|a| a.page == 0), "the shared array is the first page's");
@@ -1176,7 +1189,7 @@ fn comments_sharing_a_blank_string_stop_at_the_read_budget() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     assert!(!info.annotations.is_empty() && info.annotations.len() < 1200, "{}", info.annotations.len());
 }
 
@@ -1198,7 +1211,7 @@ fn fields_sharing_a_tooltip_and_repeated_layers_stop_at_the_text_budget() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     let kept: usize = info.fields.iter().map(|f| f.tooltip.as_ref().map_or(0, String::len) + f.value.as_ref().map_or(0, String::len)).sum();
     assert!(kept > 0 && kept <= super::core::MAX_FIELD_TEXT_BYTES, "{kept}");
     assert!(info.fields.iter().any(|f| f.tooltip.is_none()), "text past the allowance is left out");
@@ -1223,7 +1236,8 @@ fn an_annotation_reached_through_a_reference_chain_is_listed_once() {
     doc.save_to(&mut saved).expect("saves");
     let lazy = LazyStructure::new(Arc::new(saved), None).expect("opens");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
-    for reader in [&doc as &dyn Structure, &lazy] {
+    let eager = compat(&doc);
+    for reader in [&eager as &dyn Structure, &lazy] {
         let mut info = DocInfo { pages: vec![page.clone(), page.clone()], ..Default::default() };
         Inspector::new(reader).fill(&mut info);
         assert_eq!(info.links.len(), 1, "{:?}", info.links);
@@ -1254,7 +1268,8 @@ fn comment_colours_are_listed_as_drawn() {
     doc.save_to(&mut saved).expect("saves");
     let lazy = LazyStructure::new(Arc::new(saved), None).expect("opens");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
-    for reader in [&doc as &dyn Structure, &lazy] {
+    let eager = compat(&doc);
+    for reader in [&eager as &dyn Structure, &lazy] {
         let mut info = DocInfo { pages: vec![page.clone()], ..Default::default() };
         Inspector::new(reader).fill(&mut info);
         let mut listed: Vec<(f32, Option<[f32; 3]>)> = info.annotations.iter().map(|a| (a.rect[1], a.color)).collect();
@@ -1283,7 +1298,8 @@ fn a_reply_finds_its_comment_through_a_reference_chain_and_a_shared_array() {
     doc.save_to(&mut saved).expect("saves");
     let lazy = LazyStructure::new(Arc::new(saved), None).expect("opens");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
-    for reader in [&doc as &dyn Structure, &lazy] {
+    let eager = compat(&doc);
+    for reader in [&eager as &dyn Structure, &lazy] {
         let mut info = DocInfo { pages: vec![page.clone(), page.clone()], ..Default::default() };
         Inspector::new(reader).fill(&mut info);
         let notes = &info.annotations;
@@ -1319,12 +1335,12 @@ fn rejected_text_conversions_spend_the_budget() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let d = Dictionary::from_iter([("Contents", Object::string_literal("   "))]);
     let mut budget = 10;
-    assert_eq!(Inspector::new(&doc).budgeted_text(&d, b"Contents", &mut budget), None);
+    assert_eq!(Inspector::new(&compat(&doc)).budgeted_text(&cos_dict(&d), b"Contents", &mut budget), None);
     assert_eq!(budget, 7);
     // Text that trims short spends its raw length.
     let d = Dictionary::from_iter([("Contents", Object::string_literal("      x"))]);
     let mut budget = 10;
-    assert_eq!(Inspector::new(&doc).budgeted_text(&d, b"Contents", &mut budget).as_deref(), Some("x"));
+    assert_eq!(Inspector::new(&compat(&doc)).budgeted_text(&cos_dict(&d), b"Contents", &mut budget).as_deref(), Some("x"));
     assert_eq!(budget, 3);
 }
 
@@ -1347,7 +1363,7 @@ fn a_named_attachment_leaves_its_contents_unspent() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     assert!(info.attachments.iter().all(|a| a.name == "a.txt"));
     assert_eq!(info.links.len(), 1);
     assert!(matches!(&info.links[0].target, LinkTarget::Uri(u) if *u == uri));
@@ -1400,7 +1416,7 @@ fn links_of(catalog_extra: &str, annots: &str) -> DocInfo {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 300.0, height: 300.0, crop: [0.0, 0.0, 300.0, 300.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     info
 }
 
@@ -1470,7 +1486,7 @@ fn links_sharing_quad_points_or_a_long_base_keep_them_within_a_budget() {
         );
         let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
         let mut info = DocInfo { pages: vec![page.clone()], ..Default::default() };
-        Inspector::new(&doc).fill(&mut info);
+        Inspector::new(&compat(&doc)).fill(&mut info);
         info
     };
 
@@ -1515,7 +1531,7 @@ fn embedded_file_keys_sharing_a_long_string_keep_it_within_a_budget() {
     );
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let mut info = DocInfo::default();
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     let kept: usize =
         info.attachments.iter().map(|a| a.name.len() + if let AttachmentSource::Document { key } = &a.source { key.len() } else { 0 }).sum();
     assert!(!info.attachments.is_empty());
@@ -1568,7 +1584,7 @@ fn links_and_attachments_sharing_a_long_string_keep_it_within_a_budget() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     assert_eq!(info.links.len(), EACH);
     assert_eq!(info.attachments.len(), EACH);
     let uris = info.links.iter().map(|l| if let LinkTarget::Uri(u) = &l.target { u.len() } else { 0 });
@@ -1596,7 +1612,7 @@ fn links_and_attachments_past_the_comment_budget_are_listed() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page.clone(), page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     assert!(info.annotations.len() < 1100, "the comment budget filled");
     assert_eq!(info.links.len(), 1);
     assert!(info.has_javascript);
@@ -1631,7 +1647,7 @@ fn widgets_without_a_page_entry_are_placed_in_one_pass() {
     }
     pdf += "trailer << /Root 1 0 R >>\n%%EOF";
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
-    let counting = CountingReads { doc: &doc, reads: std::cell::Cell::new(0) };
+    let counting = CountingReads { doc: compat(&doc), reads: std::cell::Cell::new(0) };
     let mut info = DocInfo {
         pages: (0..PAGES)
             .map(|_| PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() })
@@ -1734,7 +1750,7 @@ fn lazy_structure_matches_the_compatibility_inspector() {
         let mut b = DocInfo { pages: a.pages.clone(), ..Default::default() };
         let mut c = DocInfo { pages: a.pages.clone(), ..Default::default() };
         Inspector::new(&lazy).fill(&mut b);
-        Inspector::new(&eager).fill(&mut c);
+        Inspector::new(&compat(&eager)).fill(&mut c);
         assert!(!lazy.failed());
         assert_eq!(format!("{b:?}"), format!("{c:?}"));
         a.file_size = 0;
@@ -2339,6 +2355,9 @@ fn a_displayed_point_becomes_the_xyz_position_that_goes_back_to_it() {
     assert_eq!(p.xyz_for_view(None, Some(100.0)), [None, Some(350.0)]);
 }
 
+/// A structure read that fails or crashes commits nothing: the renderer's pages stay, numbered
+/// from 1 (whatever labels the read had given them), with the file's size and version, and a
+/// warning says why the panels are empty.
 #[test]
 fn structure_failure_preserves_renderer_pages() {
     for crash in [true, false] {
@@ -2349,7 +2368,8 @@ fn structure_failure_preserves_renderer_pages() {
             ..Default::default()
         };
         inspect_structure(&mut info, |tmp| {
-            tmp.pages.clear();
+            // What the structure may do to the pages: label them.
+            tmp.pages[0].label = "iv".into();
             tmp.title = Some("partially inspected".into());
             if crash {
                 panic!("synthetic structure inspection failure");
@@ -2721,8 +2741,8 @@ fn inspection_keeps_no_private_page_data() {
     let (with, without) = (make(true), make(false));
     let lazy = LazyStructure::new(Arc::new(with.clone()), None).unwrap();
     let page = lazy.get_object((2, 0)).unwrap().as_dict().unwrap();
-    assert!(!page.has(b"PieceInfo"), "the private data is not kept");
-    assert!(page.has(b"MediaBox") && page.has(b"Rotate") && page.has(b"Parent"), "the rest of the page is");
+    assert!(!page.contains(b"PieceInfo"), "the private data is not kept");
+    assert!(page.contains(b"MediaBox") && page.contains(b"Rotate") && page.contains(b"Parent"), "the rest of the page is");
 
     let report = |bytes: Vec<u8>| {
         let mut info = inspect(Arc::new(bytes), None).unwrap();
@@ -2746,7 +2766,7 @@ fn a_field_reports_an_action_on_a_later_widget() {
     let doc = Document::load_mem(pdf.as_bytes()).expect("loads");
     let page = PageInfo { width: 200.0, height: 200.0, crop: [0.0, 0.0, 200.0, 200.0], rotation: 0, label: String::new() };
     let mut info = DocInfo { pages: vec![page], ..Default::default() };
-    Inspector::new(&doc).fill(&mut info);
+    Inspector::new(&compat(&doc)).fill(&mut info);
     assert!(info.fields.iter().any(|f| f.name == "f" && f.has_actions), "{:?}", info.fields);
     assert!(info.has_javascript);
 }
@@ -2765,7 +2785,7 @@ fn an_action_below_a_shared_field_first_met_deep_is_found_from_a_shallower_path(
     bodies.push("<< /A << /S /JavaScript /JS (x) >> >>".into());
     bodies.push("<< /Kids [33 0 R] >>".into());
     let doc = Document::load_mem(&pdf_of(&bodies)).expect("loads");
-    assert!(Inspector::new(&doc).has_action(&Object::Reference((1, 0)), 0));
+    assert!(Inspector::new(&compat(&doc)).has_action(&pidf_cos::Object::Ref(pidf_cos::ObjRef::new(1, 0)), 0));
 }
 
 /// A `/Kids` entry that loops back, or names a root field that doesn't name this one as its
@@ -3002,4 +3022,81 @@ fn efopen_filters_named_by_the_file_open_and_older_handlers_do_not() {
     assert!(attachment_data(&named, None, &note).is_err());
     let legacy = Arc::new(efopen_pdf_with("EFOpen", false, "/V 2 /R 3 /Length 128"));
     assert!(matches!(check_pages(legacy, None, 1), Err(OpenError::NeedsPassword)));
+}
+
+/// F-09: a font many pages share, through inherited or their own resources, is described once,
+/// and the font list read from an open document (`inspect_fonts`, after an edit) is the one
+/// `inspect` lists. A page's own `/F1` hides the inherited one.
+#[test]
+fn shared_fonts_are_read_once_and_inspect_fonts_matches_inspect() {
+    use lopdf::dictionary;
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let shared = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+    let own = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Courier" });
+    let inherited = doc.add_object(dictionary! { "Font" => dictionary! { "F1" => shared } });
+    let kids: Vec<Object> = (0..4)
+        .map(|i| {
+            let mut page = dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()] };
+            if i == 3 {
+                page.set("Resources", dictionary! { "Font" => dictionary! { "F1" => own, "F2" => shared } });
+            }
+            doc.add_object(page).into()
+        })
+        .collect();
+    doc.objects.insert(pages_id, dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 4, "Resources" => inherited }.into());
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let bytes = Arc::new(bytes);
+
+    let full = inspect(bytes.clone(), None).expect("inspects");
+    let cos = pidf_cos::Document::open(bytes).expect("opens");
+    FONT_RESOLVES.with(|c| c.set(0));
+    let fonts = super::inspect_fonts(&cos).expect("reads the fonts");
+    assert_eq!(FONT_RESOLVES.with(|c| c.get()), 2, "each font is described once, however many pages use it");
+    assert_eq!(fonts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Courier", "Helvetica"]);
+    assert_eq!(fonts, full.fonts);
+}
+
+/// A file whose catalog can't be read opens with the renderer's pages, numbered from 1, shows
+/// what can still be read (the document information), and says the rest is missing.
+#[test]
+fn an_unreadable_catalog_keeps_the_renderer_pages_and_says_so() {
+    let pdf = pidf_testkit::Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>")
+        .obj("<< /Type /Outlines >>")
+        .obj("<< /Title (Still here) >>")
+        .trailer_entry("/Info 5 0 R")
+        .build();
+    // The trailer's /Root names the outline root, not the catalog; the renderer finds the page.
+    let at = pdf.windows(11).position(|w| w == b"/Root 1 0 R").unwrap();
+    let mut bad = pdf.clone();
+    bad[at..at + 11].copy_from_slice(b"/Root 4 0 R");
+    let info = inspect(Arc::new(bad), None).expect("the renderer opens it");
+    assert_eq!(info.pages.iter().map(|p| (p.label.as_str(), p.width, p.height)).collect::<Vec<_>>(), [("1", 200.0, 300.0)]);
+    assert_eq!(info.title.as_deref(), Some("Still here"));
+    assert!(info.warnings.iter().any(|w| w.contains("could not be read") && w.contains("no page tree")), "{:?}", info.warnings);
+}
+
+/// An object the structure needs that can't be read is left out, and the warning names it: the
+/// comment that can't be read is missing, the one after it is listed.
+#[test]
+fn an_unreadable_object_is_left_out_and_named() {
+    let pdf = pidf_testkit::Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Annots [4 0 R 5 0 R] >>")
+        .obj("<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Contents (lost) >>")
+        .obj("<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /Contents (kept) >>")
+        .build();
+    let at = pdf.windows(11).position(|w| w == b"4 0 obj\n<< ").unwrap() + 8;
+    let mut bad = pdf.clone();
+    bad[at..at + 2].copy_from_slice(b"[)");
+    let info = inspect(Arc::new(bad), None).expect("opens");
+    assert_eq!(info.annotations.iter().map(|a| a.contents.as_deref()).collect::<Vec<_>>(), [Some("kept")]);
+    assert!(info.warnings.iter().any(|w| w.contains("missing from the panels") && w.contains("object 4 0")), "{:?}", info.warnings);
 }
