@@ -645,21 +645,7 @@ impl DocView {
         }
         // A result can go to both views, so one view holding its rasters holds them for both.
         if !group.iter().any(|&i| views.get(i).is_some_and(|v| v.hold_rasters)) {
-            receive_batch(pool, |r| {
-                let wanting: Vec<usize> =
-                    group.iter().copied().filter(|&i| views.get(i).is_some_and(|v| v.last_queue.contains(&r.request))).collect();
-                let Some((&last, rest)) = wanting.split_last() else { return 0 };
-                let mut uploaded = 0usize;
-                for &i in rest {
-                    if let Some(view) = views.get_mut(i) {
-                        uploaded = uploaded.saturating_add(view.receive_result(ctx, copy_result(&r)));
-                    }
-                }
-                if let Some(view) = views.get_mut(last) {
-                    uploaded = uploaded.saturating_add(view.receive_result(ctx, r));
-                }
-                uploaded
-            });
+            receive_batch(pool, |r| Self::receive_in_views(ctx, views, group, r));
         }
         if group.iter().any(|&i| views.get(i).is_some_and(|v| !v.last_queue.is_empty())) {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
@@ -672,7 +658,29 @@ impl DocView {
         receive_batch(pool, |r| self.receive_result(ctx, r));
     }
 
-    pub(super) fn receive_result(&mut self, ctx: &egui::Context, r: pidf_render::RenderedPage) -> usize {
+    /// Hand a result to each view in `group` (split view) that asked for it: a raster is
+    /// uploaded once, by the first view to take it, and the others show that texture. A view that
+    /// refuses it (its texture budget) leaves the pixels to the next. The bytes uploaded.
+    pub(super) fn receive_in_views(ctx: &egui::Context, views: &mut [DocView], group: &[usize], mut r: pidf_render::RenderedPage) -> usize {
+        let mut shared = None;
+        let mut uploaded = 0usize;
+        for &i in group {
+            if let Some(view) = views.get_mut(i) {
+                uploaded = uploaded.saturating_add(view.receive_shared(ctx, &mut r, &mut shared));
+            }
+        }
+        uploaded
+    }
+
+    pub(super) fn receive_result(&mut self, ctx: &egui::Context, mut r: pidf_render::RenderedPage) -> usize {
+        self.receive_shared(ctx, &mut r, &mut None)
+    }
+
+    /// [`DocView::receive_result`] for a result that may go to several views of the document
+    /// (split view): the first view to take a raster uploads it and leaves its texture in
+    /// `shared`, and the others show that texture instead of uploading the pixels again. The
+    /// bytes this view uploaded.
+    fn receive_shared(&mut self, ctx: &egui::Context, r: &mut pidf_render::RenderedPage, shared: &mut Option<TextureHandle>) -> usize {
         if !self.last_queue.contains(&r.request) {
             return 0;
         }
@@ -696,13 +704,13 @@ impl DocView {
             }
         }
         if r.request.kind == RequestKind::Text {
-            match r.text {
+            match r.text.clone() {
                 Some(t) => {
                     self.texts.insert(r.request.page, t);
                     self.refresh_find_page(r.request.page);
                 }
                 None => {
-                    log::warn!("page {} text: {}", r.request.page + 1, r.error.unwrap_or_default());
+                    log::warn!("page {} text: {}", r.request.page + 1, r.error.as_deref().unwrap_or_default());
                     self.text_failed.insert(r.request.page);
                     if let Some(f) = self.find.as_mut() {
                         let previous = f.current.and_then(|c| f.matches.get(c).cloned());
@@ -722,9 +730,9 @@ impl DocView {
             }
             return 0;
         }
-        if let Some(e) = r.error {
+        if let Some(e) = &r.error {
             log::warn!("page {}: {e}", r.request.page + 1);
-            self.errors.insert(r.request.page, e);
+            self.errors.insert(r.request.page, e.clone());
             return 0;
         }
         // Even current demand may have been sized with obsolete geometry or a different
@@ -738,16 +746,26 @@ impl DocView {
         if r.millis >= SLOW_MILLIS {
             self.slow_pages.insert(r.request.page);
         }
-        let page = r.request.page;
+        let (request, page, width) = (r.request, r.request.page, r.width);
         let bytes = rgba_bytes(r.width as usize, r.height as usize);
-        if bytes != r.rgba.len() || !self.admit_texture(r.request, bytes) {
+        // Once another view has uploaded the raster, its pixels are in that texture.
+        if (shared.is_none() && bytes != r.rgba.len()) || !self.admit_texture(request, bytes) {
             return 0;
         }
-        // The length was checked above, so the renderer's buffer becomes the texture data as is.
-        let img = texture_image([r.width as usize, r.height as usize], r.rgba);
-        if let Some(t) = r.request.tile {
-            let key = (page, r.request.tag, t.x, t.y);
-            let tex = ctx.load_texture(format!("tile-{:?}-{page}-{}-{}", self.id, t.x, t.y), img, TextureOptions::LINEAR);
+        let mut uploaded = 0;
+        let mut texture = |name: String, gray: bool| match shared {
+            Some(tex) => tex.clone(),
+            None => {
+                // The length was checked above, so the renderer's buffer becomes the texture data
+                // as is.
+                let img = texture_image([r.width as usize, r.height as usize], std::mem::take(&mut r.rgba));
+                uploaded = bytes;
+                shared.insert(ctx.load_texture(name, if gray { grayscale(img) } else { img }, TextureOptions::LINEAR)).clone()
+            }
+        };
+        if let Some(t) = request.tile {
+            let key = (page, request.tag, t.x, t.y);
+            let tex = texture(format!("tile-{:?}-{page}-{}-{}", self.id, t.x, t.y), false);
             self.tiles.insert(key, tex);
             self.stale_tiles.remove(&key);
             if !self.stale_tiles.iter().any(|k| k.0 == page) {
@@ -757,23 +775,19 @@ impl DocView {
             if !self.page_out_of_date(page) {
                 self.text_background.page_received(page);
             }
-        } else if r.request.tag & PRINT_TAG != 0 {
-            let tex = ctx.load_texture(
-                format!("print-{:?}-{page}", self.id),
-                if r.request.tag & GRAYSCALE_TAG != 0 { grayscale(img) } else { img },
-                TextureOptions::LINEAR,
-            );
-            self.print_pages.insert(page, (r.request.tag, tex));
-        } else if r.request.tag & GRID_TAG != 0 {
-            let tex = ctx.load_texture(format!("grid-{:?}-{page}", self.id), img, TextureOptions::LINEAR);
-            self.grid_pages.insert(page, (r.width, tex));
-        } else if r.request.tag & THUMB_TAG != 0 {
-            let tex = ctx.load_texture(format!("thumb-{:?}-{page}", self.id), img, TextureOptions::LINEAR);
-            self.thumbs.insert(page, PageTex { tag: r.request.tag, tex });
+        } else if request.tag & PRINT_TAG != 0 {
+            let tex = texture(format!("print-{:?}-{page}", self.id), request.tag & GRAYSCALE_TAG != 0);
+            self.print_pages.insert(page, (request.tag, tex));
+        } else if request.tag & GRID_TAG != 0 {
+            let tex = texture(format!("grid-{:?}-{page}", self.id), false);
+            self.grid_pages.insert(page, (width, tex));
+        } else if request.tag & THUMB_TAG != 0 {
+            let tex = texture(format!("thumb-{:?}-{page}", self.id), false);
+            self.thumbs.insert(page, PageTex { tag: request.tag, tex });
             self.stale_thumbs.remove(&page);
         } else {
-            let tex = ctx.load_texture(format!("page-{:?}-{page}", self.id), img, TextureOptions::LINEAR);
-            self.pages.insert(page, PageTex { tag: r.request.tag, tex });
+            let tex = texture(format!("page-{:?}-{page}", self.id), false);
+            self.pages.insert(page, PageTex { tag: request.tag, tex });
             self.signature_drag.page_received(page);
             self.move_background.page_received(page);
             if !self.page_out_of_date(page) {
@@ -785,7 +799,7 @@ impl DocView {
                 self.forms.unbaked.retain(|(_, p)| *p != page);
             }
         }
-        bytes
+        uploaded
     }
 
     /// Check real dimensions before conversion, including stale textures kept during edits.
@@ -894,23 +908,6 @@ fn receive_batch(pool: &RenderPool, mut receive: impl FnMut(pidf_render::Rendere
         if started.elapsed() >= std::time::Duration::from_millis(4) {
             break;
         }
-    }
-}
-
-/// A copy of a render result, for a second view of the document that asked for the same request
-/// (split view). Not `Clone` on purpose: page rasters are large, and this is the one place they
-/// are copied.
-fn copy_result(r: &pidf_render::RenderedPage) -> pidf_render::RenderedPage {
-    pidf_render::RenderedPage {
-        request: r.request,
-        width: r.width,
-        height: r.height,
-        rgba: r.rgba.clone(),
-        error: r.error.clone(),
-        text: r.text.clone(),
-        glyphs: r.glyphs.clone(),
-        warnings: r.warnings.clone(),
-        millis: r.millis,
     }
 }
 

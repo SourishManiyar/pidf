@@ -3776,3 +3776,52 @@ fn the_pages_in_a_band_are_found_by_their_rows() {
         assert_eq!(zoom::visible_page_range(&rows, f32::NAN, 10.0), 0..rows.len());
     }
 }
+
+/// Split view: a raster two views of a document ask for is uploaded once, and both show that
+/// texture; a view that refuses a raster (its tile budget is full and the tile is off its screen)
+/// leaves the pixels to the next view, which takes them.
+#[test]
+fn split_view_uploads_a_shared_raster_once_and_a_refusing_view_leaves_it_to_the_next() {
+    let ctx = egui::Context::default();
+    let textures = || ctx.tex_manager().read().num_allocated();
+    let raster = |request: RenderRequest| pidf_render::RenderedPage {
+        request,
+        width: 4,
+        height: 2,
+        rgba: pidf_render::Pixels::from(vec![0xff00_00ff_u32; 8]),
+        error: None,
+        text: None,
+        glyphs: None,
+        warnings: Vec::new(),
+        millis: 0,
+    };
+    let page = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: scale_tag(1.0), preview: false };
+    let mut views = vec![view(2, PageLayout::Single, true), view(2, PageLayout::Single, true)];
+    for v in &mut views {
+        v.last_queue = vec![page];
+        v.frame_visible.insert(0);
+    }
+    let before = textures();
+    assert_eq!(DocView::receive_in_views(&ctx, &mut views, &[0, 1], raster(page)), 32, "one upload of 4 × 2 pixels");
+    assert_eq!(textures(), before + 1, "one texture");
+    let ids: Vec<_> = views.iter().map(|v| v.pages.get(&0).map(|p| p.tex.id())).collect();
+    assert!(ids[0].is_some() && ids[0] == ids[1], "both views show it: {ids:?}");
+
+    // A tile of page 2, off the first view's screen and on the second's. The first view's tiles
+    // already fill its budget (one texture held under many keys), so it refuses the tile.
+    let tile = RenderRequest { page: 1, tile: Some(pidf_render::Tile { x: 0, y: 0, w: 4, h: 2 }), ..page };
+    let held = ctx.load_texture("held", egui::ColorImage::filled([1024, 1024], Color32::WHITE), TextureOptions::LINEAR);
+    for k in 0..(TILE_BYTES / texture_bytes(&held)) as u32 {
+        views[0].tiles.insert((1, page.tag, 1000 + k, 0), held.clone());
+    }
+    views[1].frame_visible.insert(1);
+    for v in &mut views {
+        v.last_queue = vec![tile];
+    }
+    let before = textures();
+    assert_eq!(DocView::receive_in_views(&ctx, &mut views, &[0, 1], raster(tile)), 32, "the second view uploads it");
+    assert_eq!(textures(), before + 1);
+    let key = (1, page.tag, 0, 0);
+    assert!(!views[0].tiles.contains_key(&key), "refused by the first view");
+    assert!(views[1].tiles.contains_key(&key), "taken by the second");
+}
