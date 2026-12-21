@@ -7,6 +7,11 @@ use super::{Arc, BTreeMap, CosError, Dict, Document, HashSet, ObjRef, Object};
 /// tree, say, doesn't have a whole document read to open it.
 const MAX_ENCRYPT_MEMBERS: usize = 64;
 
+std::thread_local! {
+    /// Documents opened on this thread ([`Document::opens_on_this_thread`]).
+    static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Document {
     /// A new document with an empty page tree (for split / extract / combine). It has no
     /// original bytes, so saving always writes a full file.
@@ -105,7 +110,16 @@ impl Document {
         Self::open_as(data, credentials, self.stream_limit)
     }
 
+    /// How many documents have been opened (parsed from bytes) on this thread, for tests and
+    /// diagnostics: a copy or a view of an open document ([`Self::with_stream_limit`]) is not
+    /// one.
+    pub fn opens_on_this_thread() -> u64 {
+        OPENS.try_with(std::cell::Cell::get).unwrap_or(0)
+    }
+
     fn open_as(data: Arc<Vec<u8>>, credentials: Credentials<'_>, stream_limit: usize) -> Result<Self, CosError> {
+        // Not counted on a thread that is exiting: the count is only ever read on a live one.
+        let _ = OPENS.try_with(|n| n.set(n.get().saturating_add(1)));
         // Viewers accept files whose header is missing or damaged as long as the body looks
         // like PDF; so do we (a note goes to the repair log).
         let header = find(&data, b"%PDF-", 0, 1024);

@@ -864,6 +864,19 @@ pub(crate) fn display_bytes(
     signatures: &mut [SignatureInfo],
     captions: &StatusCaptions,
 ) -> Arc<Vec<u8>> {
+    display_bytes_then(editor, bytes, signatures, captions, || {})
+}
+
+/// [`display_bytes`], calling `before_copy` once a copy is to be written, before it is: a caller
+/// holding something only the working file's bytes can use (the renderer's parse of them, on
+/// open) lets go of it there, so it isn't held while the copy is made.
+pub(crate) fn display_bytes_then(
+    editor: Option<&mut Editor>,
+    bytes: &Arc<Vec<u8>>,
+    signatures: &mut [SignatureInfo],
+    captions: &StatusCaptions,
+    before_copy: impl FnOnce(),
+) -> Arc<Vec<u8>> {
     for sig in signatures.iter_mut() {
         sig.verdict_shown = false;
     }
@@ -873,6 +886,7 @@ pub(crate) fn display_bytes(
     if let Some(mut display) = fields.or(comments) {
         // Written whether or not a signature changed: the copy exists for the comments and fields.
         let _ = pidf_sign::show_status_layers(&mut display, signatures, captions);
+        before_copy();
         return write_display_copy(e, bytes, &display, signatures);
     }
     // No comment or field needed an appearance, so there is no copy yet: build one only when a
@@ -884,6 +898,7 @@ pub(crate) fn display_bytes(
     if !pidf_sign::show_status_layers(&mut display, signatures, captions) {
         return bytes.clone();
     }
+    before_copy();
     write_display_copy(e, bytes, &display, signatures)
 }
 

@@ -44,10 +44,10 @@ const EXPECTED: &[(&str, &str)] = &[
 ];
 
 /// One document to compare, and the password it opens with.
-struct Fixture {
-    name: String,
-    bytes: Vec<u8>,
-    password: Option<&'static str>,
+pub(super) struct Fixture {
+    pub(super) name: String,
+    pub(super) bytes: Vec<u8>,
+    pub(super) password: Option<&'static str>,
 }
 
 fn fixture(name: impl Into<String>, bytes: Vec<u8>) -> Fixture {
@@ -162,7 +162,7 @@ fn inspection_shows_what_the_compatibility_reader_showed() {
 /// Every fixture: synthetic damage to a document that has every kind of structure, the
 /// inspector tests' hand-written files (none has a cross-reference table, so every reader
 /// rebuilds one), files repaired in the past, and the repository's own PDFs that need repair.
-fn fixtures() -> Vec<Fixture> {
+pub(super) fn fixtures() -> Vec<Fixture> {
     let mut out = damaged_variants(&rich());
     out.push(encrypted_damaged());
     for (name, bytes) in [

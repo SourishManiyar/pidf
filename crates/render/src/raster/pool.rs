@@ -1,7 +1,7 @@
 use super::{
-    Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, Pdf, Pixels, RenderCache, RenderConfig,
-    RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender, WorkQueue, catch_unwind, finish,
-    panic_message, parse, render_page, take_warnings, warning_settings,
+    Arc, AssertUnwindSafe, AtomicRenderStats, InterpreterSettings, JoinHandle, Mutex, Ordering, PageRenderer, ParsedPdf, Pdf, Pixels, RenderCache,
+    RenderConfig, RenderRequest, RenderStats, RenderedPage, RequestFailureKey, RequestKind, ResultReceiver, Stopwatch, SyncSender, WorkQueue,
+    catch_unwind, finish, panic_message, parse, render_page, take_warnings, warning_settings,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::{AtomicBool, Receiver, sync_channel};
@@ -276,12 +276,26 @@ pub struct RenderPool {
 
 impl RenderPool {
     pub fn new(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig) -> Self {
-        Self::with_mode(bytes, threads, config, false)
+        Self::with_mode(bytes, threads, config, false, None)
     }
 
-    fn with_mode(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, inline: bool) -> Self {
+    /// [`Self::new`], starting from `parsed` when it is of these bytes with this configuration's
+    /// password (see [`ParsedPdf`]): its workers then share that parse, and none parses the
+    /// document again. Otherwise `parsed` is dropped and the pool parses as [`Self::new`] does.
+    pub fn with_parsed(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, parsed: Option<ParsedPdf>) -> Self {
+        Self::with_mode(bytes, threads, config, false, parsed)
+    }
+
+    fn with_mode(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, inline: bool, parsed: Option<ParsedPdf>) -> Self {
         let threads = if inline || cfg!(target_arch = "wasm32") { 0 } else { threads.max(1) };
         let shared = Arc::new(Shared::default());
+        // The shared parse, ready before any worker asks for it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if threads > 0
+            && let Some(pdf) = parsed.as_ref().and_then(|p| p.of(&bytes, config.password.as_deref()))
+        {
+            *lock(&shared.parser.state) = ParserState::Ready(Some(pdf));
+        }
         let results_tx = shared.queue.clone();
         let results = ResultReceiver(shared.queue.clone());
         let mut pool = Self {
@@ -301,7 +315,7 @@ impl RenderPool {
             pool.spawn_worker();
         }
         if lock(&pool._workers).is_empty() {
-            pool.inline = Some(std::cell::RefCell::new(PageRenderer::new(bytes, config)));
+            pool.inline = Some(std::cell::RefCell::new(PageRenderer::with_parsed(bytes, config, parsed.as_ref())));
         }
         pool
     }
@@ -337,7 +351,7 @@ impl RenderPool {
 
     /// A pool without worker threads: renders inside `try_recv` (the web path; also used in tests).
     pub fn new_inline(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
-        Self::with_mode(bytes, 0, config, true)
+        Self::with_mode(bytes, 0, config, true, None)
     }
 
     /// A pool of one thread, without replacements, that renders the same document with the same

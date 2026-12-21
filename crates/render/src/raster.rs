@@ -669,6 +669,49 @@ fn forget_doc_cache(renderer: u64) {
     });
 }
 
+/// The renderer's parse of a document, made while inspecting it ([`crate::inspect_for_rendering`]),
+/// to hand to the render pool that shows the same bytes ([`RenderPool::with_parsed`]): the pool
+/// then has nothing to parse. It remembers which bytes it is of, and the password, and is used
+/// only for those.
+#[derive(Clone)]
+pub struct ParsedPdf {
+    pdf: Arc<Pdf>,
+    bytes: Arc<Vec<u8>>,
+    password: Option<Arc<str>>,
+}
+
+impl ParsedPdf {
+    pub(crate) fn new(pdf: Pdf, bytes: Arc<Vec<u8>>, password: Option<&str>) -> Self {
+        Self { pdf: Arc::new(pdf), bytes, password: password.map(Arc::from) }
+    }
+
+    /// The parse, when it is of `bytes` (the same allocation, not equal bytes) opened with
+    /// `password`; `None` otherwise, and the caller parses.
+    pub(crate) fn of(&self, bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Option<Arc<Pdf>> {
+        (Arc::ptr_eq(&self.bytes, bytes) && self.password.as_deref() == password).then(|| self.pdf.clone())
+    }
+}
+
+std::thread_local! {
+    /// Documents parsed on this thread ([`parses_on_this_thread`]).
+    static PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the renderer has parsed a document on this thread: inspection,
+/// [`PageRenderer`]s and inline render pools. A pool's worker threads count theirs in its
+/// [`RenderStats::parser_builds`]. For tests and diagnostics.
+pub fn parses_on_this_thread() -> u64 {
+    PARSES.try_with(std::cell::Cell::get).unwrap_or(0)
+}
+
+/// Parse `bytes` (every parse of the renderer goes through here, to be counted). May panic in
+/// the parser: callers catch it.
+pub(crate) fn parse_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, hayro::hayro_syntax::LoadPdfError> {
+    // Not counted on a thread that is exiting: the count is only ever read on a live one.
+    let _ = PARSES.try_with(|n| n.set(n.get().saturating_add(1)));
+    Pdf::new_with_password(bytes.clone(), password.unwrap_or(""))
+}
+
 /// A single-threaded renderer over one parsed document (used by the CLI and tests). Every page
 /// is read through one cache for the document (see [`with_doc_cache`]), so a pass over all the
 /// pages (export, print, OCR, word count, find URLs, compare) parses each font once.
@@ -690,10 +733,19 @@ impl Drop for PageRenderer {
 
 impl PageRenderer {
     pub fn new(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
-        let pdf = parse(&bytes, config.password.as_deref()).map(Arc::new);
+        Self::with_parsed(bytes, config, None)
+    }
+
+    /// [`Self::new`], using `parsed` when it is of these bytes with this password, so nothing
+    /// is parsed again.
+    pub fn with_parsed(bytes: Arc<Vec<u8>>, config: RenderConfig, parsed: Option<&ParsedPdf>) -> Self {
+        let (pdf, parser_builds) = match parsed.and_then(|p| p.of(&bytes, config.password.as_deref())) {
+            Some(pdf) => (Some(pdf), 0),
+            None => (parse(&bytes, config.password.as_deref()).map(Arc::new), 1),
+        };
         let settings = config.settings();
         let id = NEXT_RENDERER.fetch_add(1, Ordering::Relaxed);
-        Self { bytes, config, pdf, id, settings, stats: RenderStats { parser_builds: 1, ..RenderStats::default() } }
+        Self { bytes, config, pdf, id, settings, stats: RenderStats { parser_builds, ..RenderStats::default() } }
     }
 
     pub fn page_count(&self) -> usize {
@@ -778,7 +830,7 @@ impl PageRenderer {
 }
 
 fn parse(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Option<Pdf> {
-    catch_unwind(AssertUnwindSafe(|| Pdf::new_with_password(bytes.clone(), password.unwrap_or("")).ok())).ok().flatten()
+    catch_unwind(AssertUnwindSafe(|| parse_pdf(bytes, password).ok())).ok().flatten()
 }
 
 pub(crate) fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {

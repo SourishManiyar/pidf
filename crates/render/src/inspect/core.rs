@@ -5,6 +5,7 @@ use super::{
     Arc, AssertUnwindSafe, DecryptionError, Dictionary, DocInfo, HashMap, HashSet, LazyStructure, LoadPdfError, Object, ObjectId, OnceCell,
     OpenError, Pdf, Structure, as_bool, as_reference, catch_unwind,
 };
+use crate::ParsedPdf;
 
 /// Check that `bytes` still open as the same document: the parser reads them and the page
 /// count matches. Content-only edits skip the full [`inspect`] (seconds on very large files)
@@ -23,7 +24,7 @@ pub fn check_pages(bytes: Arc<Vec<u8>>, password: Option<&str>, expected: usize)
 /// The renderer's parse of `bytes`, or why it can't open them. Never panics: a parser crash is
 /// reported.
 pub(super) fn renderer_parse(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, OpenError> {
-    catch_unwind(AssertUnwindSafe(|| Pdf::new_with_password(bytes.clone(), password.unwrap_or(""))))
+    catch_unwind(AssertUnwindSafe(|| crate::raster::parse_pdf(bytes, password)))
         .map_err(|p| OpenError::Invalid(format!("the parser crashed: {}", crate::raster::panic_message(&p))))?
         .map_err(|e| match e {
             LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
@@ -86,6 +87,44 @@ pub fn inspect_with_cos(bytes: Arc<Vec<u8>>, cos: Option<&pidf_cos::Document>, p
     drop(pdf);
     inspect_structure(&mut info, |tmp| read_structure(tmp, cos, &bytes, password));
     finish(info, unlinked)
+}
+
+/// [`inspect_with_cos`] for a document about to be shown: also the renderer's parse of `bytes`,
+/// to hand to the render pool that shows them ([`crate::RenderPool::with_parsed`]), so they are
+/// parsed once for inspection and display together.
+///
+/// The parse is not held while the structure is read, unless it is sure to be handed on. With
+/// `cos` (the editor's document) the structure is read first, then the renderer parses; a page
+/// tree that disagrees with the renderer's is read again against its pages. Without `cos` there
+/// is no editor, so nothing is drawn into a display copy and these very bytes are shown: the
+/// parse comes first, as in [`inspect`], and is kept.
+pub fn inspect_for_rendering(
+    bytes: Arc<Vec<u8>>,
+    cos: Option<&pidf_cos::Document>,
+    password: Option<&str>,
+) -> Result<(DocInfo, ParsedPdf), OpenError> {
+    let mut structure = DocInfo::default();
+    if cos.is_some() {
+        // With no pages yet, the structure labels one placeholder for each page it reads.
+        inspect_structure(&mut structure, |tmp| read_structure(tmp, cos, &bytes, password));
+    }
+    let pdf = renderer_parse(&bytes, password)?;
+    let (mut info, unlinked) = renderer_pages(&pdf, bytes.len())?;
+    if cos.is_some() && structure.pages.len() == info.pages.len() {
+        for (page, read) in info.pages.iter_mut().zip(&mut structure.pages) {
+            page.label = std::mem::take(&mut read.label);
+        }
+        structure.pages = std::mem::take(&mut info.pages);
+        structure.file_size = info.file_size;
+        structure.pdf_version = std::mem::take(&mut info.pdf_version);
+        info = structure;
+    } else {
+        // Without `cos`, or when the two page trees disagree (a damaged file): read against the
+        // renderer's pages, as `inspect` does.
+        inspect_structure(&mut info, |tmp| read_structure(tmp, cos, &bytes, password));
+    }
+    let info = finish(info, unlinked)?;
+    Ok((info, ParsedPdf::new(pdf, bytes, password)))
 }
 
 /// `info` as inspection returns it: an error when the renderer found no pages, and the note on a
@@ -607,5 +646,63 @@ mod unlinked_update_tests {
         assert_eq!(linked.pages.len(), 3);
         assert!(linked.warnings.is_empty(), "{:?}", linked.warnings);
         assert!(!pidf_cos::Document::open(bytes).expect("cos opens it").rebuilt_unlinked_update());
+    }
+}
+
+#[cfg(test)]
+mod for_rendering_tests {
+    use super::super::tests::ATTACHMENTS;
+    use super::*;
+    use crate::{RenderConfig, RenderPool, RenderRequest};
+
+    /// Inspecting for display shows what `inspect` shows, through an open document or without
+    /// one, for every damaged file of the differential test: among them one whose page trees
+    /// disagree (read again against the renderer's pages) and one whose catalog can't be read.
+    #[test]
+    fn inspecting_for_rendering_shows_what_inspect_shows() {
+        for f in super::super::differential_tests::fixtures() {
+            let bytes = Arc::new(f.bytes);
+            let expected = format!("{:?}", inspect(bytes.clone(), f.password).expect("inspects"));
+            let cos = pidf_cos::Document::open_with_password(bytes.clone(), f.password).ok();
+            for cos in [cos.as_ref(), None] {
+                let (info, _) = inspect_for_rendering(bytes.clone(), cos, f.password).expect("inspects");
+                assert_eq!(format!("{info:?}"), expected, "{}, through an open document: {}", f.name, cos.is_some());
+            }
+        }
+    }
+
+    /// The renderer's parse made while inspecting is the render pool's when the pool shows the
+    /// same bytes with the same password, and only then.
+    #[test]
+    fn the_inspection_parse_starts_a_pool_of_the_same_bytes() {
+        let bytes = Arc::new(ATTACHMENTS.to_vec());
+        let cos = pidf_cos::Document::open(bytes.clone()).expect("opens");
+        let (_, parsed) = inspect_for_rendering(bytes.clone(), Some(&cos), None).expect("inspects");
+        let render = |pool: &RenderPool| {
+            pool.set_queue(vec![RenderRequest { page: 0, scale: 1.0, ..Default::default() }]);
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(page) = pool.try_recv() {
+                    assert!(page.error.is_none(), "{:?}", page.error);
+                    return page.rgba;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(30), "the page never rendered");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let handed = RenderPool::with_parsed(bytes.clone(), 2, RenderConfig::default(), Some(parsed.clone()));
+        let pixels = render(&handed);
+        assert_eq!(handed.stats().parser_builds, 0, "the pool parses nothing");
+        // Equal bytes in another allocation, or another password, are not what was parsed.
+        let other_bytes = RenderPool::with_parsed(Arc::new(ATTACHMENTS.to_vec()), 2, RenderConfig::default(), Some(parsed.clone()));
+        assert_eq!(render(&other_bytes), pixels);
+        assert_eq!(other_bytes.stats().parser_builds, 1);
+        let config = RenderConfig { password: Some(Arc::from("other")), ..RenderConfig::default() };
+        let other_password = RenderPool::with_parsed(bytes.clone(), 2, config, Some(parsed.clone()));
+        assert_eq!(render(&other_password), pixels);
+        assert_eq!(other_password.stats().parser_builds, 1);
+        let inline = crate::PageRenderer::with_parsed(bytes.clone(), RenderConfig::default(), Some(&parsed));
+        assert_eq!(inline.stats().parser_builds, 0);
+        assert_eq!(render(&RenderPool::new(bytes, 2, RenderConfig::default())), pixels, "a pool that parses draws the same");
     }
 }
