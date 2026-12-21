@@ -36,7 +36,8 @@ them as "hayro patch (N)". Moved verbatim from `vendor/README.md` on 2026-12-21.
 (32) `ColorReplacement::{invert_lightness, hide_paints}`: the documents' dark mode turns paints' OKLab lightness over between the text and background colours, keeping hue and chroma (pulled into gamut by giving up chroma), and a pass with solid paints hidden (not drawn) leaves only what keeps its colours, which PiDF uses to spare pictures from the dark mode's gamma;
 (33) `render_into_reporting` and `RenderReport::kept_paints`: a render says whether it drew anything a `hide_paints` pass would draw too (a picture, a shading, a pattern, a stencil, a comment, a paint the mapping leaves alone), erring towards yes, so PiDF skips that pass on a page of text and line art, where it would draw nothing (it cost a second full render and a page-sized buffer);
 (34) `RenderCache::interpreter_cache`: the interpreter cache inside a render cache, so text extraction reads a document's fonts through the cache its renders use instead of parsing them for every page; `RenderCache::outline_count`: how many glyph outlines it holds (no budget of their own), for the same cap;
-(35) `RenderCache::with_decoded_images`: a render cache whose decoded images are shared with other threads' render caches (hayro-interpret patch 108); its fonts and glyph outlines stay its own
+(35) `RenderCache::with_decoded_images`: a render cache whose decoded images are shared with other threads' render caches (hayro-interpret patch 108); its fonts and glyph outlines stay its own;
+(36) `Renderer::draw_image` reads an image without alpha where the decoded image keeps it (`Cow`, through `resize_image_data` and `area_resize`), so the pixels hayro-interpret patch (109) shares with the decoded-image cache aren't copied for each draw; only what the draw makes (RGBA with alpha, a resized copy) is owned
 
 ## Tests
 
@@ -68,7 +69,8 @@ them as "hayro patch (N)". Moved verbatim from `vendor/README.md` on 2026-12-21.
 (32) `color_replacement_tests::{dark_mode_turns_black_and_white_over, dark_mode_keeps_hue, dark_mode_is_total, hidden_paints_are_transparent_and_gates_still_apply}`, `raster::tests::dark_mode_turns_ink_over_keeps_hues_and_leaves_pictures`;
 (33) `raster::tests::{a_page_reported_without_kept_paints_has_an_empty_picture_pass, dark_mode_skips_the_picture_pass_when_it_cannot_change_the_result}`;
 (34) `raster::tests::shared_render_cache::{a_pass_over_a_document_parses_its_shared_font_and_decodes_its_shared_image_once, a_cache_kept_for_a_document_starts_afresh_once_it_holds_too_many_fonts}`;
-(35) `raster::tests::shared_render_cache::two_workers_rendering_tiles_of_one_scan_decode_it_once`
+(35) `raster::tests::shared_render_cache::two_workers_rendering_tiles_of_one_scan_decode_it_once`;
+(36) `raster::tests::a_cached_decoded_image_is_shared_not_copied`, and every raster test drawing an image, unchanged (pidf-render); `area_shrink_tests` (run in the vendored crate)
 
 ## Notes
 

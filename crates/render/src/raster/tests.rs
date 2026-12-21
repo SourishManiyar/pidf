@@ -9603,6 +9603,103 @@ fn decoded_images_under_a_transfer_function_are_not_shared() {
     assert_eq!(rgb_at(&out.rgba, w, 100, 35), [255, 0, 0]);
 }
 
+/// The colour and alpha of every raster image `pdf`'s first page draws, as the interpreter hands
+/// them to the device, kept alive together.
+fn raster_images_handed(pdf: Vec<u8>) -> Vec<(hayro::hayro_interpret::ImageData, Option<hayro::hayro_interpret::LumaData>)> {
+    use hayro::hayro_interpret::font::Glyph;
+    use hayro::hayro_interpret::hayro_syntax::Pdf;
+    use hayro::hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, ImageData, InterpreterCache, LumaData, Paint, PathDrawMode, SoftMask,
+        TransformExt, interpret_page,
+    };
+    use kurbo::{Affine, BezPath, Rect};
+
+    #[derive(Default)]
+    struct Handed(Vec<(ImageData, Option<LumaData>)>);
+    impl<'a> Device<'a> for Handed {
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+        fn draw_glyph(&mut self, _: &Glyph<'a>, _: Affine, _: Affine, _: &Paint<'a>, _: &GlyphDrawMode) {}
+        fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
+            if let Image::Raster(r) = image {
+                r.with_rgba(|data, alpha| self.0.push((data, alpha)), None);
+            }
+        }
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+    let parsed = Pdf::new(Arc::new(pdf)).expect("parses");
+    let page = &parsed.pages()[0];
+    let cache = InterpreterCache::new();
+    let initial = page.initial_transform(true).to_kurbo();
+    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, 130.0, 70.0), &cache, page.xref(), InterpreterSettings::default());
+    let mut device = Handed::default();
+    interpret_page(page, &mut ctx, &mut device);
+    device.0
+}
+
+fn pixels_of(image: &hayro::hayro_interpret::ImageData) -> &[u8] {
+    match image {
+        hayro::hayro_interpret::ImageData::Rgb(rgb) => &rgb.data,
+        hayro::hayro_interpret::ImageData::Luma(luma) => &luma.data,
+    }
+}
+
+/// A decoded image drawn again comes from the cache as the same pixels, not a copy of them
+/// (vendored hayro-interpret patch 109): two draws of one image, both still held, hand the device
+/// one buffer, and so do two draws of its soft mask.
+#[test]
+fn a_cached_decoded_image_is_shared_not_copied() {
+    let pdf = image_cache_pdf(
+        "q 20 0 0 20 10 10 cm /A Do Q q 20 0 0 20 60 10 cm /A Do Q",
+        "<< /XObject << /A 5 0 R >> >>",
+        &[
+            (
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Length 6 >>",
+                b"\xff\x00\x00\x00\x00\xff",
+            ),
+            ("<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 2 >>", b"\x80\xff"),
+        ],
+    );
+    let handed = raster_images_handed(pdf);
+    let [(first, first_alpha), (second, second_alpha)] = &handed[..] else { panic!("the image is drawn twice, not {} times", handed.len()) };
+    assert_eq!(pixels_of(first), [255, 0, 0, 0, 0, 255]);
+    assert_eq!(pixels_of(first).as_ptr(), pixels_of(second).as_ptr(), "the second draw shares the first one's pixels");
+    let (Some(first_alpha), Some(second_alpha)) = (first_alpha, second_alpha) else { panic!("both draws have their soft mask") };
+    assert_eq!(&first_alpha.data[..], [128, 255]);
+    assert_eq!(first_alpha.data.as_ptr(), second_alpha.data.as_ptr(), "and its mask's");
+}
+
+/// An image premultiplied with a `/Matte` colour (ISO 32000-2 §11.6.5.3) is handed over with the
+/// matte taken out, before its pixels are shared (vendored hayro-interpret patch 109): a sample
+/// at half coverage over a black matte comes back at twice its value, one fully covered as it is.
+#[test]
+fn a_matted_image_is_unpremultiplied_before_it_is_shared() {
+    let pdf = image_cache_pdf(
+        "q 20 0 0 20 10 10 cm /A Do Q q 20 0 0 20 60 10 cm /A Do Q",
+        "<< /XObject << /A 5 0 R >> >>",
+        &[
+            (
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Length 6 >>",
+                b"\x40\x40\x40\xc8\x64\x00",
+            ),
+            (
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Matte [0 0 0] /Length 2 >>",
+                b"\x80\xff",
+            ),
+        ],
+    );
+    let handed = raster_images_handed(pdf);
+    assert_eq!(handed.len(), 2);
+    for (image, alpha) in &handed {
+        assert_eq!(pixels_of(image), [127, 127, 127, 200, 100, 0], "64 at 128/255 coverage is 127 unpremultiplied");
+        assert_eq!(alpha.as_ref().map(|a| &a.data[..]), Some(&[128_u8, 255][..]));
+    }
+}
+
 /// A 4x4 one-component 8-bit JPX codestream with one decomposition level and an empty packet
 /// per resolution (every sample 128), so a size hint of 2x2 decodes it at its reduced level.
 fn jpx_one_level_codestream() -> Vec<u8> {
@@ -9905,7 +10002,7 @@ fn soft_masks_handed_keyed(width: u32, height: u32, mask: &[u8], sizes: &[(u32, 
             let [a, b, c, d, ..] = transform.as_coeffs();
             let target = ((a.hypot(b) * f64::from(image.width())).ceil() as u32, (c.hypot(d) * f64::from(image.height())).ceil() as u32);
             if let Image::Raster(r) = image {
-                r.with_rgba(|_, alpha| self.0.extend(alpha.map(|a| (a.width, a.height, a.data))), Some(target));
+                r.with_rgba(|_, alpha| self.0.extend(alpha.map(|a| (a.width, a.height, a.data.to_vec()))), Some(target));
             }
         }
         fn pop_clip_path(&mut self) {}

@@ -876,8 +876,8 @@ fn shrink_luma(luma: LumaData, to: (u32, u32)) -> Option<LumaData> {
             }
         }
     }
-    let data = sums.iter().zip(&counts).map(|(&sum, &count)| if count == 0 { 0 } else { (sum / u64::from(count)) as u8 }).collect();
-    Some(LumaData { data, width: to.0, height: to.1, ..luma })
+    let data: Vec<u8> = sums.iter().zip(&counts).map(|(&sum, &count)| if count == 0 { 0 } else { (sum / u64::from(count)) as u8 }).collect();
+    Some(LumaData { data: data.into(), width: to.0, height: to.1, ..luma })
 }
 
 /// PiDF patch (82): `luma` averaged down to `to`, but never to more samples than it has on a
@@ -1098,7 +1098,7 @@ fn decode_mask(
 
     Some(DecodedMask {
         luma: LumaData {
-            data,
+            data: data.into(),
             width: ctx.width,
             height,
             interpolate: obj.interpolate,
@@ -1148,25 +1148,13 @@ fn decode_raster(
         }
 
         if ctx.color_space.is_device_gray() {
-            Some(ImageData::Luma(LumaData {
-                data: core::mem::take(&mut ctx.decoded.data).into_owned(),
-                width: ctx.width,
-                height,
-                interpolate: obj.interpolate,
-                scale_factors: ctx.scale_factors,
-            }))
+            Some(Pixels::Luma(core::mem::take(&mut ctx.decoded.data).into_owned()))
         } else {
             let mut output_buf = vec![0; ctx.width as usize * height as usize * 3];
             ctx.color_space
                 .convert_u8(&ctx.decoded.data, &mut output_buf)?;
 
-            Some(ImageData::Rgb(RgbData {
-                data: output_buf,
-                width: ctx.width,
-                height,
-                interpolate: obj.interpolate,
-                scale_factors: ctx.scale_factors,
-            }))
+            Some(Pixels::Rgb(output_buf))
         }
     } else {
         let components = get_components(
@@ -1178,17 +1166,15 @@ fn decode_raster(
         )?;
 
         // PiDF patch (28): an image with few possible pixel values converts each of them once.
-        let mut rgb_data = if let Some(rgb) = rgb_via_lookup(
+        let mut rgb_data = if let Some((rgb, rows)) = rgb_via_lookup(
             &components,
             ctx.width,
             height,
-            ctx.scale_factors,
             &ctx.color_space,
             ctx.bits_per_component,
             &ctx.decode_arr,
-            obj.interpolate,
         ) {
-            height = rgb.height;
+            height = rows;
             Some(rgb)
         } else {
             let mut f32_data = apply_decode_array(
@@ -1200,14 +1186,7 @@ fn decode_raster(
 
             fix_image_length(&mut f32_data, ctx.width, &mut height, 0.0, &ctx.color_space)?;
 
-            get_rgb_data(
-                &f32_data,
-                ctx.width,
-                height,
-                ctx.scale_factors,
-                &ctx.color_space,
-                obj.interpolate,
-            )
+            get_rgb_data(&f32_data, ctx.width, height, &ctx.color_space)
         };
 
         if let Some(transfer_function) = &obj.transfer_function
@@ -1223,12 +1202,12 @@ fn decode_raster(
 
             match transfer_function {
                 ActiveTransferFunction::Single(s) => {
-                    for data in &mut rgb_data.data {
+                    for data in rgb_data.iter_mut() {
                         *data = apply_single(*data, s);
                     }
                 }
                 ActiveTransferFunction::Four(f) => {
-                    for data in rgb_data.data.chunks_exact_mut(3) {
+                    for data in rgb_data.chunks_exact_mut(3) {
                         data[0] = apply_single(data[0], &f[0]);
                         data[1] = apply_single(data[1], &f[1]);
                         data[2] = apply_single(data[2], &f[2]);
@@ -1237,10 +1216,14 @@ fn decode_raster(
             }
         }
 
-        rgb_data.map(ImageData::Rgb)
+        rgb_data.map(Pixels::Rgb)
     };
 
-    let mut image = image_data?;
+    // PiDF patch (109): the pixels stay owned (`Pixels`) until the matte is taken out below, and
+    // are shared (`Arc<[u8]>`) only once they are final.
+    let mut pixels = image_data?;
+    // The image's own rows: `resolve_alpha` below may change `height` for the mask's.
+    let image_height = height;
 
     // PiDF patch (73): whether the mask, decoded below or kept failed by the decoded-image
     // cache, was left out for the page's allowance or a decoder's limit: only those report
@@ -1261,7 +1244,7 @@ fn decode_raster(
         && alpha.width == ctx.width
         && alpha.height == height
     {
-        unpremultiply(&mut image, &alpha.data, &matte_rgb);
+        unpremultiply(&mut pixels, &alpha.data, &matte_rgb);
 
         Some(alpha)
     } else {
@@ -1270,7 +1253,7 @@ fn decode_raster(
         resolve_alpha(
             obj,
             &mut ctx.decoded,
-            Some(&image),
+            Some(&pixels),
             &ctx.color_space,
             ctx.bits_per_component,
             ctx.width,
@@ -1293,7 +1276,21 @@ fn decode_raster(
         return None;
     }
 
+    let (width, height, interpolate, scale_factors) = (ctx.width, image_height, obj.interpolate, ctx.scale_factors);
+    let image = match pixels {
+        Pixels::Luma(data) => ImageData::Luma(LumaData { data: data.into(), width, height, interpolate, scale_factors }),
+        Pixels::Rgb(data) => ImageData::Rgb(RgbData { data: data.into(), width, height, interpolate, scale_factors }),
+    };
+
     Some(DecodedRaster { image, alpha })
+}
+
+/// PiDF patch (109): a raster image's pixels while `decode_raster` works on them, owned, so the
+/// transfer function and the matte's unpremultiplying change them in place; `ImageData` shares
+/// them once they are final. Gray samples, or RGB triples.
+enum Pixels {
+    Luma(Vec<u8>),
+    Rgb(Vec<u8>),
 }
 
 fn decode_mask_bytes(
@@ -1352,7 +1349,7 @@ fn decode_mask_bytes(
 fn resolve_alpha(
     obj: &ImageXObject<'_>,
     decoded: &mut FilterResult<'_>,
-    image_data: Option<&ImageData>,
+    image_data: Option<&Pixels>,
     color_space: &ColorSpace,
     bits_per_component: u8,
     width: u32,
@@ -1369,7 +1366,7 @@ fn resolve_alpha(
             fix_image_length(&mut data, width, height, 0, &ColorSpace::device_gray())?;
 
             Some(LumaData {
-                data,
+                data: data.into(),
                 width,
                 height: *height,
                 interpolate: obj.interpolate,
@@ -1392,7 +1389,7 @@ fn resolve_alpha(
 
         // TODO: Make this less ugly.
         let raw_data = match image_data {
-            Some(ImageData::Luma(d)) => &d.data,
+            Some(Pixels::Luma(d)) => d,
             _ => decoded.data.as_ref(),
         };
 
@@ -1413,7 +1410,7 @@ fn resolve_alpha(
         fix_image_length(&mut mask_data, width, height, 0, &ColorSpace::device_gray())?;
 
         Some(LumaData {
-            data: mask_data,
+            data: mask_data.into(),
             width,
             height: *height,
             interpolate: obj.interpolate,
@@ -1450,10 +1447,10 @@ fn resolve_matte(
     Some((alpha, matte_rgb))
 }
 
-fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
+fn unpremultiply(image: &mut Pixels, alpha: &[u8], matte_rgb: &[u8]) {
     match image {
-        ImageData::Rgb(rgb) => {
-            for (pixel, &a) in rgb.data.chunks_exact_mut(3).zip(alpha.iter()) {
+        Pixels::Rgb(rgb) => {
+            for (pixel, &a) in rgb.chunks_exact_mut(3).zip(alpha.iter()) {
                 if a == 0 {
                     continue;
                 }
@@ -1464,9 +1461,9 @@ fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
                 }
             }
         }
-        ImageData::Luma(luma) => {
+        Pixels::Luma(luma) => {
             let m = matte_rgb[0] as f32;
-            for (c, &a) in luma.data.iter_mut().zip(alpha.iter()) {
+            for (c, &a) in luma.iter_mut().zip(alpha.iter()) {
                 if a == 0 {
                     continue;
                 }
@@ -1477,14 +1474,8 @@ fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
     }
 }
 
-fn get_rgb_data(
-    decoded: &[f32],
-    width: u32,
-    height: u32,
-    scale_factors: (f32, f32),
-    cs: &ColorSpace,
-    interpolate: bool,
-) -> Option<RgbData> {
+/// PiDF patch (109): the RGB pixels alone, owned (`Pixels`).
+fn get_rgb_data(decoded: &[f32], width: u32, height: u32, cs: &ColorSpace) -> Option<Vec<u8>> {
     // To prevent a panic when calling the `chunks` method.
     if cs.num_components() == 0 {
         return None;
@@ -1493,13 +1484,7 @@ fn get_rgb_data(
     let mut output = vec![0; width as usize * height as usize * 3];
     cs.convert_f32(decoded, &mut output, false);
 
-    Some(RgbData {
-        data: output,
-        width,
-        height,
-        interpolate,
-        scale_factors,
-    })
+    Some(output)
 }
 
 impl CacheKey for ImageXObject<'_> {
@@ -1631,12 +1616,10 @@ fn rgb_via_lookup(
     components: &[u16],
     width: u32,
     height: u32,
-    scale_factors: (f32, f32),
     cs: &ColorSpace,
     bits_per_component: u8,
     decode: &[(f32, f32)],
-    interpolate: bool,
-) -> Option<RgbData> {
+) -> Option<(Vec<u8>, u32)> {
     let n = cs.num_components() as usize;
     let bpc = usize::from(bits_per_component);
     let bits = bpc.checked_mul(n)?;
@@ -1693,13 +1676,8 @@ fn rgb_via_lookup(
         let _ = cs.convert_f32(&tail, data.get_mut(whole * 3..)?, false);
     }
 
-    Some(RgbData {
-        data,
-        width,
-        height,
-        interpolate,
-        scale_factors,
-    })
+    // PiDF patch (109): the pixels, owned (`Pixels`), and the rows they make.
+    Some((data, height))
 }
 
 /// PiDF patch (28): `input`, `n` decoded samples a pixel, converted into `output` (RGB) one

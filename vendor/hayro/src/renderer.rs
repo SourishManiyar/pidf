@@ -11,6 +11,7 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -272,8 +273,8 @@ fn nearest_premultiplied_rgba(
     target: (u32, u32),
 ) -> Option<Vec<u8>> {
     let (samples, channels) = match color {
-        ImageData::Luma(luma) => (luma.data.as_slice(), 1),
-        ImageData::Rgb(rgb) => (rgb.data.as_slice(), 3),
+        ImageData::Luma(luma) => (&*luma.data, 1),
+        ImageData::Rgb(rgb) => (&*rgb.data, 3),
     };
     let mut out = image_buffer(image_byte_len(target.0, target.1, 4, MAX_IMAGE_PIXELS)?)?;
     for ty in 0..target.1 {
@@ -397,8 +398,8 @@ fn area_shrink_premultiplied(
     target: (u32, u32),
 ) -> Option<Vec<u8>> {
     let (samples, channels) = match color {
-        ImageData::Luma(luma) => (luma.data.as_slice(), 1),
-        ImageData::Rgb(rgb) => (rgb.data.as_slice(), 3),
+        ImageData::Luma(luma) => (&*luma.data, 1),
+        ImageData::Rgb(rgb) => (&*rgb.data, 3),
     };
     if samples.len() != source_byte_len(source.0, source.1, channels, MAX_IMAGE_PIXELS)?
         || alpha.len() != source_byte_len(source.0, source.1, 1, MAX_IMAGE_PIXELS)?
@@ -511,20 +512,21 @@ fn area_shrink_rows<const N: usize>(
 }
 
 /// PiDF patch: [`area_shrink`] for an image's pixel format. If it cannot run, the image keeps
-/// its source resolution, as when [`Renderer::resize_image_data`] fails.
+/// its source resolution, as when [`Renderer::resize_image_data`] fails. PiDF patch (36): the
+/// source may be borrowed from a decoded image the cache shares, which is never copied for it.
 fn area_resize(
-    data: Vec<u8>,
+    data: Cow<'_, [u8]>,
     source: (u32, u32),
     target: (u32, u32),
     format: ImagePixelFormat,
-) -> (Vec<u8>, u32, u32) {
+) -> (Cow<'_, [u8]>, u32, u32) {
     let shrunk = match format {
         ImagePixelFormat::Luma => area_shrink::<1>(&data, source, target),
         ImagePixelFormat::Rgb => area_shrink::<3>(&data, source, target),
         ImagePixelFormat::Rgba => area_shrink::<4>(&data, source, target),
     };
     match shrunk {
-        Some(out) => (out, target.0, target.1),
+        Some(out) => (Cow::Owned(out), target.0, target.1),
         None => {
             log::warn!(
                 "Image area shrink failed or exceeded its buffer limit; falling back to source data"
@@ -1131,7 +1133,7 @@ impl Renderer {
             };
             let mut mask_pix = offscreen_pixmap(self.ctx.width(), self.ctx.height(), false);
             let rgb_data = ImageData::Rgb(RgbData {
-                data: dummy_rgb,
+                data: dummy_rgb.into(),
                 width: alpha_data.width,
                 height: alpha_data.height,
                 interpolate: alpha_data.interpolate,
@@ -1155,16 +1157,16 @@ impl Renderer {
         self.ctx.pop_layer();
     }
 
-    fn resize_image_data(
+    fn resize_image_data<'d>(
         &self,
-        data: Vec<u8>,
+        data: Cow<'d, [u8]>,
         src_width: u32,
         src_height: u32,
         new_width: u32,
         new_height: u32,
         pixel_format: ImagePixelFormat,
         interpolate: bool,
-    ) -> (Vec<u8>, u32, u32) {
+    ) -> (Cow<'d, [u8]>, u32, u32) {
         // PiDF patch (#624): `/Interpolate` governs the pre-minification pass too. Using
         // Catmull-Rom here for an image that did not request interpolation blends hard edges
         // before ImageQuality::Low gets a chance to sample it. Keep the pre-resize (and its
@@ -1211,7 +1213,7 @@ impl Renderer {
             ),
         };
         match resized {
-            Ok(out) => (out, new_width, new_height),
+            Ok(out) => (Cow::Owned(out), new_width, new_height),
             Err(original) => {
                 log::warn!(
                     "Image resampling failed or exceeded its buffer limit; falling back to source data"
@@ -1221,11 +1223,11 @@ impl Renderer {
         }
     }
 
-    fn resize_image_data_impl<const N: usize>(
+    fn resize_image_data_impl<'d, const N: usize>(
         &self,
         scaler: &Scaler,
         interpolate: bool,
-        data: Vec<u8>,
+        data: Cow<'d, [u8]>,
         src_width: u32,
         src_height: u32,
         new_width: u32,
@@ -1235,7 +1237,7 @@ impl Renderer {
             ImageSize,
             ImageSize,
         ) -> Result<Arc<Resampling<u8, N>>, PicScaleError>,
-    ) -> Result<Vec<u8>, Vec<u8>> {
+    ) -> Result<Vec<u8>, Cow<'d, [u8]>> {
         // PiDF patch: validate before constructing a plan or allocating its output/scratch.
         // Returning the owned input preserves both its pixels and dimensions on any failure.
         let resized = (|| {
@@ -1374,7 +1376,7 @@ impl Renderer {
                 match on_grid {
                     Some(data) => {
                         alpha_data = Some(LumaData {
-                            data,
+                            data: data.into(),
                             width: source_width,
                             height: source_height,
                             interpolate,
@@ -1492,10 +1494,12 @@ impl Renderer {
         let mut premultiplied = direct.is_some();
         // Preserve the single-channel/RGB fast paths. With alpha, expand directly to RGBA;
         // every source and alpha length was validated before zipping or allocating.
-        let (data, format) = match (direct, image_data, alpha_data) {
-            (Some(rgba), _, _) => (rgba, ImagePixelFormat::Rgba),
-            (None, ImageData::Luma(luma), None) => (luma.data, ImagePixelFormat::Luma),
-            (None, ImageData::Rgb(rgb), None) => (rgb.data, ImagePixelFormat::Rgb),
+        // PiDF patch (36): an image without alpha is read where the decoded image keeps it
+        // (shared with the decoded-image cache), not copied out of it.
+        let (data, format) = match (direct, &image_data, alpha_data) {
+            (Some(rgba), _, _) => (Cow::Owned(rgba), ImagePixelFormat::Rgba),
+            (None, ImageData::Luma(luma), None) => (Cow::Borrowed(&*luma.data), ImagePixelFormat::Luma),
+            (None, ImageData::Rgb(rgb), None) => (Cow::Borrowed(&*rgb.data), ImagePixelFormat::Rgb),
             (None, image, Some(alpha)) => {
                 let Some(len) = source_byte_len(source_width, source_height, 4, MAX_IMAGE_PIXELS)
                 else {
@@ -1512,7 +1516,7 @@ impl Renderer {
                         rgba.extend(
                             luma.data
                                 .iter()
-                                .zip(alpha.data)
+                                .zip(alpha.data.iter().copied())
                                 .flat_map(|(g, a)| [*g, *g, *g, a]),
                         );
                     }
@@ -1522,12 +1526,12 @@ impl Renderer {
                                 .as_chunks::<3>()
                                 .0
                                 .iter()
-                                .zip(alpha.data)
+                                .zip(alpha.data.iter().copied())
                                 .flat_map(|([r, g, b], a)| [*r, *g, *b, a]),
                         );
                     }
                 }
-                (rgba, ImagePixelFormat::Rgba)
+                (Cow::Owned(rgba), ImagePixelFormat::Rgba)
             }
         };
         let (data, mut img_width, mut img_height) = if premultiplied {
@@ -1536,8 +1540,9 @@ impl Renderer {
             let mut data = data;
             if matches!(format, ImagePixelFormat::Rgba) {
                 // Averaging straight colours would bleed the colour of transparent samples into
-                // their neighbours; premultiplied colours count each by its coverage.
-                premultiply_rgba(&mut data);
+                // their neighbours; premultiplied colours count each by its coverage. (RGBA
+                // is always built above, so `to_mut` never copies.)
+                premultiply_rgba(data.to_mut());
                 premultiplied = true;
             }
             area_resize(data, (source_width, source_height), (new_width, new_height), format)
@@ -1565,7 +1570,7 @@ impl Renderer {
             source_height as f64 / img_height as f64,
         );
         let mut rgba_data = if matches!(format, ImagePixelFormat::Rgba) {
-            data
+            data.into_owned()
         } else {
             let Some(len) = image_byte_len(img_width, img_height, 4, MAX_IMAGE_PIXELS) else {
                 return;
@@ -2364,7 +2369,7 @@ impl<'a> Device<'a> for Renderer {
                                 self.ctx.set_fill_rule(Fill::NonZero);
 
                                 let rgb_data = ImageData::Rgb(RgbData {
-                                    data: rgb_bytes,
+                                    data: rgb_bytes.into(),
                                     width: stencil.width,
                                     height: stencil.height,
                                     interpolate: stencil.interpolate,
@@ -2467,7 +2472,7 @@ impl<'a> Device<'a> for Renderer {
                                 let in_type3_glyph = std::mem::replace(&mut self.in_type3_glyph, false);
                                 self.draw_image(
                                     ImageData::Rgb(RgbData {
-                                        data: white,
+                                        data: white.into(),
                                         width: stencil.width,
                                         height: stencil.height,
                                         interpolate: stencil.interpolate,
@@ -3280,8 +3285,8 @@ mod area_shrink_tests {
             let gray = noise(pixels, i as u32 + 11);
             let rgb = noise(pixels * 3, i as u32 + 13);
             let colors = [
-                ImageData::Luma(LumaData { data: gray.clone(), width: w, height: h, interpolate: false, scale_factors: (1.0, 1.0) }),
-                ImageData::Rgb(RgbData { data: rgb.clone(), width: w, height: h, interpolate: false, scale_factors: (1.0, 1.0) }),
+                ImageData::Luma(LumaData { data: gray.clone().into(), width: w, height: h, interpolate: false, scale_factors: (1.0, 1.0) }),
+                ImageData::Rgb(RgbData { data: rgb.clone().into(), width: w, height: h, interpolate: false, scale_factors: (1.0, 1.0) }),
             ];
             for color in &colors {
                 let mut whole: Vec<u8> = match color {
@@ -3301,7 +3306,7 @@ mod area_shrink_tests {
     }
 
     fn mask(data: &[u8], width: u32, height: u32) -> LumaData {
-        LumaData { data: data.to_vec(), width, height, interpolate: false, scale_factors: (1.0, 1.0) }
+        LumaData { data: data.into(), width, height, interpolate: false, scale_factors: (1.0, 1.0) }
     }
 
     /// Each image sample takes the mask sample under its centre, at whole and fractional ratios.
