@@ -229,3 +229,37 @@ fn panels_with_hundreds_of_items_stay_within_the_frame_budget() {
         assert!(avg < BUDGET, "{panel}: average frame {avg:?}");
     }
 }
+
+/// The Pages panel builds only the thumbnails near what it shows, so on a document ten times
+/// longer than the one above it adds next to nothing to a frame. Blank pages keep opening it
+/// cheap; the current page jumps 50 pages a frame and the panel follows it. Besides the budget,
+/// the frame with the panel is held to the same document's frame without it: the page view has
+/// per-page work of its own, and laying out every thumbnail took over twice that.
+#[test]
+fn the_pages_panel_on_5000_pages_stays_within_the_frame_budget() {
+    if overloaded() {
+        return;
+    }
+    let _turn = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bytes = PiDFApp::new().session.create_blank(612.0, 792.0, 5_000).expect("a blank document");
+    let frame = |panel: &'static str| {
+        let b = bytes.as_ref().clone();
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+            let mut app = PiDFApp::new();
+            app.set_option("language", "en").unwrap();
+            app.open_bytes("long.pdf", None, b).expect("opens");
+            app.set_option("panel", panel).unwrap();
+            app
+        });
+        h.run_steps(4);
+        best_average(&format!("5000 pages, panel {panel}"), 100, |f| {
+            h.state_mut().views[0].goto = Some(((f * 50) % 5_000, 0.3));
+            h.step();
+        })
+    };
+    let without = frame("none");
+    let with = frame("pages");
+    assert!(with < BUDGET, "pages panel on 5000 pages: average frame {with:?}");
+    let allowed = without * 2 + std::time::Duration::from_millis(2);
+    assert!(with < allowed, "the pages panel costs more than the page view: {with:?} with it, {without:?} without");
+}

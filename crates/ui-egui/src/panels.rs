@@ -24,6 +24,7 @@ mod tools;
 pub use bookmark_list::{BookmarkList, ListAction, TocRun};
 pub use bookmarks::BmAction;
 pub(crate) use bookmarks::ellipsized_prefix;
+pub(crate) use pages::PageRows;
 pub use right::right_panel;
 pub use tools::left_panel;
 pub(crate) use tools::panel_header;
