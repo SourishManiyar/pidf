@@ -248,6 +248,16 @@ pub(crate) fn undrawn_notices(prev: &pidf_cos::Document, next: &pidf_cos::Docume
 }
 
 impl Document {
+    /// The decoded bytes of the attachment `att`, read through the open document (no copy of the
+    /// file, no second parse); a document opened without one (read-only) reads them from its
+    /// file, as it opened.
+    pub fn attachment_data(&self, att: &pidf_render::Attachment) -> Result<Vec<u8>, String> {
+        match &self.editor {
+            Some(editor) => pidf_render::attachment_data_from(&editor.cos, att),
+            None => pidf_render::attachment_data(&self.bytes, self.password.as_deref(), att),
+        }
+    }
+
     /// The places the last edit's applied redactions left that still hold the removed text
     /// ([`EditNotice::RedactionElsewhere`]), or `None` when there are none or the last edit
     /// applied none.

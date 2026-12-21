@@ -439,6 +439,14 @@ pub fn attachment_data(bytes: &[u8], password: Option<&str>, att: &Attachment) -
     catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|p| Err(format!("reading the attachment crashed: {}", crate::raster::panic_message(&p))))
 }
 
+/// [`attachment_data`] read from `doc`, the document already open (the editor's, with its
+/// edits): no copy of the file, no second parse. Objects are read within inspection's stream
+/// limit, and the data decodes as [`attachment_data`] decodes it.
+pub fn attachment_data_from(doc: &pidf_cos::Document, att: &Attachment) -> Result<Vec<u8>, String> {
+    let run = || read_attachment(&LazyStructure::from_document(doc), att);
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|p| Err(format!("reading the attachment crashed: {}", crate::raster::panic_message(&p))))
+}
+
 /// The decoded bytes of the attachment `att` names in `structure`.
 pub(super) fn read_attachment(structure: &LazyStructure, att: &Attachment) -> Result<Vec<u8>, String> {
     if structure.embedded_files_locked() {

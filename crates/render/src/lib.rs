@@ -21,8 +21,9 @@ pub mod transition;
 pub use inspect::{
     Annotation, Attachment, AttachmentSource, DestView, DocInfo, Field, FieldKind, FontInfo, Layer, LayerItem, LayerOp, LayerRow, Link, LinkTarget,
     MAX_DEST_NAME_BYTES, MAX_GROUP_DEPTH, MAX_NAMED_DESTINATIONS, NamedDestination, NamedDestinations, OutlineItem, PageInfo, PageTransition, Popup,
-    Portfolio, PortfolioView, RemoteDestination, ReviewStates, TransitionStyle, Xfa, attachment_data, check_pages, fill_group_text, group_primaries,
-    inspect, inspect_fonts, inspect_for_rendering, inspect_with_cos, link_replies, named_destination, named_destinations, pretty_date, thread_tops,
+    Portfolio, PortfolioView, RemoteDestination, ReviewStates, TransitionStyle, Xfa, attachment_data, attachment_data_from, check_pages,
+    fill_group_text, group_primaries, inspect, inspect_fonts, inspect_for_rendering, inspect_with_cos, link_replies, named_destination,
+    named_destinations, pretty_date, thread_tops,
 };
 pub use link_area::{MAX_LINK_QUADS, MAX_URI_BASE_BYTES, link_quads, quad_contains, resolve_uri};
 pub use pixels::Pixels;

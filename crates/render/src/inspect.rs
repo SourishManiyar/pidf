@@ -44,11 +44,11 @@ pub use model::{
 pub use navigation::{MAX_NAMED_DESTINATIONS, NamedDestination, NamedDestinations, named_destination, named_destinations};
 #[cfg(test)]
 use navigation::{OUTLINE_DEPTH, OUTLINE_WINDOW};
-pub use resources::attachment_data;
 #[cfg(test)]
 use resources::{FONT_RESOLVES, LABEL_DECODES};
 #[cfg(test)]
 use resources::{MAX_LAYER_LABEL_CHARS, MAX_LAYER_ORDER_ROWS, xfa_config_dynamic_render, xfa_packet_text};
+pub use resources::{attachment_data, attachment_data_from};
 
 #[derive(Clone, Debug, Default)]
 pub struct DocInfo {

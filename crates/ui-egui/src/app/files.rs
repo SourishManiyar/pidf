@@ -521,7 +521,7 @@ impl PiDFApp {
     pub fn attachment_action(&mut self, doc: DocId, index: usize, open: bool) {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
-        let data = pidf_render::attachment_data(&d.bytes, d.password.as_deref(), &att);
+        let data = d.attachment_data(&att);
         #[cfg(not(target_arch = "wasm32"))]
         let source = d.path.clone();
         match (data, open) {
@@ -641,7 +641,7 @@ impl PiDFApp {
     fn open_portfolio_initial(&mut self, doc: DocId, index: usize) {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
-        let Ok(bytes) = pidf_render::attachment_data(&d.bytes, d.password.as_deref(), &att) else { return };
+        let Ok(bytes) = d.attachment_data(&att) else { return };
         if pidf_engine::source_kind(&att.name, &bytes) != Some(pidf_engine::SourceKind::Pdf) {
             return;
         }

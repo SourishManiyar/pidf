@@ -3006,6 +3006,9 @@ fn a_document_encrypting_only_its_embedded_files_opens_without_a_password() {
     let listed = |name: &str| info.attachments.iter().find(|a| a.name == name).unwrap_or_else(|| panic!("{name} is listed")).clone();
     let refused = attachment_data(&bytes, None, &listed("note.txt")).expect_err("encrypted bytes aren't the file");
     assert!(refused.contains("password"), "{refused}");
+    let open = pidf_cos::Document::open(bytes.clone()).expect("opens without a password");
+    let refused = super::attachment_data_from(&open, &listed("note.txt")).expect_err("nor through the open document");
+    assert!(refused.contains("password"), "{refused}");
     // Authorised when the document opens, the same filter still needs the password.
     let doc_open = Arc::new(efopen_pdf("DocOpen"));
     assert!(matches!(inspect(doc_open.clone(), None), Err(OpenError::NeedsPassword)));
@@ -3099,4 +3102,47 @@ fn an_unreadable_object_is_left_out_and_named() {
     let info = inspect(Arc::new(bad), None).expect("opens");
     assert_eq!(info.annotations.iter().map(|a| a.contents.as_deref()).collect::<Vec<_>>(), [Some("kept")]);
     assert!(info.warnings.iter().any(|w| w.contains("missing from the panels") && w.contains("object 4 0")), "{:?}", info.warnings);
+}
+
+/// B4: an attachment reads the same from the file and through the open document: compressed,
+/// stored, from the name tree or a file-attachment annotation. One not embedded, one whose data
+/// isn't a stream and one whose compressed data is damaged are errors, never a shorter file.
+#[test]
+fn attachments_read_from_the_file_and_the_open_document_alike() {
+    let payload = b"compressed attachment payload repeated for the flate ratio! ".repeat(8);
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &payload).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let damaged = [&compressed[..compressed.len() / 2], &[0xff; 16]].concat();
+    let bytes = Arc::new(
+        pidf_testkit::Pdf::new()
+            .obj("<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(zlib.bin) 4 0 R (plain.txt) 6 0 R (ext.txt) 8 0 R (bad.bin) 9 0 R (broken.bin) 10 0 R] >> >> >>")
+            .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 10 10] /FS 6 0 R >>] >>")
+            .obj("<< /Type /Filespec /F (zlib.bin) /EF << /F 5 0 R >> >>")
+            .stream("/Type /EmbeddedFile /Filter /FlateDecode", &compressed)
+            .obj("<< /Type /Filespec /F (plain.txt) /EF << /F 7 0 R >> >>")
+            .stream("/Type /EmbeddedFile", "plain bytes")
+            .obj("<< /Type /Filespec /F (ext.txt) >>")
+            .obj("<< /Type /Filespec /F (bad.bin) /EF << /F 42 >> >>")
+            .obj("<< /Type /Filespec /F (broken.bin) /EF << /F 11 0 R >> >>")
+            .stream("/Type /EmbeddedFile /Filter /FlateDecode", &damaged)
+            .build(),
+    );
+    let info = inspect(bytes.clone(), None).expect("inspects");
+    let cos = pidf_cos::Document::open(bytes.clone()).expect("opens");
+    let by_name = |name: &str| info.attachments.iter().find(|a| a.name == name).unwrap_or_else(|| panic!("{name} is listed")).clone();
+    let annotation =
+        info.attachments.iter().find(|a| matches!(a.source, AttachmentSource::Annotation { page: 0, index: 0 })).expect("listed").clone();
+    let read = |att: &Attachment| {
+        let from_file = attachment_data(&bytes, None, att);
+        assert_eq!(from_file, super::attachment_data_from(&cos, att), "{}", att.name);
+        from_file
+    };
+    assert_eq!(read(&by_name("zlib.bin")).unwrap(), payload);
+    assert_eq!(read(&by_name("plain.txt")).unwrap(), b"plain bytes");
+    assert_eq!(read(&annotation).unwrap(), b"plain bytes");
+    assert!(read(&by_name("ext.txt")).unwrap_err().contains("not embedded"));
+    assert!(read(&by_name("bad.bin")).unwrap_err().contains("not a stream"));
+    assert!(read(&by_name("broken.bin")).is_err(), "damaged data isn't passed off as the file");
 }

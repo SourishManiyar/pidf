@@ -15519,6 +15519,36 @@ fn a_document_encrypting_only_its_embedded_files_opens_and_saves_without_a_passw
     assert!(reopened.embedded_files_locked(), "the attachment stays encrypted");
 }
 
+/// B4: an attachment is read through the open document, unsaved edits included; a document
+/// without one (read-only) still reads it, from its file.
+#[test]
+fn attachments_are_read_through_the_open_document() {
+    let bytes = pidf_testkit::Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 4 0 R] >> >> >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>")
+        .obj("<< /Type /Filespec /F (a.txt) /EF << /F 5 0 R >> >>")
+        .stream("/Type /EmbeddedFile", "first file")
+        .build();
+    let mut s = Session::new();
+    let id = s.open("attached.pdf", None, Arc::new(bytes), None).unwrap();
+    s.apply(id, Edit::AddAttachment { name: "b.txt".into(), bytes: b"added, not saved".to_vec(), description: None, mime: None }).unwrap();
+    let doc = s.get(id).unwrap();
+    let read = |doc: &Document, name: &str| {
+        let att = doc.info.attachments.iter().find(|a| a.name == name).unwrap_or_else(|| panic!("{name} is listed"));
+        doc.attachment_data(att)
+    };
+    let opens = pidf_cos::Document::opens_on_this_thread();
+    assert_eq!(read(doc, "a.txt").unwrap(), b"first file");
+    assert_eq!(read(doc, "b.txt").unwrap(), b"added, not saved");
+    assert_eq!(pidf_cos::Document::opens_on_this_thread(), opens, "nothing is opened again");
+    let doc = s.doc_mut(id).unwrap();
+    doc.editor = None;
+    assert_eq!(read(doc, "a.txt").unwrap(), b"first file", "without an editor the file is read");
+    assert_eq!(read(doc, "b.txt").unwrap(), b"added, not saved");
+    assert_eq!(pidf_cos::Document::opens_on_this_thread(), opens + 2, "once for each read");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn script_objects_survive_incremental_save_but_not_a_full_rewrite() {
