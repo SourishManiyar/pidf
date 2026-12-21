@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use pidf_cos::{SaveOptions, write_full, write_incremental};
-use pidf_render::{LayerOp, OpenError, ReadingColors, RenderConfig, RenderPool, inspect};
+use pidf_render::{LayerOp, OpenError, ReadingColors, RenderConfig, RenderPool, inspect_with_cos};
 
 #[cfg(test)]
 use crate::check_refresh_panic;

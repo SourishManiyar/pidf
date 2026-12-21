@@ -15519,6 +15519,36 @@ fn a_document_encrypting_only_its_embedded_files_opens_and_saves_without_a_passw
     assert!(reopened.embedded_files_locked(), "the attachment stays encrypted");
 }
 
+/// A1 step 4: a full refresh after an edit (here adding an attachment, which re-reads the whole
+/// structure) reads it through the editor's document, without opening the file again, and the
+/// refreshed panels show the edit.
+#[test]
+fn a_full_refresh_reads_the_open_document_without_opening_the_file() {
+    let bytes = pidf_testkit::Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>")
+        .obj("<< /Type /Outlines /First 5 0 R /Last 5 0 R /Count 1 >>")
+        .obj("<< /Title (Kept) /Parent 4 0 R /Dest [3 0 R /Fit] >>")
+        .build();
+    let mut s = Session::new();
+    let id = s.open("refreshed.pdf", None, Arc::new(bytes), None).unwrap();
+    let opens = pidf_cos::Document::opens_on_this_thread();
+    s.apply(id, Edit::AddAttachment { name: "n.txt".into(), bytes: b"note".to_vec(), description: None, mime: None }).unwrap();
+    assert_eq!(pidf_cos::Document::opens_on_this_thread(), opens, "the refresh opens nothing");
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.info.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["n.txt"]);
+    assert_eq!(doc.info.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Kept"]);
+    // What it shows is what inspecting the new working file shows.
+    let mut fresh = pidf_render::inspect(doc.bytes.clone(), None).unwrap();
+    fresh.warnings = doc.info.warnings.clone();
+    assert_eq!(format!("{:?}", doc.info), format!("{fresh:?}"));
+    let opens = pidf_cos::Document::opens_on_this_thread();
+    s.undo(id).unwrap();
+    assert_eq!(pidf_cos::Document::opens_on_this_thread(), opens, "nor does undoing it");
+    assert!(s.get(id).unwrap().info.attachments.is_empty());
+}
+
 /// B4: an attachment is read through the open document, unsaved edits included; a document
 /// without one (read-only) still reads it, from its file.
 #[test]

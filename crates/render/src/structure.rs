@@ -209,8 +209,11 @@ impl Structure for LazyStructure {
     fn trailer(&self) -> &Dict {
         self.stripped_trailer.as_ref().unwrap_or_else(|| self.source.trailer())
     }
+    /// Whether the document is encrypted as written: through an edited document (the editor's),
+    /// the protection its next save writes, which is what reading the written file shows; the
+    /// protection it was opened with otherwise.
     fn encrypted(&self) -> bool {
-        self.source.security().is_some() || self.trailer().contains(b"Encrypt")
+        self.source.output_handler().is_some() || self.trailer().contains(b"Encrypt")
     }
     /// Read as [`Structure::decoded`] reads it, with `/DecodeParms` followed through references.
     fn decoded(&self, stream: &Stream, max: usize) -> Result<Vec<u8>, String> {
@@ -412,6 +415,34 @@ trailer
         assert!(!stream.dict.contains(b"PieceInfo"));
         assert!(stream.dict.contains(b"MediaBox"));
         assert_eq!(stream.raw.as_ptr(), data, "the stream's data is shared, not copied");
+    }
+
+    /// Inspected through the editor's document, a file is encrypted as its next save writes it:
+    /// not once its protection is removed, and so once protection is added.
+    #[test]
+    fn encryption_is_as_the_document_will_be_written() {
+        let plain = pidf_testkit::Pdf::new()
+            .obj("<< /Type /Catalog /Pages 2 0 R >>")
+            .obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+            .obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>")
+            .build();
+        let mut doc = Document::open(Arc::new(plain)).unwrap();
+        assert!(!LazyStructure::from_document(&doc).encrypted());
+        let params = pidf_cos::NewEncryption {
+            algorithm: pidf_cos::Algorithm::Aes256,
+            user_password: "",
+            owner_password: "owner",
+            permissions: -4,
+            encrypt_metadata: true,
+            seed: [3; 32],
+        };
+        doc.set_encryption(&params).unwrap();
+        assert!(LazyStructure::from_document(&doc).encrypted(), "protection added");
+        let protected = pidf_cos::write_full(&doc, &pidf_cos::SaveOptions::default()).unwrap();
+        let mut doc = Document::open(Arc::new(protected)).unwrap();
+        assert!(LazyStructure::from_document(&doc).encrypted(), "opened protected");
+        doc.remove_encryption();
+        assert!(!LazyStructure::from_document(&doc).encrypted(), "protection removed");
     }
 
     /// Inspecting through an open document reads within inspection's own limit, through caches
