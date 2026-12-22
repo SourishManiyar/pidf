@@ -160,7 +160,11 @@ fn chosen_tool_runs_after_preparation(extension: &str, bytes: Vec<u8>) {
     held.wait_started();
     assert!(harness.state().views.is_empty());
     assert!(harness.state().dialog.is_none(), "the tool cannot run before its document exists");
+    // Another document appears while the chosen file is held (one the app makes itself, say):
+    // opened at once, as bytes were before F-19, since the worker is held.
+    harness.state_mut().run_inline = true;
     harness.state_mut().open_bytes("other.pdf", None, fixture(3)).expect("another document opens while preparation is held");
+    harness.state_mut().run_inline = false;
     let other = harness.state().active_ids().expect("the other document is active").1;
     held.complete(&mut harness);
     let app = harness.state();
@@ -257,6 +261,9 @@ fn cancelling_a_chosen_tools_picker_or_password_never_runs_it_on_another_documen
     assert!(harness.state().password_prompt.is_some());
     harness.state_mut().submit_password(None);
     harness.state_mut().open_bytes("other.pdf", None, fixture(3)).expect("a different document opens after cancellation");
+    // It is prepared by the (held) worker too (F-19).
+    held.wait_started();
+    held.complete(&mut harness);
     harness.run_steps(3);
     assert!(harness.state().password_prompt.is_none() && harness.state().pending_opens.is_empty());
     assert_eq!(harness.state().views.len(), 1);
@@ -285,8 +292,12 @@ fn startup_intake_waits_for_local_authentication_and_keeps_its_own_background_pa
     let existing = harness.state().active_ids().expect("the existing document is active").1;
     let original = harness.state().session.get(existing).expect("the existing document is open").bytes.clone();
     let encrypted = encrypted_tool_fixture();
-    harness.state_mut().open_bytes("local-secret.pdf", None, encrypted.clone()).expect("the local PDF asks for its password");
     let held = HeldToolOpen::install(&mut harness);
+    harness.state_mut().open_bytes("local-secret.pdf", None, encrypted.clone()).expect("the local PDF asks for its password");
+    // Read by the worker (F-19), which then asks for the password.
+    held.wait_started();
+    held.complete(&mut harness);
+    assert_eq!(harness.state().password_prompt.as_ref().map(|p| p.name.as_str()), Some("local-secret.pdf"));
     harness.state_mut().submit_password(Some("tool-password".into()));
     held.wait_started();
     harness.state().startup_inbox.lock().expect("startup inbox").push(("startup-secret.pdf".into(), encrypted.clone()));
@@ -301,6 +312,9 @@ fn startup_intake_waits_for_local_authentication_and_keeps_its_own_background_pa
     assert_eq!(harness.state().session.get(local).expect("the local document is open").name, "local-secret.pdf");
     assert_eq!(harness.state().views.len(), 2);
     assert!(harness.state().startup_inbox.lock().expect("startup inbox").is_empty());
+    // The startup bytes then go to the worker, which reads them and asks for their password.
+    held.wait_started();
+    held.complete(&mut harness);
     let prompt = harness.state().password_prompt.as_ref().expect("the startup PDF retains its own password prompt after local completion");
     assert_eq!(prompt.name, "startup-secret.pdf");
     assert_eq!(prompt.bytes.as_slice(), encrypted.as_slice());
@@ -326,8 +340,12 @@ fn startup_intake_waits_through_wrong_password_retry_and_cancel_preserves_the_ex
     let (mut harness, _) = harness();
     let existing = harness.state().active_ids().expect("the existing document is active").1;
     let original = harness.state().session.get(existing).expect("the existing document is open").bytes.clone();
-    harness.state_mut().open_bytes("local-secret.pdf", None, encrypted_tool_fixture()).expect("the local PDF asks for its password");
     let held = HeldToolOpen::install(&mut harness);
+    harness.state_mut().open_bytes("local-secret.pdf", None, encrypted_tool_fixture()).expect("the local PDF asks for its password");
+    // Read by the worker (F-19), which then asks for the password.
+    held.wait_started();
+    held.complete(&mut harness);
+    assert!(harness.state().password_prompt.is_some());
     harness.state_mut().submit_password(Some("wrong-password".into()));
     held.wait_started();
     harness.state().startup_inbox.lock().expect("startup inbox").push(("startup.pdf".into(), fixture(1)));
@@ -343,6 +361,9 @@ fn startup_intake_waits_through_wrong_password_retry_and_cancel_preserves_the_ex
     assert_eq!(harness.state().views.len(), 1);
     harness.state_mut().submit_password(None);
     harness.run_steps(2);
+    // The startup bytes then go to the worker (F-19).
+    held.wait_started();
+    held.complete(&mut harness);
     let app = harness.state();
     assert!(app.password_prompt.is_none() && app.pending_opens.is_empty());
     assert!(app.startup_inbox.lock().expect("startup inbox").is_empty());
@@ -407,6 +428,12 @@ fn a_startup_document_waits_for_an_active_document_to_prepare() {
     assert!(harness.state().views.is_empty());
     release.send(()).expect("release chosen document preparation");
     finished.recv_timeout(Duration::from_secs(5)).expect("chosen document prepared");
+    harness.step();
+    // The startup bytes then go to the worker too (F-19).
+    harness.step();
+    started.recv_timeout(Duration::from_secs(5)).expect("startup document reached preparation");
+    release.send(()).expect("release startup document preparation");
+    finished.recv_timeout(Duration::from_secs(5)).expect("startup document prepared");
     harness.step();
     assert_eq!(harness.state().views.len(), 2);
     assert_eq!(harness.state().active, Some(0), "the chosen document keeps focus");
@@ -725,6 +752,12 @@ fn startup_files_wait_for_absolute_link_consent_and_preparation() {
     assert_eq!(queued, 1, "startup bytes wait while the approved linked PDF prepares");
     assert_eq!(visible, 1);
     h.step();
+    // The startup bytes then go to the worker too (F-19).
+    h.step();
+    started.recv_timeout(Duration::from_secs(5)).expect("startup document reached preparation");
+    release.send(()).expect("release startup document preparation");
+    finished.recv_timeout(Duration::from_secs(5)).expect("startup document prepared");
+    h.step();
     let app = h.state();
     assert_eq!(app.views.len(), 3);
     assert_eq!(app.session.get(app.views[1].id).expect("linked document").path.as_deref(), path.to_str());
@@ -763,6 +796,8 @@ fn launch_layout_waits_for_cli_opens_and_preserves_restored_tabs() {
                         recovered: None,
                         then: None,
                         display_override: Some((PageLayout::TwoUp, false)),
+                        from_attachment: None,
+                        from_portfolio: false,
                         ready: None,
                     });
                     replies.push((
@@ -821,6 +856,8 @@ fn launch_layout_failed_or_cancelled_opens_do_not_target_existing_documents() {
             recovered: None,
             then: None,
             display_override: Some((PageLayout::TwoUp, false)),
+            from_attachment: None,
+            from_portfolio: false,
             ready: None,
         });
         app.set_launch_layout("single").unwrap();

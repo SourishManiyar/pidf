@@ -1141,9 +1141,11 @@ fn a_save_shortcut_pressed_while_typing_saves_only_the_document_it_was_pressed_i
     h.state_mut().save_override = Some(out.to_string_lossy().into_owned());
     one_frame(&mut h, vec![key(egui::Key::S, egui::Modifiers::COMMAND)]);
     assert!(!out.exists(), "⌘S while typing waits a frame for the field");
-    // Before the deferred ⌘S runs, another document becomes active.
+    // Before the deferred ⌘S runs, another document becomes active: opened at once, since a
+    // background open would arrive frames later, after the ⌘S.
+    h.state_mut().run_inline = true;
     h.state_mut().open_bytes("other.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
-    crate::support::wait_for_opens(&mut h);
+    h.state_mut().run_inline = false;
     h.run_steps(3);
     assert!(!out.exists(), "the other document is not saved by a shortcut pressed in the first");
     let _ = std::fs::remove_dir_all(&dir);

@@ -8565,8 +8565,11 @@ fn page_properties_does_not_apply_to_another_active_document() {
     h.run_steps(3);
     h.get_by_label("Use Column Order").click();
     h.run_steps(2);
+    // A background open waits while a dialog is open (it belongs to the document it was opened
+    // on), so open the other document at once to make it the active one under the dialog.
+    h.state_mut().run_inline = true;
     h.state_mut().open_bytes("other.pdf", None, fixture(3)).unwrap();
-    crate::support::wait_for_opens(&mut h);
+    h.state_mut().run_inline = false;
     h.run_steps(4);
     let other = h.state().views[1].id;
     assert_eq!(h.state().active_ids().map(|(_, id)| id), Some(other));

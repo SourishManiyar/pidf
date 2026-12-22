@@ -1123,6 +1123,7 @@ fn files_written_from_an_attachment_tab_stay_inside_the_chosen_folder() {
         h.run_steps(2);
         let id = h.state().views[0].id;
         h.state_mut().attachment_action(id, 0, true);
+        crate::support::wait_for_opens(&mut h);
         h.run_steps(2);
         assert_eq!(h.state().views.len(), 2, "{name}: the attachment opens as a tab");
         h.state_mut().export_dir_override = Some(out.to_string_lossy().into_owned());

@@ -57,9 +57,11 @@ pub fn wait_for_opens(h: &mut Harness<'static, PiDFApp>) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     panic!(
-        "documents still opening after {OPEN_STEPS} frames: views={}, active={:?}, password prompt={:?}, toast={:?}",
+        "documents still opening after {OPEN_STEPS} frames (an open waits while a dialog or prompt is up): views={}, active={:?}, dialog={:?}, link prompt={}, password prompt={:?}, toast={:?}",
         h.state().views.len(),
         h.state().active,
+        h.state().dialog,
+        h.state().pending_link.is_some() || h.state().pending_remote_link.is_some(),
         h.state().password_prompt.as_ref().map(|p| &p.name),
         h.state().toast
     );

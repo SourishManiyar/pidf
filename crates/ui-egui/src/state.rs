@@ -393,6 +393,12 @@ pub(crate) struct OpenRequest {
     pub(crate) after_open: Option<pidf_render::RemoteDestination>,
     pub(crate) recovered: Option<RecoveryMeta>,
     pub(crate) then: Option<&'static str>,
+    /// The document and attachment name a document opened from an attachment comes from: its tab
+    /// is that attachment's, which opening it again brings to the front (F-19).
+    pub(crate) from_attachment: Option<(pidf_engine::DocId, String)>,
+    /// Opened as the document a portfolio presents: a portfolio inside it waits until the
+    /// reader opens it, so a nested file can't open tab after tab on its own (F-19).
+    pub(crate) from_portfolio: bool,
 }
 
 /// Asks for the permissions password of an open document whose security restricts it, which

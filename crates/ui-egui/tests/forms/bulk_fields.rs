@@ -194,8 +194,11 @@ fn shared_properties_cannot_apply_to_a_different_active_document() {
     let d = h.state_mut().bulk_field_props.as_mut().unwrap();
     d.required.apply = true;
     d.required.value = true;
+    // A background open waits while the dialog is open (it belongs to the document it was
+    // opened on), so open the other document at once to make it the active one under it.
+    h.state_mut().run_inline = true;
     h.state_mut().open_bytes("other.pdf", None, fixture()).unwrap();
-    crate::support::wait_for_opens(&mut h);
+    h.state_mut().run_inline = false;
     h.run_steps(4);
     h.get_by_label("OK").click();
     h.run_steps(4);

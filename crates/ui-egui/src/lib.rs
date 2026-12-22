@@ -271,6 +271,10 @@ struct PendingOpen {
     recovered: Option<RecoveryMeta>,
     then: Option<&'static str>,
     display_override: Option<(canvas::PageLayout, bool)>,
+    /// See [`OpenRequest::from_attachment`].
+    from_attachment: Option<(DocId, String)>,
+    /// See [`OpenRequest::from_portfolio`].
+    from_portfolio: bool,
     /// A reply taken from `receiver` and kept back for later (a password prompt waiting for an
     /// earlier file's password retry).
     ready: Option<open_worker::ResultKind>,

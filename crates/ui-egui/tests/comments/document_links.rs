@@ -613,8 +613,11 @@ fn an_absolute_gotor_waits_for_consent_and_keeps_its_destination_across_tabs() {
     // The target only appears AFTER the confirmation is displayed.
     let target_bytes = linked_pages(2, None);
     std::fs::write(&target, &target_bytes).unwrap();
+    // A background open waits while the consent dialog is up, so open the other document at
+    // once to switch tabs under it.
+    h.state_mut().run_inline = true;
     h.state_mut().open_bytes("other.pdf", None, fixture()).unwrap();
-    crate::support::wait_for_opens(&mut h);
+    h.state_mut().run_inline = false;
     assert_eq!(h.state().active, Some(1));
     h.run_steps(3);
     h.get_by_label("Allow").click();

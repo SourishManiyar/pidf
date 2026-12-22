@@ -256,10 +256,12 @@ fn always_default_view_wins_over_a_remembered_view() {
     assert_eq!((v.fit, v.layout, v.continuous(), v.current), (Fit::Width, pidf_ui_egui::canvas::PageLayout::Single, true, 1));
 }
 
-/// The last `InnerSize` and `OuterPosition` asked for over `frames` frames.
+/// The last `InnerSize` and `OuterPosition` asked for while a document still being opened in the
+/// background arrives (F-19: its tab comes on a later frame, and asks for them then), and over
+/// `frames` frames after that.
 fn window_commands(h: &mut Harness<'static, PiDFApp>, frames: usize) -> (Option<egui::Vec2>, Option<egui::Pos2>) {
     let (mut size, mut at) = (None, None);
-    for _ in 0..frames {
+    let mut step = |h: &mut Harness<'static, PiDFApp>| {
         h.run_steps(1);
         for c in &h.output().viewport_output[&egui::ViewportId::ROOT].commands {
             match c {
@@ -268,6 +270,16 @@ fn window_commands(h: &mut Harness<'static, PiDFApp>, frames: usize) -> (Option<
                 _ => {}
             }
         }
+    };
+    let mut waited = 0;
+    while h.state().opens_pending() {
+        assert!(waited < 3_000, "the document is still opening");
+        step(h);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        waited += 1;
+    }
+    for _ in 0..frames {
+        step(h);
     }
     (size, at)
 }
@@ -279,8 +291,10 @@ fn on_monitor(h: &mut Harness<'static, PiDFApp>) {
     vp.outer_rect = Some(egui::Rect::from_min_size(egui::pos2(50.0, 40.0), egui::vec2(1400.0, 930.0)));
 }
 
-/// A harness whose window is on a 1920 × 1080 monitor, with one document opened in the first
-/// frames.
+/// A harness whose window is on a 1920 × 1080 monitor, with documents opened after the first
+/// frames, one after the other. The last may still be opening: [`window_commands`] waits for it,
+/// keeping what its tab asks of the window, and other callers wait with
+/// [`crate::support::wait_for_opens`].
 fn windowed(files: &'static [&'static str]) -> Harness<'static, PiDFApp> {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
         let mut app = PiDFApp::new();
@@ -293,8 +307,10 @@ fn windowed(files: &'static [&'static str]) -> Harness<'static, PiDFApp> {
     on_monitor(&mut h);
     h.run_steps(2);
     for (i, catalog) in files.iter().enumerate() {
+        if i > 0 {
+            crate::support::wait_for_opens(&mut h);
+        }
         h.state_mut().open_bytes(&format!("{i}.pdf"), None, fixture(catalog)).unwrap();
-        crate::support::wait_for_opens(&mut h);
     }
     h
 }
@@ -333,17 +349,19 @@ fn a_maximized_window_or_a_second_tab_is_left_alone() {
     h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().maximized = Some(true);
     h.run_steps(2);
     h.state_mut().open_bytes("0.pdf", None, fixture("/ViewerPreferences << /FitWindow true /CenterWindow true >>")).unwrap();
-    crate::support::wait_for_opens(&mut h);
     assert_eq!(window_commands(&mut h, 12), (None, None), "maximized");
 
     let mut h = windowed(&["", "/ViewerPreferences << /FitWindow true /CenterWindow true >>"]);
     assert_eq!(window_commands(&mut h, 12), (None, None), "beside another document");
 
     // A tab opened behind the document before its page is laid out (a late startup file) leaves
-    // the window alone too, though the document stays active.
-    let mut h = windowed(&["/ViewerPreferences << /FitWindow true /CenterWindow true >>"]);
+    // the window alone too, though the document stays active. Both arrive in one frame: opened
+    // at once, as a background open whose result comes with another's would.
+    let mut h = windowed(&[]);
+    h.state_mut().run_inline = true;
+    h.state_mut().open_bytes("0.pdf", None, fixture("/ViewerPreferences << /FitWindow true /CenterWindow true >>")).unwrap();
     h.state_mut().open_bytes("1.pdf", None, fixture("")).unwrap();
-    crate::support::wait_for_opens(&mut h);
+    h.state_mut().run_inline = false;
     h.state_mut().active = Some(0);
     assert_eq!(window_commands(&mut h, 12), (None, None), "a tab opened behind it");
 }
@@ -351,10 +369,12 @@ fn a_maximized_window_or_a_second_tab_is_left_alone() {
 #[test]
 fn the_user_is_told_which_key_brings_the_interface_back() {
     let mut h = windowed(&[HIDE_ALL]);
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     h.get_by_label_contains("This document hides the toolbars and panels. Press F8 to show them.");
     // Not when nothing is hidden.
     let mut h = windowed(&["/ViewerPreferences << /HideToolbar false /HideMenubar false /HideWindowUI false >>"]);
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert!(h.query_by_label_contains("Press F8").is_none());
     // Nor when the user opens documents their own way.

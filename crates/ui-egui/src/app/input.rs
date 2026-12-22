@@ -33,6 +33,8 @@ impl PiDFApp {
                         after_open: None,
                         recovered: None,
                         then: None,
+                        from_attachment: None,
+                        from_portfolio: false,
                     });
                     if let Err(error) = result {
                         self.notify_fmt("Couldn't open {name}: {e}", &[("name", &name), ("e", &error)]);

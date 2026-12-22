@@ -49,6 +49,8 @@ impl PiDFApp {
             after_open: Some(destination),
             recovered: None,
             then: None,
+            from_attachment: None,
+            from_portfolio: false,
         });
         if let Err(error) = result {
             self.notify_fmt("Couldn't follow linked PDF: {reason}", &[("reason", &error)]);
