@@ -7,7 +7,7 @@ use pidf_render::{DocInfo, OpenError, ParsedPdf, RenderConfig, RenderPool, inspe
 
 use crate::history::{Editor, Keys, TextBlocksCache};
 use crate::{
-    AppearanceCache, DocId, Document, Session, StatusCaptions, TrustStore, XFA_SCRIPTS_OFF, XfaLayout, display_bytes_then, display_config, guard,
+    AppearanceCache, DocId, Document, Session, StatusCaptions, TrustStore, XFA_SCRIPTS_OFF, XfaLayout, display_bytes_shown, display_config, guard,
     info_fields, js, note_warnings, print_preview_layers, recovered_render_password, render_threads, same_pages, signatures_of, xfa, xfa_layout,
     xfa_values_from_datasets,
 };
@@ -359,8 +359,13 @@ impl Session {
         // A display copy is parsed by the pool: the parse of the working file goes before the
         // copy is written, so the two aren't held together. When the file itself is shown, the
         // pool starts from its parse.
-        let display = display_bytes_then(editor.as_mut(), &bytes, &mut signatures, &context.captions, || parsed = None);
-        let renderer = RenderPool::with_parsed(display.clone(), render_threads(), display_config(&config), parsed);
+        let (display, shown) = display_bytes_shown(editor.as_mut(), &bytes, &mut signatures, &context.captions, || parsed = None);
+        // The pool knows what its bytes were written from, so the first edit's pool keeps the
+        // images the edit leaves alone (perf audit A1 step 1).
+        let renderer = match shown {
+            Some(basis) => RenderPool::with_basis(display.clone(), render_threads(), display_config(&config), parsed, basis, None),
+            None => RenderPool::with_parsed(display.clone(), render_threads(), display_config(&config), parsed),
+        };
         let (form, adopted) = editor
             .as_ref()
             .map(|e| {

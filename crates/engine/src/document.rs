@@ -912,24 +912,43 @@ pub(crate) fn display_bytes_then(
     captions: &StatusCaptions,
     before_copy: impl FnOnce(),
 ) -> pidf_cos::Bytes {
-    display_copy(editor, signatures, captions, before_copy).unwrap_or_else(|| bytes.clone())
+    display_bytes_shown(editor, bytes, signatures, captions, before_copy).0
+}
+
+/// [`display_bytes_then`], with the document the displayed bytes were written from (the display
+/// copy's, or the editor's when its working file `bytes` is what is displayed): what a render
+/// pool of them compares with the next one to keep its decoded images (`RenderPool::with_basis`).
+/// `None` without an editor.
+pub(crate) fn display_bytes_shown(
+    editor: Option<&mut Editor>,
+    bytes: &pidf_cos::Bytes,
+    signatures: &mut [SignatureInfo],
+    captions: &StatusCaptions,
+    before_copy: impl FnOnce(),
+) -> (pidf_cos::Bytes, Option<pidf_cos::Document>) {
+    let working = editor.as_ref().map(|e| e.cos.clone());
+    match display_copy(editor, signatures, captions, before_copy) {
+        Some((display, shown)) => (display, Some(shown)),
+        None => (bytes.clone(), working),
+    }
 }
 
 /// [`display_bytes_then`] without the working file's bytes: `None` where the working file is what
-/// is displayed (no copy is needed, or it couldn't be written).
+/// is displayed (no copy is needed, or it couldn't be written); else the copy and the document it
+/// was written from.
 fn display_copy(
     editor: Option<&mut Editor>,
     signatures: &mut [SignatureInfo],
     captions: &StatusCaptions,
     before_copy: impl FnOnce(),
-) -> Option<pidf_cos::Bytes> {
+) -> Option<(pidf_cos::Bytes, pidf_cos::Document)> {
     for sig in signatures.iter_mut() {
         sig.verdict_shown = false;
     }
     let e = editor?;
     let display = display_document(e, signatures, captions)?;
     before_copy();
-    written_display_copy(e, &display, signatures)
+    written_display_copy(e, &display, signatures).map(|bytes| (bytes, display))
 }
 
 /// What the display copy is, as a document: the editor's with appearances drawn for comments and
@@ -1018,14 +1037,14 @@ pub(crate) fn working_and_display(
     if signed || !editor.cos.is_modified() {
         let bytes = guarded(&editor.cos)?;
         let mut signatures = if signed { signatures_of(&editor.cos, &bytes) } else { Vec::new() };
-        let display = display_bytes(Some(editor), &bytes, &mut signatures, captions);
-        return Ok(Refreshed { bytes, display, signatures });
+        let (display, shown) = display_bytes_shown(Some(editor), &bytes, &mut signatures, captions, || {});
+        return Ok(Refreshed { bytes, display, signatures, shown });
     }
     // An unsigned document: no signature to read from the working file, so nothing to draw that
     // depends on it.
     let Some(shown) = display_document(editor, &mut [], captions) else {
         let bytes = guarded(&editor.cos)?;
-        return Ok(Refreshed { display: bytes.clone(), bytes, signatures: Vec::new() });
+        return Ok(Refreshed { display: bytes.clone(), bytes, signatures: Vec::new(), shown: Some(editor.cos.clone()) });
     };
     if let Some((bytes, display)) = written_together(
         &editor.cos,
@@ -1033,12 +1052,17 @@ pub(crate) fn working_and_display(
         #[cfg(test)]
         panic_in_write,
     )? {
-        return Ok(Refreshed { bytes, display, signatures: Vec::new() });
+        return Ok(Refreshed { bytes, display, signatures: Vec::new(), shown: Some(shown) });
     }
+    // The document the displayed bytes were written from: the copy's, or the working file's when
+    // the copy couldn't be written.
+    let shown_by = |copy: &Option<pidf_cos::Bytes>, working: &pidf_cos::Document| if copy.is_some() { shown.clone() } else { working.clone() };
     if cfg!(target_arch = "wasm32") {
         let bytes = guarded(&editor.cos)?;
-        let display = written_display_copy(editor, &shown, &mut []).unwrap_or_else(|| bytes.clone());
-        return Ok(Refreshed { bytes, display, signatures: Vec::new() });
+        let copy = written_display_copy(editor, &shown, &mut []);
+        let basis = shown_by(&copy, &editor.cos);
+        let display = copy.unwrap_or_else(|| bytes.clone());
+        return Ok(Refreshed { bytes, display, signatures: Vec::new(), shown: Some(basis) });
     }
     let cos = editor.cos.clone();
     let (bytes, display) = std::thread::scope(|scope| {
@@ -1058,8 +1082,9 @@ pub(crate) fn working_and_display(
         (bytes, display)
     });
     let bytes = bytes?;
+    let basis = shown_by(&display, &editor.cos);
     let display = display.unwrap_or_else(|| bytes.clone());
-    Ok(Refreshed { bytes, display, signatures: Vec::new() })
+    Ok(Refreshed { bytes, display, signatures: Vec::new(), shown: Some(basis) })
 }
 
 /// The working file of `cos` and its display copy `shown` (a copy of `cos` with more edits),
@@ -1087,20 +1112,24 @@ pub(crate) fn written_together(
 }
 
 /// [`written_together`] for a refresh that draws no signature state: the editor's display
-/// document, and the two written as one file.
-pub(crate) fn working_and_display_together(e: &mut Editor, captions: &StatusCaptions) -> Option<(pidf_cos::Bytes, pidf_cos::Bytes)> {
+/// document, and the two written as one file, with that document.
+pub(crate) fn working_and_display_together(
+    e: &mut Editor,
+    captions: &StatusCaptions,
+) -> Option<(pidf_cos::Bytes, pidf_cos::Bytes, pidf_cos::Document)> {
     if !e.cos.is_modified() {
         return None;
     }
     let shown = display_document(e, &mut [], captions)?;
-    written_together(
+    let (bytes, display) = written_together(
         &e.cos,
         &shown,
         #[cfg(test)]
         false,
     )
     .ok()
-    .flatten()
+    .flatten()?;
+    Some((bytes, display, shown))
 }
 
 /// `bytes` in a buffer of exactly them: their own when they are all of it, else a copy. For
@@ -1117,6 +1146,8 @@ pub(crate) struct Refreshed {
     pub(crate) display: pidf_cos::Bytes,
     /// The signatures, read from the working file (none for an unsigned document).
     pub(crate) signatures: Vec<SignatureInfo>,
+    /// The document `display` was written from, for its render pool (`RenderPool::with_basis`).
+    pub(crate) shown: Option<pidf_cos::Document>,
 }
 
 /// A panic's message, for an error.

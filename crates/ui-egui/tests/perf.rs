@@ -563,7 +563,7 @@ fn took(h: &mut Harness<'static, PiDFApp>, label: &str, change: impl FnOnce(&mut
 /// One comment, one field and one content edit and one Save on a generated file of about 127 MB:
 /// how long each holds the UI thread, how long until the visible pages are drawn again, and what
 /// that redraw decoded. Visible pages an edit didn't touch keep their rasters, so only the edited
-/// page is drawn again.
+/// page is drawn again, and its picture, which no edit here touches, isn't decoded again.
 #[test]
 fn edits_and_save_on_a_127_mb_file() {
     let _turn = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -619,10 +619,10 @@ fn edits_and_save_on_a_127_mb_file() {
     assert!(written as usize > size, "the saved file holds the original and the edits: {written} bytes");
     assert!(!h.state().session.get(h.state().views[0].id).unwrap().dirty, "saved");
     for (label, t) in [("comment", &comment), ("field", &field), ("content", &content)] {
-        // One working file and its display copy at most; the edited page's image at most once
-        // per visible page.
+        // One working file and its display copy at most. No edit here touches an image, so
+        // drawing the pages again decodes none: the new pool keeps the old one's (A1 step 1).
         assert!(t.writes <= 2, "{label} edit: {} whole-file writes", t.writes);
-        assert!(t.decodes <= 4, "{label} edit: {} image decodes to redraw", t.decodes);
+        assert_eq!(t.decodes, 0, "{label} edit: images decoded again to redraw");
         assert!(t.call < std::time::Duration::from_secs(30), "{label} edit held the UI thread {:?}", t.call);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::reader::find;
 use super::state::{
@@ -108,6 +108,49 @@ impl Document {
 
     pub fn repair_log(&self) -> &[String] {
         &self.repair_log
+    }
+
+    /// The objects, by number, that read differently in this document than in `earlier`:
+    /// changed, added or removed by edits since one was cloned from the other, in either
+    /// direction (undo goes back to an earlier state). For a reader of what the two write
+    /// incrementally, every other object is the same object at the same place in the file they
+    /// both read (perf audit A1 step 1: a renderer keeps its decoded images of them).
+    ///
+    /// `None` where that can't be said: the two read different files ([`Self::source_identity`]),
+    /// or either would be written in full ([`Self::reconstructed`], changed encryption, a forced
+    /// full save, a stream limit), was read with repairs, cross-reference oddities or objects
+    /// located by their headers (another reader might resolve them differently), holds a repaired
+    /// slot, or decrypts with other keys. A changed object is compared as an allocation, so one
+    /// edited back to equal bytes still counts as changed.
+    pub fn changed_since(&self, earlier: &Document) -> Option<BTreeSet<u32>> {
+        let plain = |d: &Document| {
+            !d.reconstructed()
+                && !d.encryption_changed
+                && !d.full_save
+                && !d.stream_limited()
+                && d.repair_log.is_empty()
+                && d.xref_oddities.is_empty()
+                && d.located.is_empty()
+                && !d.unlinked_update
+                && !d.overlay.values().any(|slot| matches!(slot, Slot::RepairedSet(..)))
+        };
+        let same_keys = match (&self.security, &earlier.security) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if self.source_identity() != earlier.source_identity() || !same_keys || !plain(self) || !plain(earlier) {
+            return None;
+        }
+        let same = |a: &Slot, b: &Slot| match (a, b) {
+            (Slot::Set(g, x), Slot::Set(h, y)) => g == h && Arc::ptr_eq(x, y),
+            (Slot::Freed(g), Slot::Freed(h)) => g == h,
+            _ => false,
+        };
+        let mut changed: BTreeSet<u32> =
+            self.overlay.iter().filter(|(num, slot)| earlier.overlay.get(num).is_none_or(|e| !same(slot, e))).map(|(num, _)| *num).collect();
+        changed.extend(earlier.overlay.keys().filter(|num| !self.overlay.contains_key(num)));
+        Some(changed)
     }
 
     /// Whether the file was rebuilt from its object headers because its last update has no `/Prev`

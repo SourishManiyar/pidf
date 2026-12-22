@@ -5,6 +5,7 @@ use super::edit::{EditCtx, check_permission, run_edit};
 use super::*;
 use pidf_render::{Layer, LayerOp, OpenError, ReadingColors};
 
+mod kept_images;
 mod refresh;
 
 /// A minimal `n`-page document; page `i` shows "Page i+1".

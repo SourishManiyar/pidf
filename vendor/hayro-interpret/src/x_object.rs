@@ -635,6 +635,7 @@ impl<'a> ImageXObject<'a> {
             MAX_DECODED_IMAGE_BYTES,
             decoded_mask_size,
             &self.warning_sink,
+            || self.decode_deps(),
             |sink| decode_mask(&self.reporting_to(sink), target_dimension),
         )
     }
@@ -660,6 +661,7 @@ impl<'a> ImageXObject<'a> {
             MAX_DECODED_IMAGE_BYTES,
             decoded_raster_size,
             &self.warning_sink,
+            || self.decode_deps(),
             |sink| decode_raster(&self.reporting_to(sink), target_dimension),
         )
     }
@@ -678,9 +680,19 @@ impl<'a> ImageXObject<'a> {
         }
         let dict = self.stream.dict();
         let bytes = dict.data();
+        // PiDF patch (112): an indirect object in the parse's bytes is keyed by where it lies in
+        // them, which the next parse of an edited document shares for the objects the edit left
+        // alone; anything else by where it lies in memory, for this parse only. So is an image
+        // drawn in a default colour space: `default_space` keys that space by its own bytes, not
+        // by the objects it refers to, which an edit could change alone.
+        let in_file = dict
+            .obj_id()
+            .filter(|_| self.default_space.is_none())
+            .and_then(|_| cache.offset_in_data(bytes));
         Some(DecodedImageKey {
             mask_output,
-            dict_at: bytes.as_ptr() as usize,
+            in_file: in_file.is_some(),
+            dict_at: in_file.unwrap_or(bytes.as_ptr() as usize),
             dict_len: bytes.len(),
             dict_hash: self.stream.cache_key(),
             obj: dict.obj_id().map(|id| (id.obj_number, id.gen_number)),
@@ -747,12 +759,12 @@ impl<'a> ImageXObject<'a> {
         // size; a size larger than the intermediate comes from the full mask.
         let between = (self.width.min(SOFT_MASK_INTERMEDIATE), self.height.min(SOFT_MASK_INTERMEDIATE));
         if to == between || to.0 > between.0 || to.1 > between.1 {
-            return cache.get_or_insert_with(key(to), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, &self.warning_sink, |sink| {
+            return cache.get_or_insert_with(key(to), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, &self.warning_sink, || self.decode_deps(), |sink| {
                 from_full(&self.reporting_to(sink), to)
             });
         }
-        cache.get_or_insert_with(key(to), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, &self.warning_sink, |sink| {
-            let mid = cache.get_or_insert_with(key(between), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, sink, |sink| {
+        cache.get_or_insert_with(key(to), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, &self.warning_sink, || self.decode_deps(), |sink| {
+            let mid = cache.get_or_insert_with(key(between), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, sink, || self.decode_deps(), |sink| {
                 from_full(&self.reporting_to(sink), between)
             })?;
             Some(DecodedMask { luma: shrink_luma_within(mid.luma, to)? })
@@ -792,6 +804,24 @@ impl<'a> ImageXObject<'a> {
             warning_sink: sink.clone(),
             ..self.clone()
         }
+    }
+
+    /// PiDF patch (112): every indirect object a decode of this image can read, as (number,
+    /// generation), its own first: the objects its dictionary refers to, and theirs in turn
+    /// (`/SMask` and `/Mask`, `/ColorSpace` and the ICC profile, lookup table, functions and
+    /// alternate spaces in it, `/Decode`, `/DecodeParms` and its JBIG2 globals, an indirect
+    /// `/Length`, …). All a decode reads of the document is its own stream and what its
+    /// dictionary reaches; a default colour space, which the resources give, isn't keyed in the
+    /// file (`decode_key`). `None` when the image isn't an indirect object, or its dictionary
+    /// reaches more than [`MAX_DEP_ITEMS`] entries or [`MAX_DEP_DEPTH`] levels: its cache entry
+    /// is then this parse's only.
+    pub(crate) fn decode_deps(&self) -> Option<Vec<(i32, i32)>> {
+        let dict = self.stream.dict();
+        let id = dict.obj_id()?;
+        let mut deps = vec![(id.obj_number, id.gen_number)];
+        let mut budget = MAX_DEP_ITEMS;
+        deps_in_dict(&dict, &mut deps, &mut budget, 0)?;
+        Some(deps)
     }
 
     pub(crate) fn width(&self) -> u32 {
@@ -1346,6 +1376,77 @@ fn decode_mask_bytes(
     Some(data)
 }
 
+/// PiDF patch (112): the most dictionary entries and array items [`ImageXObject::decode_deps`]
+/// visits, and how deep it follows references.
+const MAX_DEP_ITEMS: usize = 512;
+const MAX_DEP_DEPTH: u32 = 8;
+
+/// PiDF patch (112): note `r` among `deps`; whether it is new there (and so is to be followed).
+fn note_dep(deps: &mut Vec<(i32, i32)>, r: hayro_syntax::object::ObjRef) -> bool {
+    let id = (r.obj_number, r.gen_number);
+    if deps.contains(&id) {
+        return false;
+    }
+    deps.push(id);
+    true
+}
+
+/// PiDF patch (112): the references `object` holds, and theirs, into `deps`.
+fn deps_in_object(object: &Object<'_>, deps: &mut Vec<(i32, i32)>, budget: &mut usize, depth: u32) -> Option<()> {
+    match object {
+        Object::Dict(dict) => deps_in_dict(dict, deps, budget, depth.checked_add(1)?),
+        Object::Stream(stream) => deps_in_dict(&stream.dict(), deps, budget, depth.checked_add(1)?),
+        Object::Array(array) => deps_in_array(array, deps, budget, depth.checked_add(1)?),
+        _ => Some(()),
+    }
+}
+
+/// PiDF patch (112): [`deps_in_object`] for a dictionary. A reference to an object that isn't
+/// there is noted (an edit that adds it changes it) and not followed.
+fn deps_in_dict(dict: &Dict<'_>, deps: &mut Vec<(i32, i32)>, budget: &mut usize, depth: u32) -> Option<()> {
+    if depth > MAX_DEP_DEPTH {
+        return None;
+    }
+    for (name, entry) in dict.entries() {
+        *budget = budget.checked_sub(1)?;
+        match entry {
+            hayro_syntax::object::MaybeRef::Ref(r) => {
+                if note_dep(deps, r)
+                    && let Some(object) = dict.get::<Object<'_>>(name.deref())
+                {
+                    deps_in_object(&object, deps, budget, depth)?;
+                }
+            }
+            hayro_syntax::object::MaybeRef::NotRef(object) => deps_in_object(&object, deps, budget, depth)?,
+        }
+    }
+    Some(())
+}
+
+/// PiDF patch (112): [`deps_in_object`] for an array: its items as written, each resolved by a
+/// second iterator in step with the first (both read an unreadable item as null, patch 46).
+fn deps_in_array(array: &Array<'_>, deps: &mut Vec<(i32, i32)>, budget: &mut usize, depth: u32) -> Option<()> {
+    if depth > MAX_DEP_DEPTH {
+        return None;
+    }
+    let mut resolved = array.flex_iter();
+    for item in array.raw_iter() {
+        *budget = budget.checked_sub(1)?;
+        let object = resolved.next::<Object<'_>>();
+        match item {
+            hayro_syntax::object::MaybeRef::Ref(r) => {
+                if note_dep(deps, r)
+                    && let Some(object) = object
+                {
+                    deps_in_object(&object, deps, budget, depth)?;
+                }
+            }
+            hayro_syntax::object::MaybeRef::NotRef(object) => deps_in_object(&object, deps, budget, depth)?,
+        }
+    }
+    Some(())
+}
+
 fn resolve_alpha(
     obj: &ImageXObject<'_>,
     decoded: &mut FilterResult<'_>,
@@ -1698,4 +1799,72 @@ fn convert_each(cs: &ColorSpace, input: &[f32], n: usize, output: &mut [u8]) {
 /// 2^28 pixels, the renderer's `MAX_IMAGE_PIXELS`).
 pub fn image_size_ok(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 1 << 28
+}
+
+/// PiDF patch (112): what an image's decode can read, as `ImageXObject::decode_deps` finds it.
+#[cfg(test)]
+mod decode_deps_tests {
+    use super::*;
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::ObjRef;
+
+    /// Objects 1–9: an image (3) whose dictionary reaches an indexed space over an ICC profile
+    /// (4, with a lookup table 5), a soft mask (6) that refers back to the image and to a missing
+    /// object (99), JBIG2 globals (7) in its decode parameters and an indirect length (8); object
+    /// 9 is not reached.
+    fn pdf() -> Pdf {
+        let objects: [(&str, &str); 9] = [
+            ("<< /Type /Catalog /Pages 2 0 R >>", ""),
+            ("<< /Type /Pages /Count 0 /Kids [] >>", ""),
+            (
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace [/Indexed [/ICCBased 4 0 R] 0 5 0 R] /SMask 6 0 R /DecodeParms << /JBIG2Globals 7 0 R >> /Decode [0 1] /Length 8 0 R >>",
+                "x",
+            ),
+            ("<< /N 3 /Length 1 >>", "p"),
+            ("<< /Length 3 >>", "abc"),
+            ("<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /Back 3 0 R /Gone 99 0 R /Length 1 >>", "m"),
+            ("<< /Length 1 >>", "g"),
+            ("1", ""),
+            ("<< /Unrelated true >>", ""),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, (body, data)) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\n", i + 1).as_bytes());
+            if !data.is_empty() {
+                out.extend_from_slice(format!("stream\n{data}\nendstream\n").as_bytes());
+            }
+            out.extend_from_slice(b"endobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 10\n0000000000 65535 f \n");
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        Pdf::new(out).expect("synthetic pdf")
+    }
+
+    #[test]
+    fn every_object_the_dictionary_reaches_is_a_dependency_once() {
+        let pdf = pdf();
+        let image: Stream<'_> = pdf.xref().get(ObjRef::new(3, 0).into()).expect("the image");
+        let mut deps = vec![(3, 0)];
+        let mut budget = MAX_DEP_ITEMS;
+        assert_eq!(deps_in_dict(&image.dict(), &mut deps, &mut budget, 0), Some(()));
+        deps.sort_unstable();
+        assert_eq!(deps, [(3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (99, 0)]);
+    }
+
+    #[test]
+    fn a_dictionary_that_reaches_too_much_has_no_dependencies() {
+        let pdf = pdf();
+        let image: Stream<'_> = pdf.xref().get(ObjRef::new(3, 0).into()).expect("the image");
+        let mut deps = vec![(3, 0)];
+        let mut budget = 3;
+        assert_eq!(deps_in_dict(&image.dict(), &mut deps, &mut budget, 0), None, "past the budget");
+        let mut budget = MAX_DEP_ITEMS;
+        assert_eq!(deps_in_dict(&image.dict(), &mut deps, &mut budget, MAX_DEP_DEPTH), None, "past the depth");
+    }
 }

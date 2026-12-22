@@ -107,8 +107,9 @@ pub(super) struct Shared {
     pub(super) busy_publish_gate: Mutex<Option<BusyPublishGate>>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) parser_stage_entries: Mutex<Vec<RenderRequest>>,
-    /// Test hook: the images the workers decoded, together, whichever caches they used.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    /// The images the workers decoded, together, whichever caches they used
+    /// ([`RenderPool::image_decodes`]).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) image_decodes: std::sync::atomic::AtomicUsize,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     shared_render_delay: Mutex<Option<std::time::Duration>>,
@@ -233,8 +234,22 @@ impl PoolParser {
         self.retire();
     }
 
-    /// The decoded images of the shared parse, for a worker rendering with it.
-    pub(super) fn shared_images(&self) -> Option<DecodedImages> {
+    /// The decoded images of the shared parse, for a worker rendering with it (`pdf`): bound to
+    /// its bytes, so images keep their keys in the next pool's parse after an edit (see
+    /// [`KeptImages`]).
+    pub(super) fn shared_images(&self, pdf: Option<&Pdf>) -> Option<DecodedImages> {
+        let images = lock(&self.images).clone()?;
+        Some(match pdf {
+            Some(pdf) => images.for_data(pdf.data().as_ref()),
+            None => images,
+        })
+    }
+
+    /// The decoded images of the shared parse, as the next pool of the document may keep them:
+    /// `None` once the shared parse is retired (its workers then parse and decode on their own).
+    /// A pool that never parsed (edits and undos in quick succession, nothing drawn between
+    /// them) hands on the images it was given, which are as valid for its bytes as they were.
+    fn kept_images(&self) -> Option<DecodedImages> {
         lock(&self.images).clone()
     }
 
@@ -299,11 +314,106 @@ pub struct RenderPool {
     inline: Option<std::cell::RefCell<PageRenderer>>,
     /// [`Self::release_caches`] ran and no work was queued since: calling it again does nothing.
     caches_released: std::sync::atomic::AtomicBool,
+    /// The document `bytes` were written from, for a pool made by [`Self::with_basis`]: what the
+    /// next pool compares its own with to keep this one's decoded images ([`KeptImages`]).
+    basis: Option<pidf_cos::Document>,
+}
+
+/// The decoded images of a render pool, for the next pool of the same document after an edit
+/// (perf audit A1 step 1): [`RenderPool::kept_images`], then [`RenderPool::with_basis`]. The next
+/// pool keeps every image whose decode read no object the edit changed, so redrawing a page the
+/// edit left alone, or a page around a changed comment, decodes nothing again.
+///
+/// Invalidation is by object (hayro-interpret patch 112): every kept image records the indirect
+/// objects its decode could read, and the objects that differ between the two documents the
+/// pools' bytes were written from ([`pidf_cos::Document::changed_since`]: changed, added or
+/// removed, by an edit, an undo or a redo) drop every image that read one of them. An incremental
+/// update keeps a rewritten object's number and generation, so the key alone couldn't tell. Where
+/// what changed can't be known (another source, a full rewrite, a repaired file, an encrypted
+/// file, other decode limits), nothing is kept.
+#[derive(Clone)]
+pub struct KeptImages {
+    #[cfg(not(target_arch = "wasm32"))]
+    images: DecodedImages,
+    basis: pidf_cos::Document,
+    password: Option<Arc<str>>,
+    jbig2_work: Option<u64>,
+}
+
+impl KeptImages {
+    /// The images for a pool of the bytes written from `basis` with `config`: those `basis`
+    /// leaves valid, or `None` when that can't be known.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn carried_to(&self, basis: &pidf_cos::Document, config: &RenderConfig) -> Option<DecodedImages> {
+        // Decrypting with other keys, or under another JBIG2 allowance, decodes differently. An
+        // encrypted document keeps nothing at all: what its images decode to depends on keys the
+        // pool is handed apart from the document (`config.password`), which edits of its
+        // protection change, so no stale decryption is ever risked for a saving on rare files.
+        if self.password != config.password
+            || self.jbig2_work != config.jbig2_work
+            || self.password.is_some()
+            || basis.security().is_some()
+            || self.basis.security().is_some()
+        {
+            return None;
+        }
+        let changed = basis.changed_since(&self.basis)?;
+        Some(self.images.carry_over(|num| changed.contains(&num)))
+    }
 }
 
 impl RenderPool {
     pub fn new(bytes: impl Into<Bytes>, threads: usize, config: RenderConfig) -> Self {
         Self::with_mode(bytes.into(), threads, config, false, None)
+    }
+
+    /// [`Self::with_parsed`] for `bytes` written from `basis` (an incremental update of the file
+    /// it reads, or that file itself), starting from the decoded images `kept` from the
+    /// document's previous pool that `basis` leaves valid ([`KeptImages`]). Its own images can be
+    /// kept in turn ([`Self::kept_images`]). The caller vouches that `bytes` are what `basis`
+    /// writes: anything else could show an image of other bytes.
+    pub fn with_basis(
+        bytes: impl Into<Bytes>,
+        threads: usize,
+        config: RenderConfig,
+        parsed: Option<ParsedPdf>,
+        basis: pidf_cos::Document,
+        kept: Option<KeptImages>,
+    ) -> Self {
+        let mut pool = Self::with_mode(bytes.into(), threads, config, false, parsed);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !pool.is_inline()
+            && let Some(images) = kept.and_then(|kept| kept.carried_to(&basis, &pool.config))
+        {
+            // No worker has asked for the images yet: they do once the shared parse is ready.
+            *lock(&pool.shared.parser.images) = Some(images);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = kept;
+        pool.basis = Some(basis);
+        pool
+    }
+
+    /// This pool's decoded images, for the next pool of the document ([`Self::with_basis`]):
+    /// `None` for a pool not made by it, an inline pool (whose renderer keeps its own), and a
+    /// pool whose shared parse was retired.
+    pub fn kept_images(&self) -> Option<KeptImages> {
+        let basis = self.basis.clone()?;
+        if self.is_inline() {
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(KeptImages {
+            images: self.shared.parser.kept_images()?,
+            basis,
+            password: self.config.password.clone(),
+            jbig2_work: self.config.jbig2_work,
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = basis;
+            None
+        }
     }
 
     /// [`Self::new`], starting from `parsed` when it is of these bytes with this configuration's
@@ -352,6 +462,7 @@ impl RenderPool {
             retired_workers: Mutex::new(0),
             inline: None,
             caches_released: std::sync::atomic::AtomicBool::new(false),
+            basis: None,
         };
         for _ in 0..threads {
             pool.spawn_worker();
@@ -479,6 +590,16 @@ impl RenderPool {
             self.shared.releases.fetch_add(1, Ordering::AcqRel);
             self.wake_workers();
         }
+    }
+
+    /// How many images this pool's workers decoded (the decoded-image cache's misses), for
+    /// diagnostics and tests: after an edit, what drawing the pages again decoded that the
+    /// pool before it had decoded already ([`KeptImages`]). 0 for an inline pool.
+    pub fn image_decodes(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.shared.image_decodes.load(Ordering::Relaxed);
+        #[cfg(target_arch = "wasm32")]
+        0
     }
 
     /// How many bytes the decoded images shared by the pool's workers hold (diagnostics; a
@@ -718,8 +839,8 @@ fn release_if_asked(shared: &Shared, seen: &mut u64, parsed: Option<&(Option<Arc
         return;
     }
     *seen = now;
-    if let Some((_, cache, shared_generation)) = parsed {
-        cache.release(shared.parser.shared_images().filter(|_| *shared_generation));
+    if let Some((pdf, cache, shared_generation)) = parsed {
+        cache.release(shared.parser.shared_images(pdf.as_deref()).filter(|_| *shared_generation));
         #[cfg(test)]
         shared.worker_releases.fetch_add(1, Ordering::Relaxed);
     }
@@ -842,7 +963,7 @@ pub(super) fn worker(
                         }) {
                             Some(pdf) => {
                                 let shared_generation = pdf.is_some();
-                                let images = shared.parser.shared_images().filter(|_| shared_generation);
+                                let images = shared.parser.shared_images(pdf.as_deref()).filter(|_| shared_generation);
                                 (pdf, WorkerCache::new(images), shared_generation)
                             }
                             None => {
@@ -932,7 +1053,6 @@ pub(super) fn worker(
                 cache.refresh_if_full();
                 let settings = warning_settings(&worker_settings(&config, &request_cancelled), warnings.clone());
                 lock(&warnings).clear();
-                #[cfg(test)]
                 let decodes = hayro::hayro_interpret::image_decodes_on_this_thread();
                 let r = catch_unwind(AssertUnwindSafe(|| {
                     #[cfg(test)]
@@ -945,7 +1065,6 @@ pub(super) fn worker(
                     }
                 }))
                 .unwrap_or_else(|panic| Err((format!("renderer crashed on page {}: {}", req.page + 1, panic_message(&panic)), true)));
-                #[cfg(test)]
                 shared.image_decodes.fetch_add(hayro::hayro_interpret::image_decodes_on_this_thread().saturating_sub(decodes), Ordering::Relaxed);
                 let request_warnings = take_warnings(&warnings);
                 // If the watchdog cleared our slot meanwhile, it already answered for this request

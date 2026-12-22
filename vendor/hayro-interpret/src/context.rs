@@ -271,6 +271,10 @@ impl<'a> InterpreterCache<'a> {
 /// each. A thread that needs an image another one is decoding waits for it. The keys hold
 /// where an image's dictionary lies in memory: share these only among the caches of one parsed
 /// document, and drop them with it.
+///
+/// PiDF patch (112): or bind them to a parse's bytes ([`Self::for_data`]) and hand them on to the
+/// next parse of the document through [`Self::carry_over`], which keeps the images an edit left
+/// alone.
 #[derive(Clone)]
 pub struct DecodedImages(DecodedImageCache);
 
@@ -295,6 +299,26 @@ impl DecodedImages {
     /// pool reports what a document not on screen keeps).
     pub fn bytes(&self) -> usize {
         self.0.bytes()
+    }
+
+    /// PiDF patch (112): these images, for the caches of a parse whose bytes are `data` (the
+    /// whole document the parse reads, as it lies in memory). An image stored in them as an
+    /// indirect object is then keyed by its object number and where it lies in them, and kept
+    /// with every indirect object its decode could read, so that [`Self::carry_over`] can keep
+    /// it for the next parse. Unbound, every image is this parse's only, as before.
+    pub fn for_data(&self, data: &[u8]) -> Self {
+        Self(self.0.for_data(data))
+    }
+
+    /// PiDF patch (112): these images, for the next parse of the document: bytes that are these
+    /// parse's bytes followed by an incremental update, where the objects numbered so that
+    /// `changed` holds are the ones the update (or anything else since) changed, added or
+    /// removed. Every image that depends on such an object goes, and so does every image of the
+    /// last parse only (unbound, inline, or reaching too much); the rest stay. Handles of the
+    /// last parse stop reading and filling these. The caller must know the update is all that
+    /// changed: on a full rewrite, a repair or new keys, start from [`Self::new`] instead.
+    pub fn carry_over(&self, changed: impl Fn(u32) -> bool) -> Self {
+        Self(self.0.carry_over(changed))
     }
 }
 

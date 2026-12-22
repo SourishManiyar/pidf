@@ -2,9 +2,9 @@
 use super::check_refresh_panic;
 use super::{
     Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
-    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, guard, info_fields,
-    inspect_with_cos, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of,
-    sync_xfa_state, undrawn_notices, uses_scripts, working_and_display, write_incremental, xfa, xfa_sync_datasets,
+    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, display_bytes_shown, display_config,
+    guard, info_fields, inspect_with_cos, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions,
+    signatures_of, sync_xfa_state, undrawn_notices, uses_scripts, working_and_display, write_incremental, xfa, xfa_sync_datasets,
 };
 use crate::{EditNotice, MarkKind, print_preview_layers};
 
@@ -498,9 +498,7 @@ impl Session {
             return Self::refresh_links(doc);
         }
         // Metadata edits keep the renderer, which holds the working file anyway.
-        if scope != Scope::Metadata {
-            Self::release_working(doc);
-        }
+        let kept = if scope != Scope::Metadata { Self::release_working(doc) } else { None };
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
         // Comment, form-field (values and appearances) and metadata edits can't change `/Pages`:
         // they write annotation, field and document-information objects, never the page tree.
@@ -577,7 +575,7 @@ impl Session {
             // Handled above (content-only refresh); the arm keeps the match total.
             Scope::Content => return Self::refresh_content(doc, None),
         }
-        let crate::document::Refreshed { bytes, display, signatures } = working_and_display(
+        let crate::document::Refreshed { bytes, display, signatures, shown } = working_and_display(
             editor,
             !doc.signatures.is_empty(),
             |cos, bytes| signatures_of(cos, bytes, &doc.trust, &doc.sig_cache),
@@ -587,7 +585,7 @@ impl Session {
         doc.form = form;
         doc.display = display;
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        doc.renderer = display_pool(&doc.display, &doc.config, shown, kept);
         doc.bytes = bytes;
         Ok(())
     }
@@ -634,10 +632,10 @@ impl Session {
     /// from undo/redo, re-reads both: always correct, rarely paid). The cached display
     /// appearances are kept: content edits leave every annotation dictionary alone.
     fn refresh_content(doc: &mut Document, edit: Option<&Edit>) -> Result<(), EditError> {
-        Self::release_working(doc);
+        let kept = Self::release_working(doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
-        let crate::document::Refreshed { bytes, display, signatures } = working_and_display(
+        let crate::document::Refreshed { bytes, display, signatures, shown } = working_and_display(
             editor,
             !doc.signatures.is_empty(),
             |cos, bytes| signatures_of(cos, bytes, &doc.trust, &doc.sig_cache),
@@ -652,7 +650,7 @@ impl Session {
         doc.info.file_size = bytes.len();
         doc.display = display;
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        doc.renderer = display_pool(&doc.display, &doc.config, shown, kept);
         doc.bytes = bytes;
         doc.fonts_stale = true;
         Ok(())
@@ -666,8 +664,13 @@ impl Session {
     /// A failed edit rolls back and refreshes again, which replaces all three; where a refresh
     /// still fails, [`Self::show_released`] draws the original rather than nothing. Save writes
     /// from the editor, never from these.
-    pub(crate) fn release_working(doc: &mut Document) {
-        let Some(original) = doc.editor.as_ref().map(|e| e.cos.source_bytes()) else { return };
+    ///
+    /// Returns the decoded images of the pool let go, for the refresh's new pool to keep those
+    /// the edit left valid (perf audit A1 step 1, [`display_pool`]). A refresh that fails drops
+    /// them: the rollback's pool starts from none.
+    pub(crate) fn release_working(doc: &mut Document) -> Option<pidf_render::KeptImages> {
+        let original = doc.editor.as_ref().map(|e| e.cos.source_bytes())?;
+        let kept = doc.renderer.kept_images();
         // Dropping the pool stops its workers; each lets go of the file when it exits.
         doc.renderer = RenderPool::new_inline(Arc::new(Vec::new()), doc.config.clone());
         doc.display = original.clone();
@@ -681,6 +684,7 @@ impl Session {
         }
         #[cfg(test)]
         check_refresh_panic();
+        kept
     }
 
     /// After a refresh failed: draw the display bytes it left (the original, once released),
@@ -707,7 +711,7 @@ impl Session {
         if let Some(editor) = doc.editor.as_mut() {
             editor.appearances.clear();
         }
-        Self::release_working(doc);
+        let kept = Self::release_working(doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
         // An unsigned document's working file and display copy are written as one file (see
@@ -715,7 +719,7 @@ impl Session {
         // so its display copy is written after it, below.
         let together = if doc.signatures.is_empty() { crate::document::working_and_display_together(editor, &doc.captions) } else { None };
         let bytes = match &together {
-            Some((bytes, _)) => bytes.clone(),
+            Some((bytes, ..)) => bytes.clone(),
             None if editor.cos.is_modified() => {
                 pidf_cos::Bytes::from(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
             }
@@ -752,15 +756,32 @@ impl Session {
             doc.links = OnceLock::new();
         }
         let mut signatures = signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache);
-        doc.display = match together {
+        let (display, shown) = match together {
             // The edit left no signature: nothing drawn depends on the working file.
-            Some((_, display)) if signatures.is_empty() => display,
-            _ => display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions),
+            Some((_, display, shown)) if signatures.is_empty() => (display, Some(shown)),
+            _ => display_bytes_shown(Some(editor), &bytes, &mut signatures, &doc.captions, || {}),
         };
+        doc.display = display;
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        doc.renderer = display_pool(&doc.display, &doc.config, shown, kept);
         doc.bytes = bytes;
         Ok(())
+    }
+}
+
+/// The render pool of an edit's display bytes `display`, written from `shown` (perf audit A1
+/// step 1): it keeps the decoded images of the pool before the edit (`kept`) that no object the
+/// edit changed was read for, so pages redraw without decoding those again
+/// (`RenderPool::with_basis`). Without `shown`, nothing is kept.
+fn display_pool(
+    display: &pidf_cos::Bytes,
+    config: &pidf_render::RenderConfig,
+    shown: Option<pidf_cos::Document>,
+    kept: Option<pidf_render::KeptImages>,
+) -> RenderPool {
+    match shown {
+        Some(basis) => RenderPool::with_basis(display.clone(), render_threads(), display_config(config), None, basis, kept),
+        None => RenderPool::new(display.clone(), render_threads(), display_config(config)),
     }
 }
 

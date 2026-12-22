@@ -167,7 +167,7 @@ pub use comments::{SummarySort, comment_kind, comment_summary, comment_type_name
 use document::page_runs;
 pub use document::{Document, EditNotice, TextNotice, display_bytes_for, render_password_for};
 use document::{
-    carry_verdict_marks, display_bytes, display_bytes_then, info_fields, recovered_render_password, same_pages, shown_under_redactions,
+    carry_verdict_marks, display_bytes, display_bytes_shown, info_fields, recovered_render_password, same_pages, shown_under_redactions,
     undrawn_notices, working_and_display,
 };
 pub use edit::{BATCH_LABELS, EDIT_LABELS, Edit};

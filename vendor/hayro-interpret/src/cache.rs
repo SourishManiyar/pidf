@@ -111,12 +111,28 @@ impl Cache {
 /// PiDF patch (108): one cache can serve several threads (`DecodedImages`, which a render
 /// pool's workers share): a thread that needs an image another thread is decoding waits for
 /// that decode instead of decoding the image as well (see [`DecodedEntry::Pending`]).
+///
+/// PiDF patch (112): one cache can serve several parses of one document, its bytes before and
+/// after an edit, which appends an incremental update and leaves the bytes before it as they
+/// were. A handle bound to one parse's bytes ([`Self::for_data`]) keys an image stored in them
+/// as an indirect object by its object number and where its dictionary lies in those bytes, not
+/// in memory, so the same image of the next parse finds it; each entry keeps the indirect
+/// objects its decode could read ([`KeptEntry::deps`]). Before the next parse uses the cache,
+/// [`Self::carry_over`] drops every entry that depends on an object the edit changed or added,
+/// and every entry kept per parse, and returns a handle of the cache's next epoch: a handle of an
+/// earlier epoch (a render of the replaced parse still under way) neither reads nor fills it.
 #[derive(Clone)]
 pub(crate) struct DecodedImageCache {
     inner: Arc<DecodedImageShared>,
     /// Whether the render this handle serves is a preview (`InterpreterSettings::preview`).
     /// Part of every key, so a preview's entries are never handed to a final render.
     pub(crate) preview: bool,
+    /// PiDF patch (112): the epoch of the cache this handle reads and fills (see
+    /// [`Self::carry_over`]).
+    epoch: u64,
+    /// PiDF patch (112): the address and length of the bytes of the parse this handle serves,
+    /// once bound to them ([`Self::for_data`]).
+    data: Option<(usize, usize)>,
 }
 
 /// PiDF patch: what a decoded image depends on. Two images share an entry only when all of
@@ -125,6 +141,9 @@ pub(crate) struct DecodedImageCache {
 ///   stream's data follows its dictionary, so this tells apart streams whose dictionaries are
 ///   byte for byte the same (two uncompressed images of one size), which `dict_hash` alone
 ///   would not; the data stays put for as long as the document (and so this cache) lives;
+///   PiDF patch (112): with `in_file`, `dict_at` is where it lies in the bytes of the parse
+///   (`DecodedImageCache::for_data`), the same in the next parse of an edited document for an
+///   object the edit left alone, else its address in memory, which only this parse has;
 /// - the dictionary's bytes (`dict_hash`: `/Decode`, `/ColorSpace`, `/SMask`, `/Mask`,
 ///   `/BitsPerComponent`, filters, …) and its object (`obj`: the decryption key depends on it);
 /// - whether it is decoded as a mask, a stencil mask, raster or mask output, interpolation,
@@ -140,6 +159,8 @@ pub(crate) struct DecodedImageCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DecodedImageKey {
     pub(crate) mask_output: bool,
+    /// PiDF patch (112): `dict_at` is an offset into the parse's bytes, for an indirect object.
+    pub(crate) in_file: bool,
     pub(crate) dict_at: usize,
     pub(crate) dict_len: usize,
     pub(crate) dict_hash: u128,
@@ -290,16 +311,23 @@ struct DecodedImageCacheInner {
     bytes: usize,
     /// PiDF patch (32): how many keyed decodes ran (cache misses).
     decodes: usize,
+    /// PiDF patch (112): the epoch handles must be of to read and fill the cache
+    /// (`DecodedImageCache::carry_over`).
+    epoch: u64,
     /// PiDF patch (82): how many of `decodes` were of masks (keys with `mask_output`).
     mask_decodes: usize,
 }
 
 /// PiDF patch (110): when a kept entry was last used ([`DecodedImageCacheInner::by_use`]), and
 /// what it counts towards the budget.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct KeptEntry {
     used: u64,
     size: usize,
+    /// PiDF patch (112): the indirect objects (number, generation) the decode could read, the
+    /// image's own first; `None` for an entry of this parse only (not `in_file`, or its objects
+    /// couldn't all be found), which the next epoch never uses.
+    deps: Option<Arc<[(i32, i32)]>>,
 }
 
 impl DecodedImageCacheInner {
@@ -328,7 +356,7 @@ impl DecodedImageCacheInner {
 
     /// PiDF patch (110): keep `entry` for `key`, counting `size` bytes, in place of any entry it
     /// had, dropping the least recently used entries until it fits in `budget`.
-    fn keep(&mut self, key: DecodedImageKey, entry: DecodedEntry, size: usize, budget: usize) {
+    fn keep(&mut self, key: DecodedImageKey, entry: DecodedEntry, size: usize, budget: usize, deps: Option<Arc<[(i32, i32)]>>) {
         self.forget(&key);
         while self.bytes.saturating_add(size) > budget {
             let Some((_, oldest)) = self.by_use.pop_first() else {
@@ -344,7 +372,7 @@ impl DecodedImageCacheInner {
         let now = self.clock;
         self.clock = now.wrapping_add(1);
         self.by_use.insert(now, key);
-        self.kept.insert(key, KeptEntry { used: now, size });
+        self.kept.insert(key, KeptEntry { used: now, size, deps });
         self.bytes = self.bytes.saturating_add(size);
         self.map.insert(key, entry);
     }
@@ -355,7 +383,66 @@ impl DecodedImageCache {
         Self {
             inner: Arc::default(),
             preview: false,
+            epoch: 0,
+            data: None,
         }
+    }
+
+    /// PiDF patch (112): this handle, for a parse whose bytes are `data`: images stored in them
+    /// as indirect objects get keys the next parse of the document, after an edit, shares.
+    pub(crate) fn for_data(&self, data: &[u8]) -> Self {
+        Self {
+            data: Some((data.as_ptr() as usize, data.len())),
+            ..self.clone()
+        }
+    }
+
+    /// PiDF patch (112): where the dictionary `dict` lies in the bytes of this handle's parse,
+    /// `None` when it isn't in them or the handle isn't bound to them.
+    pub(crate) fn offset_in_data(&self, dict: &[u8]) -> Option<usize> {
+        let (start, len) = self.data?;
+        let at = (dict.as_ptr() as usize).checked_sub(start)?;
+        (at.checked_add(dict.len())? <= len).then_some(at)
+    }
+
+    /// PiDF patch (112): the cache for the next parse of the document, whose objects numbered
+    /// so that `changed` holds are the ones an edit changed or added (or removed): every entry
+    /// that depends on one of them is dropped, and so is every entry of the last parse only.
+    /// Handles of earlier epochs stop reading and filling it, so a render of the last parse
+    /// still under way can't put an image of the old bytes back. The handle returned is of the
+    /// new epoch, bound to no bytes yet ([`Self::for_data`]). A poisoned lock gives a new, empty
+    /// cache.
+    pub(crate) fn carry_over(&self, changed: impl Fn(u32) -> bool) -> Self {
+        let Ok(mut locked) = self.inner.state.lock() else {
+            return Self::new();
+        };
+        locked.epoch = locked.epoch.wrapping_add(1);
+        let gone: Vec<DecodedImageKey> = locked
+            .kept
+            .iter()
+            .filter(|(_, kept)| {
+                kept.deps.as_ref().is_none_or(|deps| {
+                    // A negative number can't be an object an edit wrote; kept to be safe.
+                    deps.iter().any(|&(num, _)| u32::try_from(num).map_or(true, &changed))
+                })
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in &gone {
+            locked.forget(key);
+        }
+        Self {
+            inner: self.inner.clone(),
+            preview: false,
+            epoch: locked.epoch,
+            data: None,
+        }
+    }
+
+    /// PiDF patch (112): how many images (and kept failures) the cache holds, for tests.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.state.lock().map(|locked| locked.kept.len()).unwrap_or(0)
     }
 
     /// PiDF patch (32): how many decodes the cache was asked to keep (its misses), for
@@ -391,21 +478,23 @@ impl DecodedImageCache {
     /// The same cache, for a preview (`true`) or a final render.
     pub(crate) fn for_render(&self, preview: bool) -> Self {
         Self {
-            inner: self.inner.clone(),
             preview,
+            ..self.clone()
         }
     }
 
     /// The decoded image for `key`, from the cache or from `f`, which decodes reporting its
     /// warnings to the sink it is handed. `None` as the key decodes without the cache.
     /// PiDF patch (91): `sink` gets the warnings of the decode, or those of the failed
-    /// decode kept for `key`.
+    /// decode kept for `key`. PiDF patch (112): `deps` gives the indirect objects the decode
+    /// could read, asked for only when a decode of an `in_file` key is kept.
     pub(crate) fn get_or_insert_with<T: Clone + Send + Sync + 'static>(
         &self,
         key: Option<DecodedImageKey>,
         budget: usize,
         size_of: impl FnOnce(&T) -> usize,
         sink: &WarningSinkFn,
+        deps: impl FnOnce() -> Option<Vec<(i32, i32)>>,
         f: impl FnOnce(&WarningSinkFn) -> Option<T>,
     ) -> Option<T> {
         let Some(key) = key else { return f(sink) };
@@ -413,6 +502,12 @@ impl DecodedImageCache {
         let Ok(mut locked) = self.inner.state.lock() else {
             return f(sink);
         };
+        // PiDF patch (112): a handle of an earlier epoch serves a parse the cache was carried
+        // over from: what it would read may have changed, and what it decodes may be stale.
+        if locked.epoch != self.epoch {
+            drop(locked);
+            return f(sink);
+        }
         // Fast path: a hit clones the pixels without decoding, and a kept failure reports its
         // warnings again without decoding. PiDF patch (108): an image another thread is
         // decoding is waited for (see `DecodedEntry::Pending`), and a miss marks the decode
@@ -437,6 +532,11 @@ impl DecodedImageCache {
                 }
                 Some(DecodedEntry::Pending) if DECODING.with(std::cell::Cell::get) == 0 => {
                     match self.inner.ended.wait(locked) {
+                        // PiDF patch (112): carried over meanwhile, as above.
+                        Ok(relocked) if relocked.epoch != self.epoch => {
+                            drop(relocked);
+                            return f(sink);
+                        }
                         Ok(relocked) => locked = relocked,
                         Err(_) => return f(sink),
                     }
@@ -470,9 +570,15 @@ impl DecodedImageCache {
         };
         IMAGE_DECODES.with(|decodes| decodes.set(decodes.get().saturating_add(1)));
         let reported = reported.load(Ordering::Relaxed);
+        // PiDF patch (112): found before the lock is taken, reading objects of the document.
+        let deps: Option<Arc<[(i32, i32)]>> = if key.in_file { deps().map(Into::into) } else { None };
         let Ok(mut locked) = self.inner.state.lock() else {
             return val;
         };
+        // PiDF patch (112): carried over while decoding: this decode may be of the old bytes.
+        if locked.epoch != self.epoch {
+            return val;
+        }
         locked.decodes = locked.decodes.saturating_add(1);
         if key.mask_output {
             locked.mask_decodes = locked.mask_decodes.saturating_add(1);
@@ -511,7 +617,7 @@ impl DecodedImageCache {
         // PiDF patch (110): the least recently used entries make room; an entry replaced (a
         // failure another thread kept) gives its bytes back, and decodes under way keep their
         // marks (108).
-        locked.keep(key, entry, size, budget);
+        locked.keep(key, entry, size, budget, deps);
         val
     }
 }
@@ -634,6 +740,7 @@ mod decoded_image_cache_tests {
     fn key() -> DecodedImageKey {
         DecodedImageKey {
             mask_output: false,
+            in_file: false,
             dict_at: 1,
             dict_len: 1,
             dict_hash: 1,
@@ -661,7 +768,7 @@ mod decoded_image_cache_tests {
                 let (cache, sink, started) = (cache.clone(), sink.clone(), started.clone());
                 std::thread::spawn(move || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        cache.get_or_insert_with(Some(key()), 1 << 20, Vec::len, &sink, |_| {
+                        cache.get_or_insert_with(Some(key()), 1 << 20, Vec::len, &sink, || None, |_| {
                             started.wait();
                             std::thread::sleep(std::time::Duration::from_millis(50));
                             assert!(!panics, "injected decode panic");
@@ -675,7 +782,7 @@ mod decoded_image_cache_tests {
             // The other thread's decode is under way: this one waits for it.
             started.wait();
             let mut decoded_here = false;
-            let got = cache.get_or_insert_with(Some(key()), 1 << 20, Vec::len, &sink, |_| {
+            let got = cache.get_or_insert_with(Some(key()), 1 << 20, Vec::len, &sink, || None, |_| {
                 decoded_here = true;
                 Some(vec![9_u8])
             });
@@ -699,7 +806,7 @@ mod decoded_image_cache_tests {
     fn draw(cache: &DecodedImageCache, n: usize) -> bool {
         let sink: WarningSinkFn = Arc::new(|_| {});
         let mut decoded = false;
-        let got = cache.get_or_insert_with(Some(key_of(n)), 30, Vec::len, &sink, |_| {
+        let got = cache.get_or_insert_with(Some(key_of(n)), 30, Vec::len, &sink, || None, |_| {
             decoded = true;
             Some(vec![n as u8; 10])
         });
@@ -739,7 +846,7 @@ mod decoded_image_cache_tests {
         };
         let fail = |cache: &DecodedImageCache| {
             let mut decoded = false;
-            let got: Option<Vec<u8>> = cache.get_or_insert_with(Some(key_of(9)), 400, Vec::len, &sink, |sink| {
+            let got: Option<Vec<u8>> = cache.get_or_insert_with(Some(key_of(9)), 400, Vec::len, &sink, || None, |sink| {
                 decoded = true;
                 sink(InterpreterWarning::ImageDecodeFailure);
                 None
@@ -750,7 +857,7 @@ mod decoded_image_cache_tests {
         let image = |cache: &DecodedImageCache, n: usize| {
             let sink: WarningSinkFn = Arc::new(|_| {});
             let mut decoded = false;
-            cache.get_or_insert_with(Some(key_of(n)), 400, Vec::len, &sink, |_| {
+            cache.get_or_insert_with(Some(key_of(n)), 400, Vec::len, &sink, || None, |_| {
                 decoded = true;
                 Some(vec![0_u8; 100])
             });
@@ -776,7 +883,7 @@ mod decoded_image_cache_tests {
         let decoder = {
             let (cache, sink, started, finish) = (cache.clone(), sink.clone(), started.clone(), finish.clone());
             std::thread::spawn(move || {
-                cache.get_or_insert_with(Some(key_of(0)), 30, Vec::len, &sink, |_| {
+                cache.get_or_insert_with(Some(key_of(0)), 30, Vec::len, &sink, || None, |_| {
                     started.wait();
                     finish.wait();
                     Some(vec![7_u8; 10])
@@ -799,7 +906,7 @@ mod decoded_image_cache_tests {
             let (cache, sink) = (cache.clone(), sink.clone());
             std::thread::spawn(move || {
                 let mut decoded = false;
-                let got = cache.get_or_insert_with(Some(key_of(0)), 30, Vec::len, &sink, |_| {
+                let got = cache.get_or_insert_with(Some(key_of(0)), 30, Vec::len, &sink, || None, |_| {
                     decoded = true;
                     Some(vec![1_u8; 10])
                 });
@@ -812,5 +919,56 @@ mod decoded_image_cache_tests {
         let locked = cache.inner.state.lock().expect("not poisoned");
         assert!(matches!(locked.map.get(&key_of(0)), Some(DecodedEntry::Decoded(_))), "kept once decoded");
         assert_eq!((locked.bytes, locked.kept.len()), (30, 3));
+    }
+
+    /// PiDF patch (112): image `n` keyed in the file, depending on objects `deps`.
+    fn in_file(n: usize) -> DecodedImageKey {
+        DecodedImageKey { in_file: true, ..key_of(n) }
+    }
+
+    fn keep(cache: &DecodedImageCache, key: DecodedImageKey, deps: Option<Vec<(i32, i32)>>, pixels: u8) -> Option<Vec<u8>> {
+        let sink: WarningSinkFn = Arc::new(|_| {});
+        cache.get_or_insert_with(Some(key), 1 << 20, Vec::len, &sink, || deps, |_| Some(vec![pixels]))
+    }
+
+    /// PiDF patch (112): carried over to the next parse, the cache keeps the images whose
+    /// dependencies the edit left alone, and drops those that read a changed object, those with
+    /// no dependencies (this parse's only) and those not keyed in the file.
+    #[test]
+    fn carrying_over_keeps_only_images_that_read_no_changed_object() {
+        let cache = DecodedImageCache::new();
+        keep(&cache, in_file(1), Some(vec![(10, 0), (11, 0)]), 1);
+        keep(&cache, in_file(2), Some(vec![(20, 0), (21, 0)]), 2);
+        keep(&cache, in_file(3), None, 3);
+        keep(&cache, key_of(4), Some(vec![(40, 0)]), 4);
+        assert_eq!(cache.len(), 4);
+        let next = cache.carry_over(|num| num == 21);
+        assert_eq!(next.len(), 1);
+        // The kept image is a hit; the others are decoded again.
+        assert_eq!(keep(&next, in_file(1), None, 9), Some(vec![1]));
+        assert_eq!(keep(&next, in_file(2), None, 9), Some(vec![9]));
+        assert_eq!(next.decodes(), 4 + 1);
+    }
+
+    /// PiDF patch (112): a handle of an earlier epoch (a render of the parse the cache was
+    /// carried over from) neither reads the cache nor fills it, even with a decode it began
+    /// before the carry-over.
+    #[test]
+    fn a_handle_of_an_earlier_epoch_neither_reads_nor_fills() {
+        let old = DecodedImageCache::new();
+        keep(&old, in_file(1), Some(vec![(10, 0)]), 1);
+        let next = old.carry_over(|_| false);
+        assert_eq!(keep(&old, in_file(1), Some(vec![(10, 0)]), 7), Some(vec![7]), "decoded, not read");
+        assert_eq!(keep(&old, in_file(2), Some(vec![(20, 0)]), 2), Some(vec![2]));
+        assert_eq!(next.len(), 1, "nothing put in");
+        // A decode of the old epoch under way while the cache is carried over isn't kept.
+        let sink: WarningSinkFn = Arc::new(|_| {});
+        let got = old.get_or_insert_with(Some(in_file(3)), 1 << 20, Vec::len, &sink, || Some(vec![(30, 0)]), |_| {
+            let _ = next.carry_over(|_| false);
+            Some(vec![3])
+        });
+        assert_eq!(got, Some(vec![3]));
+        assert_eq!(next.len(), 1);
+        assert_eq!(keep(&next, in_file(1), None, 9), Some(vec![9]), "a stale handle of the last epoch can't read either");
     }
 }
