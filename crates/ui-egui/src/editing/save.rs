@@ -539,6 +539,7 @@ impl PiDFApp {
 
     /// The working-file size from which File ▸ Save runs on a worker ([`BACKGROUND_SAVE_FROM`],
     /// lowered by tests).
+    #[cfg(not(target_arch = "wasm32"))]
     fn background_save_from(&self) -> usize {
         #[cfg(test)]
         if let Some(from) = self.background_save_from {
