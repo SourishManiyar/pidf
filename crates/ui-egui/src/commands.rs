@@ -200,11 +200,12 @@ impl PiDFApp {
             "file.clear_recent" if self.recent.is_empty() => self.notify_tr("No recent files"),
             "file.clear_recent" => self.recent.clear(),
             "file.pin_folder" => self.pin_folder_dialog(),
+            // On a worker: a large file's write and flush don't hold the window (perf audit A2).
             "file.save" => {
-                self.save_active(SaveTarget::InPlace);
+                self.save_active_in_background(SaveTarget::InPlace);
             }
             "file.save_as" => {
-                self.save_active(SaveTarget::As);
+                self.save_active_in_background(SaveTarget::As);
             }
             "file.close" => {
                 if let Some(i) = active {

@@ -75,7 +75,7 @@ pub use editing::download_mime_type;
 /// 1440-wide screen at 150 % scaling, the tightest common half-screen split on Windows; the mode
 /// bar, tab strip and notice bars adapt below the old 820 minimum (#1913).
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 520.0];
-pub use editing::{CloseRequest, SaveTarget};
+pub use editing::{CloseRequest, SaveMode, SaveTarget};
 pub use files::{ExtractDraft, FilePurpose, FileRequest, RotateDraft, SplitDraft, SplitMode, SplitPlan};
 pub use recovery::{AUTOSAVE_SECS, RecoveryMeta, RecoveryStore, default_dictionary_dir};
 use theme::{ThemeKind, ThemePreference};
@@ -720,6 +720,21 @@ pub struct PiDFApp {
     pub scan_clean_run: Option<scan_clean_ui::ScanCleanRun>,
     /// A background job's progress card (see [`widgets::progress_notice`]).
     pub progress_notice: Option<widgets::ProgressNotice>,
+    /// Saves running on a worker (File ▸ Save and Save As, [`SaveMode::Background`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) saves: Vec<editing::RunningSave>,
+    /// The progress card's label while it shows a save running.
+    #[cfg(not(target_arch = "wasm32"))]
+    saving_label: Option<String>,
+    /// Tests: the next save's worker waits for a message here before it starts.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) save_hold: Option<std::sync::mpsc::Receiver<()>>,
+    /// Tests: saves fail when they flush the file, as on a full disk.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) save_flush_fails: bool,
+    /// Tests: the working-file size from which File ▸ Save runs on a worker.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) background_save_from: Option<usize>,
     /// Pages copied or cut in Organize Pages, ready to paste (into any document).
     pub page_clipboard: Option<PageClip>,
     /// Copied comments (XFDF), to paste into this or another document (M14).

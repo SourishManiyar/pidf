@@ -35,6 +35,8 @@ pub struct Document {
     /// The generation last handed out by `autosave_snapshots`, or another one when storing that
     /// snapshot failed (`autosave_failed`), so it is due again.
     pub(crate) snapshot_generation: u64,
+    /// A save of it runs ([`crate::Session::begin_save`]): it is read-only until it ends.
+    pub(crate) saving: bool,
     /// Why the document cannot be edited (e.g. encryption), if so.
     pub read_only_reason: Option<String>,
     /// Interactive form fields of the current state (empty without a form).
@@ -549,6 +551,12 @@ impl Document {
 
     pub fn initial_view(&self) -> InitialView {
         self.editor.as_ref().map(|e| pidf_organize::initial_view(&e.cos)).unwrap_or_default()
+    }
+
+    /// A save of this document is running ([`crate::Session::begin_save`]): it can't be changed
+    /// until the save ends.
+    pub fn is_saving(&self) -> bool {
+        self.saving
     }
 
     /// Signed: at least one signature field holds a signature.

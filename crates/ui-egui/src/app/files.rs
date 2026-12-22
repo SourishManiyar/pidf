@@ -1090,9 +1090,21 @@ impl PiDFApp {
         }
     }
 
-    pub fn close_tab(&mut self, index: usize) {
+    pub fn close_tab(&mut self, mut index: usize) {
         if index >= self.views.len() {
             return;
+        }
+        // A save of the document running on a worker ends first: closing never cuts it off, and
+        // never drops what it is writing. The tab is found again afterwards, wherever it is.
+        if let Some(view) = self.views.get(index)
+            && self.saving_document(view.id)
+        {
+            let (id, key) = (view.id, view.view_key());
+            self.wait_for_save(id);
+            match self.tab_with_key(key) {
+                Some(i) => index = i,
+                None => return,
+            }
         }
         self.remember_view(index);
         let view = self.views.remove(index);

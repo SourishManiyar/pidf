@@ -22,6 +22,7 @@ use crate::{
 mod editing;
 mod files;
 mod save;
+pub use save::{SaveJob, SavedFile};
 mod view;
 
 #[derive(Default)]

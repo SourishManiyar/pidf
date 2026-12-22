@@ -204,6 +204,9 @@ impl PiDFApp {
     /// Returns false while the existing save/discard/cancel prompt needs a decision, or while an
     /// OCR review is still to be accepted or rejected.
     pub(crate) fn request_quit(&mut self, ctx: &egui::Context) -> bool {
+        // A save running on a worker ends first: quitting never cuts it off, and a document it
+        // leaves unsaved (it failed) is asked about below.
+        self.wait_for_saves();
         if self.hold_for_any_ocr_review() {
             ctx.request_repaint();
             false
@@ -260,6 +263,8 @@ impl PiDFApp {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        // As for Quit: a running save ends before anything is asked or closed.
+        self.wait_for_saves();
         if !self.allow_quit && self.hold_for_any_ocr_review() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if !self.allow_quit && self.first_dirty().is_some() {

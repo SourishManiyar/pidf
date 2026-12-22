@@ -13,13 +13,15 @@ pub use close::CloseRequest;
 pub use save::PendingLock;
 #[cfg(not(target_arch = "wasm32"))]
 pub use save::PendingOverwrite;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use save::RunningSave;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use save::download;
 #[doc(hidden)]
 pub use save::download_mime_type;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use save::in_document_folder;
-pub use save::{SaveTarget, write_atomically};
+pub use save::{SaveMode, SaveTarget, write_atomically};
 #[cfg(test)]
 pub(crate) use save::{is_mail_temp_copy, save_dialog_folder};
 #[cfg(test)]
@@ -568,7 +570,7 @@ impl PiDFApp {
             Some(crate::canvas::ViewAction::InsertFromFileAt(at)) => self.insert_from_file_at(Some(at)),
             Some(crate::canvas::ViewAction::ReplacePages) => self.replace_pages_dialog(),
             Some(crate::canvas::ViewAction::Save) => {
-                self.save_active(SaveTarget::InPlace);
+                self.save_active_in_background(SaveTarget::InPlace);
             }
             Some(crate::canvas::ViewAction::Extract) => self.open_extract_dialog(),
             Some(crate::canvas::ViewAction::Split) => self.dialog = Some(crate::Dialog::Split),

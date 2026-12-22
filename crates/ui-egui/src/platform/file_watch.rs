@@ -376,6 +376,10 @@ impl PiDFApp {
                 found.insert(0, held);
             }
         }
+        // A document being saved on a worker is having its file written by PiDF: what the watcher
+        // finds there meanwhile is that write (or is overwritten by it), never a version to load.
+        // The save's end records the version it wrote (`known_now`).
+        found.retain(|c| !self.saving_document(c.doc));
         for c in found {
             self.file_changed(c);
         }
@@ -695,5 +699,49 @@ mod tests {
         assert_eq!(d.path.as_deref(), Some(new_path.as_str()));
         assert_eq!(d.info.pages.len(), 2, "the old file's version was not applied to the new one");
         assert!(d.can_undo().is_some() && !d.dirty, "the saved document and its history stay");
+    }
+}
+
+/// Perf audit A2: a save running on a worker writes the document's file; what the watcher finds
+/// there meanwhile is never loaded over the document.
+#[cfg(test)]
+mod saving_tests {
+    use super::*;
+    use crate::SaveTarget;
+
+    #[test]
+    fn a_file_being_saved_is_not_reloaded_from_what_the_watcher_finds() {
+        let dir = std::env::temp_dir().join(format!("pidf-watch-saving-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = PiDFApp::new();
+        app.background_save_from = Some(0);
+        let original = app.session.create_blank(200.0, 300.0, 1).unwrap();
+        let path = dir.join("doc.pdf").to_string_lossy().into_owned();
+        std::fs::write(&path, original.as_slice()).unwrap();
+        app.open_path(&path);
+        app.active = Some(0);
+        assert!(app.apply_edit(pidf_engine::Edit::SetInfo { key: "Title".into(), value: "Mine".into() }));
+        app.ctx = Some(egui::Context::default());
+        let (tx, hold) = mpsc::channel();
+        app.save_hold = Some(hold);
+        assert!(!app.save_active_in_background(SaveTarget::InPlace));
+        // Another version lands in the file while the save runs, and the watcher finds it.
+        let other = app.session.create_blank(200.0, 300.0, 3).unwrap();
+        std::fs::write(&path, other.as_slice()).unwrap();
+        let id = app.views[0].id;
+        let found = Changed { doc: id, path: path.clone(), epoch: app.watch.epoch(id), stamp: Stamp::at(&path).unwrap(), bytes: other };
+        app.watch.found.lock().unwrap().push(found);
+        app.watch_files();
+        let doc = app.session.get(id).unwrap();
+        assert_eq!((doc.info.pages.len(), doc.info.title.as_deref()), (1, Some("Mine")), "not reloaded");
+        assert!(!app.views[0].disk_changed, "nor offered");
+        tx.send(()).unwrap();
+        app.wait_for_saves();
+        let doc = app.session.get(id).unwrap();
+        assert!(!doc.dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), doc.bytes.as_slice(), "the file holds the document saved");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

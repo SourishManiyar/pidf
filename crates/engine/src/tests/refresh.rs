@@ -186,3 +186,78 @@ fn a_failed_write_on_the_writer_thread_rolls_the_edit_back() {
     s.undo(id).unwrap();
     assert!(s.get(id).unwrap().info.annotations.is_empty(), "the edit before it is still the one to undo");
 }
+
+/// Step 4: a save job runs on another thread, writes what Save writes, and marking it saved
+/// takes the document its check reopened instead of opening the file again: one pidf-cos open
+/// per save where there were two (counted).
+#[test]
+fn a_save_job_runs_elsewhere_and_marking_saved_opens_nothing_again() {
+    let (mut s, id) = session_with(2);
+    s.apply(id, square(0, 20.0)).unwrap();
+    let expected = s.save_bytes(id).unwrap();
+    // The way Save went before: bytes, check, mark saved: two opens.
+    {
+        let (mut old, old_id) = session_with(2);
+        old.apply(old_id, square(0, 20.0)).unwrap();
+        let opens = pidf_cos::Document::opens_on_this_thread();
+        let bytes = old.save_bytes(old_id).unwrap();
+        old.check_save(old_id, &bytes).unwrap();
+        old.mark_saved(old_id, bytes, None).unwrap();
+        assert_eq!(pidf_cos::Document::opens_on_this_thread() - opens, 2);
+    }
+    let job = s.save_job(id, false).unwrap();
+    s.begin_save(id).unwrap();
+    let opens_before = pidf_cos::Document::opens_total();
+    let saved = std::thread::spawn(move || job.run()).join().unwrap().unwrap();
+    assert_eq!(saved.bytes.as_slice(), expected.as_slice(), "the job writes what Save writes");
+    let opens = pidf_cos::Document::opens_on_this_thread();
+    s.mark_saved_from(id, saved, Some("saved.pdf".into())).unwrap();
+    assert_eq!(pidf_cos::Document::opens_on_this_thread(), opens, "marking saved opens nothing");
+    assert!(pidf_cos::Document::opens_total() > opens_before, "the check opened the file, on the job's thread");
+    let doc = s.get(id).unwrap();
+    assert!(!doc.dirty && !doc.is_saving());
+    assert_eq!(doc.bytes.as_slice(), expected.as_slice());
+    assert_eq!(doc.path.as_deref(), Some("saved.pdf"));
+    // Editing goes on from the saved file, and undo still reaches back past the save.
+    s.apply(id, square(1, 20.0)).unwrap();
+    s.undo(id).unwrap();
+    s.undo(id).unwrap();
+    assert!(s.get(id).unwrap().info.annotations.is_empty());
+}
+
+/// Step 4: while a save runs the document can't change: edits, undo, redo, Revert and reloading
+/// are refused with the reason, and once the save ends (failed) they work again.
+#[test]
+fn a_document_being_saved_refuses_changes_with_the_reason() {
+    let (mut s, id) = session_with(1);
+    s.apply(id, square(0, 20.0)).unwrap();
+    s.begin_save(id).unwrap();
+    assert!(s.begin_save(id).is_err(), "one save at a time");
+    let refused = |e: EditError| matches!(&e, EditError::ReadOnly(m) if m.contains("being saved"));
+    assert!(refused(s.apply(id, square(0, 80.0)).unwrap_err()));
+    assert!(refused(s.undo(id).unwrap_err()));
+    assert!(refused(s.redo(id).unwrap_err()));
+    assert!(refused(s.revert(id).unwrap_err()));
+    assert!(s.reload(id, Arc::new(fixture(1))).is_err());
+    assert_eq!(s.get(id).unwrap().info.annotations.len(), 1, "nothing changed");
+    assert!(s.autosave_snapshots().is_empty(), "no snapshot of a document being saved");
+    s.end_save(id);
+    assert!(s.get(id).unwrap().dirty, "a save that ended without being marked leaves it unsaved");
+    assert_eq!(s.autosave_snapshots().len(), 1, "and due for its snapshot");
+    s.apply(id, square(0, 80.0)).unwrap();
+    assert_eq!(s.get(id).unwrap().info.annotations.len(), 2);
+}
+
+/// Step 4: a save job's result is only marked saved over the state it was taken from: had the
+/// document changed meanwhile, it stays unsaved, with the change.
+#[test]
+fn a_save_is_not_marked_over_a_document_that_changed() {
+    let (mut s, id) = session_with(1);
+    s.apply(id, square(0, 20.0)).unwrap();
+    let saved = s.save_job(id, false).unwrap().run().unwrap();
+    s.apply(id, square(0, 80.0)).unwrap();
+    assert!(s.mark_saved_from(id, saved, None).is_err());
+    let doc = s.get(id).unwrap();
+    assert!(doc.dirty, "still unsaved");
+    assert_eq!(doc.info.annotations.len(), 2, "with both squares");
+}

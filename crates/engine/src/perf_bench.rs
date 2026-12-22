@@ -105,19 +105,15 @@ fn perf_bench() {
     });
     // Save in its three parts, so the disk's flush (which varies run to run) stays apart.
     let mut saved = None;
-    measure("Save: serialize + check", || {
-        let bytes = s.save_bytes(id).unwrap();
-        s.check_save(id, &bytes).unwrap();
-        saved = Some(bytes);
-    });
+    measure("Save: serialize + check", || saved = Some(s.save_job(id, false).unwrap().run().unwrap()));
     let saved = saved.unwrap();
     measure("Save: write + fsync", || {
         use std::io::Write;
         let mut f = std::fs::File::create(&out).unwrap();
-        f.write_all(&saved).unwrap();
+        f.write_all(&saved.bytes).unwrap();
         f.sync_all().unwrap();
     });
-    measure("Save: mark saved (reopen)", || s.mark_saved(id, saved, Some(out.to_string_lossy().into_owned())).unwrap());
+    measure("Save: mark saved (reopen)", || s.mark_saved_from(id, saved, Some(out.to_string_lossy().into_owned())).unwrap());
     measure("  redraw page 6", || {
         redraw(&s, id, 5);
     });
