@@ -507,18 +507,32 @@ fn render_page<'a>(
         // what it covers. A gamma of 1, or a transparent page (laid over another raster), has
         // nothing to shape. When the first pass drew nothing that keeps its colours (a page of
         // text and line art), the second would draw nothing: it is skipped, and the gamma
-        // shapes every pixel, as an empty mask would have it do.
+        // shapes every pixel, as an empty mask would have it do. Otherwise the second pass is
+        // one render clipped to the box the first pass found those paints in (`kept_bounds`, the
+        // pictures of a page of text), which it draws nothing outside, so the gamma shapes
+        // everything there as it would under an empty mask (F-05). The clip keeps the render's
+        // own origin, running from it to the box's far corner: rendered from the box's corner
+        // instead (an offset, as tiles are), vello's single-precision edge coverage comes out a
+        // level apart on some antialiased edges at fractional scales, and the pictures' surround
+        // would no longer be the pixels it was.
         if let Some(params) = reading.params.filter(|p| p.gamma.is_some_and(|g| g != 100) && !config.transparent) {
-            if report.kept_paints {
-                let mut mask = Pixels::zeroed(w.into(), h.into()).ok_or_else(|| format!("page {} is too large to render", req.page + 1))?;
-                let hide = color_replacement.map(|r| hayro::ColorReplacement { hide_paints: true, ..r });
-                let mask_settings = RenderSettings { bg_color: TRANSPARENT, color_replacement: hide, ..rs };
-                render_into(page, cache, &preview_settings, &mask_settings, mask.bytes_mut());
-                #[cfg(test)]
-                MASK_PASSES.with(|n| n.set(n.get() + 1));
-                crate::reading::dark_gamma(pixels.bytes_mut(), Some(&*mask), &params);
-            } else {
-                crate::reading::dark_gamma(pixels.bytes_mut(), None, &params);
+            match report.kept_bounds {
+                Some(bounds) => {
+                    let [x, y, bw, bh] = bounds;
+                    // Within the render (`kept_bounds` is clipped to it), so the sums fit.
+                    let (bw, bh) = if full_page_picture_pass() { (w, h) } else { (x.saturating_add(bw).min(w), y.saturating_add(bh).min(h)) };
+                    let mut mask = Pixels::zeroed(bw.into(), bh.into()).ok_or_else(|| format!("page {} is too large to render", req.page + 1))?;
+                    let hide = color_replacement.map(|r| hayro::ColorReplacement { hide_paints: true, ..r });
+                    let mask_settings = RenderSettings { width: Some(bw), height: Some(bh), bg_color: TRANSPARENT, color_replacement: hide, ..rs };
+                    render_into(page, cache, &preview_settings, &mask_settings, mask.bytes_mut());
+                    #[cfg(test)]
+                    MASK_PASSES.with(|n| n.set(n.get() + 1));
+                    #[cfg(test)]
+                    MASK_PIXELS.with(|n| n.set(n.get() + usize::from(bw) * usize::from(bh)));
+                    let at = [0, 0, usize::from(bw), usize::from(bh)];
+                    crate::reading::dark_gamma_in_box(pixels.bytes_mut(), w.into(), &mask, at, &params);
+                }
+                None => crate::reading::dark_gamma(pixels.bytes_mut(), None, &params),
             }
         }
         Ok((w.into(), h.into(), pixels, None, None))
@@ -534,6 +548,18 @@ fn render_page<'a>(
 thread_local! {
     /// Tests: the dark mode's picture passes rendered on this thread.
     pub(crate) static MASK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the pixels those passes rendered.
+    pub(crate) static MASK_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: render the picture pass over the whole page, as before F-05, to compare.
+    pub(crate) static FULL_PAGE_PICTURE_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the picture pass covers the whole page (tests comparing against the old pass).
+fn full_page_picture_pass() -> bool {
+    #[cfg(test)]
+    return FULL_PAGE_PICTURE_PASS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 fn finish(req: RenderRequest, start: Stopwatch, r: Result<Output, (String, bool)>, warnings: Vec<RenderWarning>) -> RenderedPage {

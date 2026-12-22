@@ -241,10 +241,48 @@ fn parse_hex(name: &str, value: &str) -> Result<[u8; 3], String> {
 /// cover nothing, which shapes every pixel. Pages must have the same length; a mismatch, or a
 /// gamma of 1, leaves `page` as it is.
 pub(crate) fn dark_gamma(page: &mut [u8], mask: Option<&[u8]>, params: &ReadingParams) {
-    let Some(gamma) = params.gamma.filter(|g| *g != 100) else { return };
-    if mask.is_some_and(|mask| page.len() != mask.len()) {
+    let Some(tables) = gamma_tables(params) else { return };
+    match mask {
+        None => shape_all(page, &tables),
+        Some(mask) if mask.len() == page.len() => shape_under(page, mask, &tables),
+        Some(_) => {}
+    }
+}
+
+/// [`dark_gamma`] with a mask of only part of the page: `mask` covers the box `[x, y, w, h]` of a
+/// page `width` pixels wide, and holds nothing outside it (the picture pass drew nothing there).
+/// The same bytes as [`dark_gamma`] with a page-sized mask that is transparent outside the box:
+/// a blend weighted by a transparent mask is the table's value. A box past the page, or a mask
+/// or page of the wrong length, leaves `page` as it is.
+pub(crate) fn dark_gamma_in_box(page: &mut [u8], width: usize, mask: &[u8], [x, y, w, h]: [usize; 4], params: &ReadingParams) {
+    let Some(tables) = gamma_tables(params) else { return };
+    let row = width.saturating_mul(4);
+    let fits = width > 0
+        && page.len().is_multiple_of(row)
+        && x.checked_add(w).is_some_and(|end| end <= width)
+        && y.checked_add(h).is_some_and(|end| end <= page.len() / row)
+        && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(mask.len());
+    if !fits {
         return;
     }
+    let (box_x, box_w) = (x * 4, w * 4);
+    for (r, line) in page.chunks_exact_mut(row).enumerate() {
+        let Some(mask_row) = r.checked_sub(y).filter(|i| *i < h).and_then(|i| mask.get(i * box_w..(i + 1) * box_w)) else {
+            shape_all(line, &tables);
+            continue;
+        };
+        let (left, rest) = line.split_at_mut(box_x);
+        let (inside, right) = rest.split_at_mut(box_w);
+        shape_all(left, &tables);
+        shape_under(inside, mask_row, &tables);
+        shape_all(right, &tables);
+    }
+}
+
+/// The dark mode's per-channel tone tables, between that channel's page and text values; `None`
+/// for a gamma of 1 or none.
+fn gamma_tables(params: &ReadingParams) -> Option<[[u8; 256]; 3]> {
+    let gamma = params.gamma.filter(|g| *g != 100)?;
     let exponent = 100.0 / f32::from(gamma.clamp(DARK_GAMMA_RANGE.0, DARK_GAMMA_RANGE.1));
     // One table per channel, between that channel's page and text values.
     let table = |from: u8, to: u8| -> [u8; 256] {
@@ -262,24 +300,28 @@ pub(crate) fn dark_gamma(page: &mut [u8], mask: Option<&[u8]>, params: &ReadingP
         }
         t
     };
-    let tables = [0, 1, 2].map(|c| table(params.background[c], params.text[c]));
-    let Some(mask) = mask else {
-        // No mask: nothing keeps its colours, every pixel is shaped. The same bytes as an
-        // all-transparent mask gives (a blend weighted 255 to 0 is the table's value).
-        for px in page.as_chunks_mut::<4>().0 {
-            for (slot, t) in px.iter_mut().take(3).zip(&tables) {
-                *slot = t.get(usize::from(*slot)).copied().unwrap_or(*slot);
-            }
+    Some([0, 1, 2].map(|c| table(params.background[c], params.text[c])))
+}
+
+/// Shapes every pixel of `pixels`: nothing keeps its colours there. The same bytes as an
+/// all-transparent mask gives (a blend weighted 255 to 0 is the table's value).
+fn shape_all(pixels: &mut [u8], tables: &[[u8; 256]; 3]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        for (slot, t) in px.iter_mut().take(3).zip(tables) {
+            *slot = t.get(usize::from(*slot)).copied().unwrap_or(*slot);
         }
-        return;
-    };
-    for (px, m) in page.as_chunks_mut::<4>().0.iter_mut().zip(mask.as_chunks::<4>().0) {
+    }
+}
+
+/// Shapes `pixels` except where `mask` (as long) covers them, by its alpha.
+fn shape_under(pixels: &mut [u8], mask: &[u8], tables: &[[u8; 256]; 3]) {
+    for (px, m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(mask.as_chunks::<4>().0) {
         let [.., mask_alpha] = *m;
         let keep = u32::from(mask_alpha);
         if keep == 255 {
             continue;
         }
-        for (slot, t) in px.iter_mut().take(3).zip(&tables) {
+        for (slot, t) in px.iter_mut().take(3).zip(tables) {
             let v = *slot;
             let tv = t.get(usize::from(v)).copied().unwrap_or(v);
             // A blend of two bytes with weights summing to 255 stays a byte.

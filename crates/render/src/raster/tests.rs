@@ -12203,6 +12203,143 @@ fn a_page_reported_without_kept_paints_has_an_empty_picture_pass() {
     }
 }
 
+/// F-05 fixtures: (what, PDF, scale) for the clipped picture pass to match the full-page one on.
+fn picture_pass_cases() -> Vec<(&'static str, Vec<u8>, f32)> {
+    let text = "BT /F1 9 Tf 10 80 Td (Text and lines) Tj ET 0 0 0 RG 2 w 10 10 m 90 60 l S 0.2 0.3 0.8 rg 50 20 30 20 re f";
+    let rotated = |pdf: Vec<u8>, degrees: u32| {
+        String::from_utf8(pdf).expect("ASCII").replacen("/Type /Page /Parent", &format!("/Type /Page /Rotate {degrees} /Parent"), 1).into_bytes()
+    };
+    let one = format!("{text} q 20 0 0 10 60 20 cm /Im Do Q");
+    let apart = format!("{text} q 8 0 0 8 3 4 cm /Im Do Q q 12 0 0 6 82 88 cm /Im Do Q q 0 5 -5 0 50 45 cm /Im Do Q");
+    let edges = format!("{text} q 40 0 0 30 -15 80 cm /Im Do Q q 30 0 0 30 85 -10 cm /Im Do Q q 20 0 0 200 40 -50 cm /Im Do Q");
+    let mitred = "0.1 0.6 0.2 RG 10 w 10 M 20 20 m 50 90 l 80 20 l S 0 0 0 rg 5 5 10 10 re f";
+    vec![
+        ("one picture", dark_fixture(100, 100, &one, false), 2.0),
+        ("one picture, fractional scale", dark_fixture(100, 100, &one, false), 1.37),
+        ("pictures far apart", dark_fixture(100, 100, &apart, false), 2.0),
+        ("pictures over the edges", dark_fixture(100, 100, &edges, false), 2.0),
+        ("a rotated page", rotated(dark_fixture(120, 80, &apart, false), 90), 2.0),
+        ("a page turned 270", rotated(dark_fixture(120, 80, &edges, false), 270), 1.5),
+        ("a shading", dark_fixture(100, 100, &format!("{text} q 10 10 20 20 re W n /Sh sh Q"), false), 2.0),
+        ("a comment", dark_fixture(100, 100, text, true), 2.0),
+        ("mitred coloured strokes", dark_fixture(100, 100, mitred, false), 2.0),
+    ]
+}
+
+/// Renders `req` of `pdf` in the dark mode (`colors`), with the picture pass over the whole page
+/// when `full_page` (the pass before F-05), and the passes and pixels the picture pass took.
+fn dark_render(pdf: &[u8], colors: ReadingColors, req: RenderRequest, full_page: bool) -> (RenderedPage, usize, usize) {
+    super::FULL_PAGE_PICTURE_PASS.with(|f| f.set(full_page));
+    let (passes, pixels) = (MASK_PASSES.with(std::cell::Cell::get), super::MASK_PIXELS.with(std::cell::Cell::get));
+    let page = PageRenderer::new(Arc::new(pdf.to_vec()), RenderConfig { reading_colors: colors, ..Default::default() }).render(req);
+    super::FULL_PAGE_PICTURE_PASS.with(|f| f.set(false));
+    assert!(page.error.is_none(), "{:?}", page.error);
+    (page, MASK_PASSES.with(std::cell::Cell::get) - passes, super::MASK_PIXELS.with(std::cell::Cell::get) - pixels)
+}
+
+/// F-05: the dark mode's picture pass, clipped to the box the first pass found pictures in, gives
+/// the very bytes the full-page pass gave, on a page with one picture, pictures far apart,
+/// pictures over the page's edges, turned pages, a shading, a comment and kept strokes, at whole
+/// and fractional scales, whole and in tiles; and it is still one pass.
+#[test]
+fn the_clipped_picture_pass_gives_the_full_page_passes_bytes() {
+    let only_black = ReadingColors::parse_dark("dark", None, None, Some(true), None, Some(1.7)).unwrap();
+    for (what, pdf, scale) in picture_pass_cases() {
+        for colors in [ReadingColors::dark(170), ReadingColors::dark(60), only_black] {
+            let whole = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale, tag: 0, preview: false };
+            let tile = RenderRequest { tile: Some(super::Tile { x: 37, y: 21, w: 90, h: 70 }), ..whole };
+            for req in [whole, tile] {
+                let (clipped, passes, pixels) = dark_render(&pdf, colors, req, false);
+                let (full, full_passes, full_pixels) = dark_render(&pdf, colors, req, true);
+                assert_eq!((clipped.width, clipped.height), (full.width, full.height), "{what}");
+                let differing = clipped.rgba.iter().zip(full.rgba.iter()).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "{what} ({:?}, tile {:?}): bytes differ", colors.params.and_then(|p| p.gamma), req.tile);
+                // A tile may hold no picture; a page always does.
+                assert_eq!(passes, full_passes, "{what}");
+                assert!(passes <= 1, "{what}: one picture pass at most");
+                assert!(pixels <= full_pixels, "{what}: {pixels} > {full_pixels}");
+            }
+        }
+    }
+}
+
+/// F-05 (settles B5 "reading mode renders image pages twice"): a page of text with a picture
+/// renders the page once; the picture pass renders only from the render's corner to the far
+/// corner of the picture, not a second page. Counted: a 200 × 200 pixel page with a 40 × 20
+/// pixel picture near its top left renders 62 × 62 pixels in the picture pass instead of
+/// 200 × 200; near its bottom right, 162 × 162.
+#[test]
+fn an_image_page_in_the_dark_mode_renders_the_page_once() {
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 2.0, tag: 0, preview: false };
+    let page_pixels = 200 * 200;
+    for (place, at, most) in [("top left", "10 70", 62 * 62), ("bottom right", "60 20", 162 * 162)] {
+        let pdf = dark_fixture(100, 100, &format!("BT /F1 9 Tf 10 50 Td (Text) Tj ET q 20 0 0 10 {at} cm /Im Do Q"), false);
+        let (_, passes, pixels) = dark_render(&pdf, ReadingColors::dark(170), req, false);
+        let (_, full_passes, full_pixels) = dark_render(&pdf, ReadingColors::dark(170), req, true);
+        assert_eq!((passes, full_passes), (1, 1), "{place}");
+        assert_eq!(full_pixels, page_pixels, "{place}: before, a second page-sized render");
+        assert_eq!(pixels, most, "{place}: the picture pass rendered {pixels} pixels");
+    }
+}
+
+/// What the first pass reports bounds the picture pass: the full-page `hide_paints` pass draws
+/// nothing outside `kept_bounds`, so clipping it there drops nothing.
+#[test]
+fn the_picture_pass_draws_nothing_outside_the_reported_bounds() {
+    let config = RenderConfig::default();
+    let settings = config.settings();
+    let only_black = ReadingColors::parse_dark("dark", None, None, Some(true), None, Some(1.7)).unwrap();
+    for ((what, pdf, scale), colors) in picture_pass_cases().into_iter().flat_map(|c| [(c.clone(), ReadingColors::dark(170)), (c, only_black)]) {
+        let pdf = Pdf::new(pdf).expect("parses");
+        let pages = pdf.pages();
+        let page = pages.first().expect("one page");
+        let cache = RenderCache::new();
+        let replacement = hayro::ColorReplacement::from(colors.params.expect("dark mode"));
+        let probe = RenderSettings { x_scale: scale, y_scale: scale, color_replacement: Some(replacement), ..Default::default() };
+        let (w, h) = hayro::render_size(page, &probe);
+        let rs = RenderSettings { width: Some(w), height: Some(h), ..probe };
+        let mut first = vec![0u8; usize::from(w) * usize::from(h) * 4];
+        let report = render_into_reporting(page, &cache, &settings, &rs, &mut first);
+        let [bx, by, bw, bh] = report.kept_bounds.unwrap_or_default();
+        assert_eq!(report.kept_bounds.is_some(), report.kept_paints, "{what}");
+        let hide =
+            RenderSettings { bg_color: TRANSPARENT, color_replacement: Some(hayro::ColorReplacement { hide_paints: true, ..replacement }), ..rs };
+        let mut mask = vec![0u8; first.len()];
+        render_into(page, &cache, &settings, &hide, &mut mask);
+        let inside =
+            |x: usize, y: usize| (usize::from(bx)..usize::from(bx + bw)).contains(&x) && (usize::from(by)..usize::from(by + bh)).contains(&y);
+        let outside =
+            mask.as_chunks::<4>().0.iter().enumerate().filter(|(i, px)| px[3] != 0 && !inside(i % usize::from(w), i / usize::from(w))).count();
+        assert_eq!(outside, 0, "{what}: the pass drew outside {:?}", report.kept_bounds);
+    }
+}
+
+/// The gamma over a mask of only a box is the gamma over a page-sized mask transparent outside
+/// it; a box or mask that doesn't fit leaves the page alone.
+#[test]
+fn the_gamma_in_a_box_matches_a_page_sized_mask() {
+    let params = ReadingColors::dark(170).params.expect("dark mode");
+    let (w, h) = (7usize, 5usize);
+    let page: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 % 256) as u8).collect();
+    let [bx, by, bw, bh] = [2usize, 1, 3, 3];
+    let small: Vec<u8> = (0..bw * bh * 4).map(|i| (i * 91 % 256) as u8).collect();
+    let mut full = vec![0u8; page.len()];
+    for r in 0..bh {
+        let at = ((by + r) * w + bx) * 4;
+        full[at..at + bw * 4].copy_from_slice(&small[r * bw * 4..(r + 1) * bw * 4]);
+    }
+    let mut expected = page.clone();
+    crate::reading::dark_gamma(&mut expected, Some(&full), &params);
+    let mut got = page.clone();
+    crate::reading::dark_gamma_in_box(&mut got, w, &small, [bx, by, bw, bh], &params);
+    assert_eq!(got, expected);
+    for bad in [[5, 1, 3, 3], [2, 3, 3, 3], [2, 1, 3, 2], [usize::MAX, 0, 2, 1]] {
+        let mut untouched = page.clone();
+        crate::reading::dark_gamma_in_box(&mut untouched, w, &small, bad, &params);
+        assert_eq!(untouched, page, "{bad:?}");
+    }
+}
+
 /// Wait until `watch` says its pool's threads have exited.
 #[cfg(not(target_arch = "wasm32"))]
 fn wait_stopped(watch: &super::PoolWatch) {

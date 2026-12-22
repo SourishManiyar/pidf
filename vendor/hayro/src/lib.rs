@@ -361,6 +361,10 @@ pub struct RenderReport {
     /// need not run it. It may be `true` when that pass would draw nothing (it errs that way),
     /// and is always `true` without a colour replacement.
     pub kept_paints: bool,
+    /// PiDF patch (33): where such a pass draws, as `[x, y, width, height]` in pixels of this
+    /// render: it draws nothing outside, so it can be clipped to this box. `Some` exactly when
+    /// `kept_paints`; the whole render without a colour replacement.
+    pub kept_bounds: Option<[u16; 4]>,
 }
 
 /// PiDF patch: [`render`] into `buffer`, premultiplied RGBA8 rows of [`render_size`]
@@ -397,7 +401,10 @@ pub fn render_into_reporting<'a>(
         .checked_mul(pix_height as usize)
         .and_then(|n| n.checked_mul(4));
     if expected != Some(buffer.len()) {
-        return RenderReport { kept_paints: true };
+        return RenderReport {
+            kept_paints: true,
+            kept_bounds: Some([0, 0, pix_width, pix_height]),
+        };
     }
     let mut state = Context::new(
         initial_transform,
@@ -478,8 +485,13 @@ pub fn render_into_reporting<'a>(
         pix_height,
         vc_settings.render_mode,
     );
+    let kept_bounds = match render_settings.color_replacement {
+        None => Some([0, 0, pix_width, pix_height]),
+        Some(_) => device.kept_pixels(),
+    };
     RenderReport {
-        kept_paints: device.kept_paints || render_settings.color_replacement.is_none(),
+        kept_paints: kept_bounds.is_some(),
+        kept_bounds,
     }
 }
 
