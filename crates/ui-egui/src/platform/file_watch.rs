@@ -1,27 +1,38 @@
 //! Reload a document when its file changes on disk (#431): a LaTeX or Typst build rewriting the
 //! PDF that is open shows its new version without reopening it.
 //!
-//! Cheap by design. One worker thread looks at each open file's metadata (no reading) every
-//! [`IDLE`], and blocks without waking at all while no open document has a file. A changed file
-//! is read only once it has stopped changing ([`SETTLE`] apart) and ends like a whole PDF: its
-//! last KiB is read first, so a file still being written costs one small read. The new bytes go
-//! to the UI thread, which is woken for them: a clean document is reloaded in place, keeping its
-//! tab, page, zoom and scroll; one with unsaved changes gets a notice instead. PiDF's own
-//! saves are recognised by the file's stamp after writing, so they never reload.
+//! Cheap by design. One worker thread looks at an open file's metadata (no reading) when the OS
+//! says something happened in its folder ([`events`]), and otherwise only every [`BACKSTOP`], in
+//! case an event was lost (F-18: it used to look at every open file every 250 ms). A file the OS
+//! sends no events for (a network filesystem, a folder it can't watch) is looked at every
+//! [`IDLE`], as before. The worker blocks without waking at all while no open document has a
+//! file. A changed file is read only once it has stopped changing (seen the same [`SETTLE`]
+//! apart) and ends like a whole PDF: its last KiB is read first, so a file still being written
+//! costs one small read. The new bytes go to the UI thread, which is woken for them: a clean
+//! document is reloaded in place, keeping its tab, page, zoom and scroll; one with unsaved changes
+//! gets a notice instead. PiDF's own saves are recognised by the file's stamp after writing, so
+//! they never reload.
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use pidf_engine::DocId;
 
 use crate::PiDFApp;
 
-/// How often an unchanged file is looked at.
+mod events;
+use events::{Events, Msg, Source};
+
+/// How often a file is looked at when the OS sends no file events for it: on a network
+/// filesystem, in a folder that can't be watched, or once the event source failed.
 pub const IDLE: Duration = Duration::from_millis(250);
+/// How often a file whose folder sends file events is still looked at, in case an event was lost.
+pub const BACKSTOP: Duration = Duration::from_secs(2);
 /// How long a changed file must stay the same before it is read: writers pause between chunks.
 pub const SETTLE: Duration = Duration::from_millis(40);
 /// How much of the end of a changed file is read to see whether it is a whole PDF.
@@ -102,20 +113,44 @@ struct Entry {
     path: String,
     epoch: u64,
     known: Option<Stamp>,
-    /// A changed version seen once, waiting to be seen unchanged again.
-    pending: Option<Stamp>,
+    /// A changed version, and when it was first seen: read once it is seen unchanged at least
+    /// the settle time later.
+    pending: Option<(Stamp, Instant)>,
+    /// When the worker looks at it next.
+    next: Instant,
+    /// Where its file events come from; `None`: it is polled every [`IDLE`].
+    source: Option<Source>,
+}
+
+impl Entry {
+    /// How long an unchanged file goes without a look.
+    fn interval(&self) -> Duration {
+        if self.source.is_some() { BACKSTOP } else { IDLE }
+    }
 }
 
 /// Looks at the watched files: on the worker thread, or on the UI thread in tests.
 #[derive(Default)]
 pub struct Watcher {
     files: Vec<Entry>,
+    /// The worker's file events; `None` on the UI thread (tests), which looks at every file
+    /// every frame.
+    events: Option<Events>,
+    /// How many times a file's metadata was looked at (diagnostics: what watching costs).
+    looks: Arc<AtomicU64>,
 }
 
 impl Watcher {
-    /// Watch `list` from now on. A file watched already keeps its pending change; a version the
-    /// UI thread knows (it just read or saved the file) replaces the watcher's own.
+    /// The worker's watcher, told of file events through `send`.
+    fn with_events(send: mpsc::Sender<Msg>) -> Self {
+        Self { events: Some(Events::new(send)), ..Self::default() }
+    }
+
+    /// Watch `list` from now on, and look at each of its files now. A file watched already
+    /// keeps its pending change; a version the UI thread knows (it just read or saved the file)
+    /// replaces the watcher's own.
     fn set(&mut self, list: Vec<Watched>) {
+        let now = Instant::now();
         let old = std::mem::take(&mut self.files);
         self.files = list
             .into_iter()
@@ -127,47 +162,132 @@ impl Watcher {
                     doc: w.doc,
                     path: w.path,
                     epoch: w.epoch,
+                    next: now,
+                    source: None,
                 }
             })
             .collect();
+        self.sync_sources();
     }
 
-    /// Look at every file once: the new versions found, and whether a file is still changing
-    /// (look again after [`SETTLE`] rather than [`IDLE`]).
-    fn tick(&mut self) -> (Vec<Changed>, bool) {
+    /// Where each file's events come from now (after the list or the event source changed).
+    fn sync_sources(&mut self) {
+        let Some(events) = &mut self.events else { return };
+        let sources = events.sync(self.files.iter().map(|e| e.path.as_str()));
+        for (e, source) in self.files.iter_mut().zip(sources) {
+            e.source = source;
+        }
+    }
+
+    /// A worker message from the event source: which files to look at now.
+    fn on_event(&mut self, msg: Msg, now: Instant) {
+        match msg {
+            Msg::Event(paths) => {
+                let mut placed = false;
+                for path in &paths {
+                    for e in &mut self.files {
+                        let Some(source) = &e.source else { continue };
+                        let in_folder = path.parent() == Some(source.dir.as_path());
+                        // The file itself, or its folder (deleted, moved, changed as a whole).
+                        if (in_folder && path.file_name() == Some(source.name.as_os_str())) || *path == source.dir {
+                            e.next = now;
+                        }
+                        placed |= in_folder || *path == source.dir;
+                    }
+                }
+                // A path in no folder watched as it is spelt here: look at every file with events.
+                if !placed {
+                    self.look_soon(now, true);
+                }
+            }
+            Msg::Rescan => self.look_soon(now, false),
+            Msg::Failed => {
+                if let Some(events) = &mut self.events {
+                    events.fail();
+                }
+                self.sync_sources();
+                self.look_soon(now, false);
+            }
+            Msg::List(_) | Msg::Stop => {}
+        }
+    }
+
+    /// Look at every file (with `evented`, every file with events) now.
+    fn look_soon(&mut self, now: Instant, evented: bool) {
+        for e in self.files.iter_mut().filter(|e| !evented || e.source.is_some()) {
+            e.next = now;
+        }
+    }
+
+    /// When the worker should look next: the earliest file due; `None` with no file.
+    fn next_look(&self) -> Option<Instant> {
+        self.files.iter().map(|e| e.next).min()
+    }
+
+    /// Look at the files due at `now` (with `all`, at every file): the new versions found. A
+    /// changed file is read once it is seen unchanged `settle` after it was first seen. Also
+    /// whether a file is still changing.
+    fn look(&mut self, now: Instant, all: bool, settle: Duration) -> (Vec<Changed>, bool) {
         let mut found = Vec::new();
         let mut settling = false;
+        let later = |d: Duration| now.checked_add(d).unwrap_or(now);
         for e in &mut self.files {
+            if !all && e.next > now {
+                continue;
+            }
+            self.looks.fetch_add(1, Ordering::Relaxed);
+            e.next = later(e.interval());
             // Missing (deleted, or being replaced) or unreadable: the document stays as it is.
-            let Some(now) = Stamp::at(&e.path) else {
+            let Some(stamp) = Stamp::at(&e.path) else {
                 e.pending = None;
                 continue;
             };
-            let known = *e.known.get_or_insert(now);
-            if now == known {
+            let known = *e.known.get_or_insert(stamp);
+            if stamp == known {
                 e.pending = None;
                 continue;
             }
-            if e.pending != Some(now) {
-                // Changed since the last look: read it once it stops changing.
-                e.pending = Some(now);
-                settling = true;
-                continue;
+            match e.pending {
+                Some((seen, since)) if seen == stamp => {
+                    let ready = since.checked_add(settle).unwrap_or(since);
+                    if now < ready {
+                        // The same version again, too soon (an event): look once it has settled.
+                        e.next = ready;
+                        settling = true;
+                        continue;
+                    }
+                }
+                _ => {
+                    // Changed since the last look: read it once it stops changing.
+                    e.pending = Some((stamp, now));
+                    e.next = later(settle);
+                    settling = true;
+                    continue;
+                }
             }
             e.pending = None;
-            match read_whole_pdf(&e.path, now) {
+            match read_whole_pdf(&e.path, stamp) {
                 Version::Ready(bytes) => {
-                    e.known = Some(now);
-                    found.push(Changed { doc: e.doc, path: e.path.clone(), epoch: e.epoch, stamp: now, bytes });
+                    e.known = Some(stamp);
+                    found.push(Changed { doc: e.doc, path: e.path.clone(), epoch: e.epoch, stamp, bytes });
                 }
                 // Not a whole PDF in this version (a build that failed or paused): wait for the
                 // next one.
-                Version::Incomplete => e.known = Some(now),
+                Version::Incomplete => e.known = Some(stamp),
                 // Changed again while being read, or held by its writer: look again soon.
-                Version::Busy => settling = true,
+                Version::Busy => {
+                    e.next = later(settle);
+                    settling = true;
+                }
             }
         }
         (found, settling)
+    }
+
+    /// Look at every file once (the UI thread's watcher in tests, once a frame): the new
+    /// versions found, and whether a file is still changing. Two looks in a row read a change.
+    fn tick(&mut self) -> (Vec<Changed>, bool) {
+        self.look(Instant::now(), true, Duration::ZERO)
     }
 }
 
@@ -235,34 +355,50 @@ fn read_whole_pdf(path: &str, stamp: Stamp) -> Version {
 }
 
 /// The worker thread: watches the newest list the UI thread sent and hands back new versions,
-/// waking the UI for them. It ends when the app (its inbox's sender) is gone.
-fn run(inbox: mpsc::Receiver<Vec<Watched>>, out: Arc<Mutex<Vec<Changed>>>, ctx: egui::Context) {
-    let mut watcher = Watcher::default();
-    // `None`: nothing to watch, so block until there is.
-    let mut wait = None;
+/// waking the UI for them. It ends when the app says so ([`Msg::Stop`], when [`FileWatch`] is
+/// dropped) or its inbox's senders are all gone.
+fn run(inbox: mpsc::Receiver<Msg>, events: mpsc::Sender<Msg>, out: Arc<Mutex<Vec<Changed>>>, ctx: egui::Context) {
+    serve(&inbox, Watcher::with_events(events), &out, &|| ctx.request_repaint());
+}
+
+/// [`run`]'s loop, with its watcher and wake-up given (tests).
+fn serve(inbox: &mpsc::Receiver<Msg>, mut watcher: Watcher, out: &Mutex<Vec<Changed>>, wake: &dyn Fn()) {
     loop {
-        let message = match wait {
+        // No file: block until there is one.
+        let message = match watcher.next_look() {
             None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            Some(wait) => inbox.recv_timeout(wait),
+            Some(at) => inbox.recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        let handle = |msg: Msg, watcher: &mut Watcher| match msg {
+            Msg::Stop => false,
+            Msg::List(list) => {
+                watcher.set(list);
+                true
+            }
+            msg => {
+                watcher.on_event(msg, Instant::now());
+                true
+            }
         };
         match message {
-            Ok(list) => watcher.set(list),
+            Ok(msg) => {
+                if !handle(msg, &mut watcher) {
+                    return;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        while let Ok(list) = inbox.try_recv() {
-            watcher.set(list);
+        while let Ok(msg) = inbox.try_recv() {
+            if !handle(msg, &mut watcher) {
+                return;
+            }
         }
-        if watcher.files.is_empty() {
-            wait = None;
-            continue;
-        }
-        let (found, settling) = watcher.tick();
+        let (found, _) = watcher.look(Instant::now(), false, SETTLE);
         if !found.is_empty() {
             out.lock().unwrap_or_else(PoisonError::into_inner).extend(found);
-            ctx.request_repaint();
+            wake();
         }
-        wait = Some(if settling { SETTLE } else { IDLE });
     }
 }
 
@@ -270,7 +406,7 @@ fn run(inbox: mpsc::Receiver<Vec<Watched>>, out: Arc<Mutex<Vec<Changed>>>, ctx: 
 #[derive(Default)]
 pub struct FileWatch {
     /// The worker's inbox (`None` until a document with a file is open).
-    inbox: Option<mpsc::Sender<Vec<Watched>>>,
+    inbox: Option<mpsc::Sender<Msg>>,
     found: Arc<Mutex<Vec<Changed>>>,
     /// What the watcher was last told.
     sent: Vec<Watched>,
@@ -291,6 +427,16 @@ pub struct FileWatch {
     /// The newest version found for the active document while a dialog was open over it,
     /// applied when the dialog closes (#3917).
     held: Option<Changed>,
+}
+
+impl Drop for FileWatch {
+    /// The worker's event source holds a sender of its inbox, so the inbox never closes on its
+    /// own: tell the worker to end.
+    fn drop(&mut self) {
+        if let Some(inbox) = &self.inbox {
+            let _ = inbox.send(Msg::Stop);
+        }
+    }
 }
 
 impl FileWatch {
@@ -405,12 +551,13 @@ impl PiDFApp {
             let Some(ctx) = self.ctx.clone() else { return false };
             let (tx, rx) = mpsc::channel();
             let out = self.watch.found.clone();
-            if std::thread::Builder::new().name("pidf-watch".into()).spawn(move || run(rx, out, ctx)).is_err() {
+            let events = tx.clone();
+            if std::thread::Builder::new().name("pidf-watch".into()).spawn(move || run(rx, events, out, ctx)).is_err() {
                 return false;
             }
             self.watch.inbox = Some(tx);
         }
-        let delivered = self.watch.inbox.as_ref().is_some_and(|tx| tx.send(list).is_ok());
+        let delivered = self.watch.inbox.as_ref().is_some_and(|tx| tx.send(Msg::List(list)).is_ok());
         if !delivered {
             // The worker ended (it panicked): start a new one next frame.
             self.watch.inbox = None;
@@ -700,7 +847,49 @@ mod tests {
         assert_eq!(d.info.pages.len(), 2, "the old file's version was not applied to the new one");
         assert!(d.can_undo().is_some() && !d.dirty, "the saved document and its history stay");
     }
+
+    /// F-18, end to end with the worker thread and its file events: PiDF's own save is never
+    /// taken for an outside change (the document keeps its undo history and gets no notice),
+    /// and a rebuild by another program reloads it.
+    #[test]
+    fn with_the_worker_our_own_save_never_reloads_and_a_rebuild_does() {
+        let (_dir, path) = TempDir::new("worker-events", &fixture(2));
+        let mut app = PiDFApp::new();
+        app.set_option("language", "en").unwrap();
+        app.open_path(&path);
+        app.active = Some(0);
+        // A context from here on: the watcher's worker thread needs one to wake the UI.
+        app.ctx = Some(egui::Context::default());
+        let id = app.views[0].id;
+        let frames = |app: &mut PiDFApp, n: usize| {
+            for _ in 0..n {
+                app.watch_files();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        frames(&mut app, 10);
+        assert!(app.watch.inbox.is_some(), "the worker runs");
+        app.views[0].select_pages(&[0]);
+        assert!(app.apply_edit(pidf_engine::Edit::RotatePages { pages: vec![0], degrees: 90 }));
+        assert!(app.save_active(SaveTarget::InPlace), "saved");
+        app.wait_for_saves();
+        // Well past the settle time and the event: nothing is reloaded or offered.
+        frames(&mut app, 60);
+        let d = app.session.get(id).unwrap();
+        assert!(d.can_undo().is_some() && !d.dirty, "our own save didn't reload the document");
+        assert!(!app.views[0].disk_changed, "nor offered a reload");
+        rebuild(&path, &fixture(3));
+        let start = std::time::Instant::now();
+        while app.session.get(id).unwrap().info.pages.len() != 3 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the rebuilt file reloads");
+            frames(&mut app, 1);
+        }
+        assert!(app.session.get(id).unwrap().can_undo().is_none(), "reloaded from disk");
+    }
 }
+
+#[cfg(test)]
+mod event_tests;
 
 /// Perf audit A2: a save running on a worker writes the document's file; what the watcher finds
 /// there meanwhile is never loaded over the document.
