@@ -15787,3 +15787,48 @@ fn inline_conversions_refuse_office_documents_without_running_libreoffice() {
     assert_eq!(s.convert_to_pdf_inline("notes.txt", &Arc::new(b"hello".to_vec())).unwrap().0, SourceKind::Text);
     assert!(s.as_pdf_inline("scan.jpg", &Arc::new(jpeg_bytes())).unwrap().starts_with(b"%PDF-"));
 }
+
+/// The undo history holds the last [`MAX_UNDO`](crate::history::MAX_UNDO) steps: past that the oldest goes, from the
+/// front of a `VecDeque` (perf audit D3), and undo and redo still take the remaining steps back
+/// and forward in order, at and past the cap.
+#[test]
+fn undo_history_keeps_the_last_steps_in_order_at_and_past_its_cap() {
+    use crate::history::MAX_UNDO;
+    let (mut s, id) = session_with(1);
+    let title = |s: &Session| s.get(id).unwrap().info_value("Title");
+    let set = |s: &mut Session, n: usize| s.apply(id, Edit::SetInfo { key: "Title".into(), value: format!("T{n}") }).unwrap();
+    // Exactly at the cap: every step is kept.
+    for n in 1..=MAX_UNDO {
+        set(&mut s, n);
+    }
+    assert_eq!(s.get(id).unwrap().undo_depth(), MAX_UNDO);
+    // Five past it: the five oldest went, and the newest is on top.
+    for n in MAX_UNDO + 1..=MAX_UNDO + 5 {
+        set(&mut s, n);
+        assert_eq!(s.get(id).unwrap().undo_depth(), MAX_UNDO);
+    }
+    assert_eq!(title(&s).as_deref(), Some(format!("T{}", MAX_UNDO + 5).as_str()));
+    // Undo walks back step by step to the oldest kept, the state before step 6 (step 5's).
+    for n in (5..MAX_UNDO + 5).rev() {
+        s.undo(id).unwrap();
+        assert_eq!(title(&s).as_deref(), Some(format!("T{n}").as_str()));
+    }
+    assert_eq!(s.get(id).unwrap().undo_depth(), 0);
+    assert_eq!(s.undo(id), Err(EditError::NothingToUndo), "the steps past the cap are gone");
+    // Redo walks forward again in order, all the way to the newest.
+    for n in 6..=MAX_UNDO + 5 {
+        s.redo(id).unwrap();
+        assert_eq!(title(&s).as_deref(), Some(format!("T{n}").as_str()));
+    }
+    assert_eq!(s.redo(id), Err(EditError::NothingToRedo));
+    assert_eq!(s.get(id).unwrap().undo_depth(), MAX_UNDO);
+    // Half way back, a new step clears redo and is pushed on top of what is left.
+    for _ in 0..50 {
+        s.undo(id).unwrap();
+    }
+    set(&mut s, 999);
+    assert_eq!(s.get(id).unwrap().undo_depth(), MAX_UNDO - 50 + 1);
+    assert_eq!(s.redo(id), Err(EditError::NothingToRedo));
+    s.undo(id).unwrap();
+    assert_eq!(title(&s).as_deref(), Some(format!("T{}", MAX_UNDO + 5 - 50).as_str()));
+}

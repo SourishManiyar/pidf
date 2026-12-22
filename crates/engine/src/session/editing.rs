@@ -343,9 +343,9 @@ impl Session {
         let previous = std::mem::replace(&mut editor.cos, next);
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label, previous, previous_keys, scope));
+        editor.undo.push_back((label, previous, previous_keys, scope));
         if editor.undo.len() > MAX_UNDO {
-            editor.undo.remove(0);
+            editor.undo.pop_front();
         }
         editor.redo.clear();
         Self::adopt_keys(doc);
@@ -355,7 +355,7 @@ impl Session {
             discard_edit_callbacks(&cx);
             // Roll back: the edit produced something we cannot display.
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, _)) = ed.undo.pop()
+                && let Some((_, prev, keys, _)) = ed.undo.pop_back()
             {
                 ed.cos = prev;
                 ed.keys = keys;
@@ -397,7 +397,7 @@ impl Session {
         let doc = self.doc_mut(id)?;
         refuse_while_saving(doc)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
-        let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let (label, prev, keys, scope) = editor.undo.pop_back().ok_or(EditError::NothingToUndo)?;
         let current = std::mem::replace(&mut editor.cos, prev);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
         editor.redo.push((label.clone(), current, current_keys, scope));
@@ -409,7 +409,7 @@ impl Session {
             {
                 let prev = std::mem::replace(&mut ed.cos, current);
                 let keys = std::mem::replace(&mut ed.keys, current_keys);
-                ed.undo.push((label, prev, keys, scope));
+                ed.undo.push_back((label, prev, keys, scope));
             }
             Self::adopt_keys(doc);
             if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
@@ -438,12 +438,12 @@ impl Session {
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let current = std::mem::replace(&mut editor.cos, next);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label.clone(), current, current_keys, scope));
+        editor.undo.push_back((label.clone(), current, current_keys, scope));
         Self::adopt_keys(doc);
         let refreshed = guard(|| Self::refresh_scoped(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((label, current, current_keys, scope)) = ed.undo.pop()
+                && let Some((label, current, current_keys, scope)) = ed.undo.pop_back()
             {
                 let next = std::mem::replace(&mut ed.cos, current);
                 let keys = std::mem::replace(&mut ed.keys, current_keys);
@@ -458,7 +458,7 @@ impl Session {
         doc.edit_notices.clear();
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
-            && let Some((_, previous, _, _)) = editor.undo.last()
+            && let Some((_, previous, _, _)) = editor.undo.back()
         {
             sync_script_history(doc, previous, &editor.cos);
         }

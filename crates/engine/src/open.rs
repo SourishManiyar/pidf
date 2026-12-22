@@ -330,7 +330,7 @@ impl Session {
                         saved,
                         saved_keys: keys.clone(),
                         unsaved_file: false,
-                        undo: Vec::new(),
+                        undo: std::collections::VecDeque::new(),
                         redo: Vec::new(),
                         keys,
                         appearances: AppearanceCache::default(),

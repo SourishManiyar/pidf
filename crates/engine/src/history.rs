@@ -1,5 +1,6 @@
 //! Undo/redo: the editing state of a document, its snapshots and their labels.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::{AppearanceCache, Edit, EditError, Shape};
@@ -137,7 +138,11 @@ pub(crate) struct Editor {
     /// extract, create) or one restored from recovery. It stays unsaved until a save, whatever
     /// undo brings back, or closing it would lose the whole document without asking.
     pub(crate) unsaved_file: bool,
-    pub(crate) undo: Vec<Snapshot>,
+    /// Oldest first. Past [`MAX_UNDO`] steps the oldest goes from the front, which a `Vec`
+    /// did by shifting every snapshot (perf audit D3).
+    pub(crate) undo: VecDeque<Snapshot>,
+    /// Most recent undo last. Only ever pushed and popped at the end, and never longer than the
+    /// undo history it was taken from, so it stays a `Vec`.
     pub(crate) redo: Vec<Snapshot>,
     pub(crate) keys: Keys,
     /// Display appearances built for annotations without any, reused while no annotation edit

@@ -609,7 +609,7 @@ impl Document {
 
     /// What Undo would undo, in parts, for an interface that says it in another language.
     pub fn undo_label(&self) -> Option<&Label> {
-        self.editor.as_ref().and_then(|e| e.undo.last()).map(|(l, ..)| l)
+        self.editor.as_ref().and_then(|e| e.undo.back()).map(|(l, ..)| l)
     }
 
     /// What Redo would redo, in parts.
