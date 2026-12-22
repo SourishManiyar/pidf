@@ -704,11 +704,21 @@ pub fn parses_on_this_thread() -> u64 {
     PARSES.try_with(std::cell::Cell::get).unwrap_or(0)
 }
 
+/// Documents the renderer parsed in this process ([`parses_total`]).
+static PARSES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the renderer has parsed a document in this process, on any thread, pool
+/// workers included. For diagnostics and benchmarks of work that leaves the calling thread.
+pub fn parses_total() -> u64 {
+    PARSES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Parse `bytes` (every parse of the renderer goes through here, to be counted). May panic in
 /// the parser: callers catch it.
 pub(crate) fn parse_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, hayro::hayro_syntax::LoadPdfError> {
     // Not counted on a thread that is exiting: the count is only ever read on a live one.
     let _ = PARSES.try_with(|n| n.set(n.get().saturating_add(1)));
+    PARSES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Pdf::new_with_password(bytes.clone(), password.unwrap_or(""))
 }
 

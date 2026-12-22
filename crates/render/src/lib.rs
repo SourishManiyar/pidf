@@ -29,7 +29,7 @@ pub use link_area::{MAX_LINK_QUADS, MAX_URI_BASE_BYTES, link_quads, quad_contain
 pub use pixels::Pixels;
 pub use raster::{
     MAX_PIXELS, MAX_SIDE, PRINT_TAG, PageRenderer, ParsedPdf, PoolWatch, RenderConfig, RenderPool, RenderRequest, RenderStats, RenderWarning,
-    RenderedPage, RequestKind, Retiring, Tile, device_pixels, effective_scale, parses_on_this_thread,
+    RenderedPage, RequestKind, Retiring, Tile, device_pixels, effective_scale, parses_on_this_thread, parses_total,
 };
 pub use reading::{DARK_GAMMA_DEFAULT, DARK_GAMMA_RANGE, ReadingColors, ReadingParams};
 pub use text::{PageText, TextGlyph};

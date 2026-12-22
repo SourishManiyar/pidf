@@ -12,6 +12,9 @@ std::thread_local! {
     static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Documents opened in this process, on any thread ([`Document::opens_total`]).
+static OPENS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Document {
     /// A new document with an empty page tree (for split / extract / combine). It has no
     /// original bytes, so saving always writes a full file.
@@ -117,9 +120,16 @@ impl Document {
         OPENS.try_with(std::cell::Cell::get).unwrap_or(0)
     }
 
+    /// [`Self::opens_on_this_thread`], counted on every thread of the process: for timing
+    /// work that runs on a background thread (diagnostics and benchmarks).
+    pub fn opens_total() -> u64 {
+        OPENS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn open_as(data: Arc<Vec<u8>>, credentials: Credentials<'_>, stream_limit: usize) -> Result<Self, CosError> {
         // Not counted on a thread that is exiting: the count is only ever read on a live one.
         let _ = OPENS.try_with(|n| n.set(n.get().saturating_add(1)));
+        OPENS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Viewers accept files whose header is missing or damaged as long as the body looks
         // like PDF; so do we (a note goes to the repair log).
         let header = find(&data, b"%PDF-", 0, 1024);

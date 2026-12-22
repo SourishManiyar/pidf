@@ -48,6 +48,8 @@ pub mod open_parameters;
 pub mod optimizer;
 mod page_filter;
 pub mod page_layout;
+#[cfg(test)]
+mod perf_bench;
 mod pictures;
 pub mod print_raster;
 pub mod printcheck;

@@ -257,6 +257,7 @@ enum Row {
 /// incrementally — other readers would follow the broken chain — so it is rewritten in full,
 /// which also repairs the file (what users expect after "the file was damaged and repaired").
 pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosError> {
+    WRITES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if doc.stream_limited() {
         return Err(CosError::ReadOnlyLimit);
     }
@@ -398,8 +399,18 @@ pub fn reachable_objects(doc: &Document) -> Result<HashSet<u32>, CosError> {
     Ok(order.into_iter().map(|(r, _)| r.num).collect())
 }
 
+/// Whole files written ([`write_incremental`], [`write_full`]) in this process, on any thread.
+static WRITES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many whole files [`write_incremental`] and [`write_full`] have been asked to write in this
+/// process, on any thread: each is a buffer the size of the file. For diagnostics and benchmarks.
+pub fn writes_total() -> u64 {
+    WRITES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Write only reachable objects, renumbered from 1, with a table or cross-reference stream.
 pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosError> {
+    WRITES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if doc.stream_limited() {
         return Err(CosError::ReadOnlyLimit);
     }
