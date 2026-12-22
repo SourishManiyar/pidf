@@ -444,7 +444,7 @@ fn idle_and_skipped_workers_release_source_without_parsing() {
         // A dropped pool disconnects this channel. Running synchronously makes this check
         // deterministic even when a worker starts after the pool has already been replaced.
         drop(wake_tx);
-        worker(0, bytes, RenderConfig::default(), shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        worker(0, bytes.into(), RenderConfig::default(), shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert_eq!(shared.parses.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(source.upgrade().is_none(), "retired workers release their source bytes");
         if skipped {
@@ -9574,7 +9574,7 @@ fn decoded_images_with_identical_dictionaries_keep_their_own_pixels() {
     assert_eq!(rgb_at(&out.rgba, w, 35, 35), [0, 0, 255], "the second image drew the first one's pixels");
     assert_eq!(rgb_at(&out.rgba, w, 100, 35), [255, 0, 0]);
     // One cache across a preview and then a final render, as a render worker keeps it.
-    let pdf = parse(&Arc::new(pdf), None).expect("parses");
+    let pdf = parse(&Arc::new(pdf).into(), None).expect("parses");
     let cache = RenderCache::new();
     let settings = InterpreterSettings::default();
     let preview = render_page(&pdf, &cache, &settings, &RenderConfig::default(), req(true)).expect("preview renders");
@@ -10092,6 +10092,9 @@ mod type3_proc_cache;
 // A picture that doesn't decode is decoded once however often it is drawn (vendored
 // hayro-interpret patch 91).
 mod failed_image_decodes;
+
+// A working file inside the buffer of its display copy reads as itself (stage 4).
+mod prefix_bytes;
 
 // A page past its rasterizer coverage leaves the rest out and says so (vendored vello_cpu patch 1).
 mod coverage_budget;

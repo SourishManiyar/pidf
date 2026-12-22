@@ -318,6 +318,7 @@ impl Session {
     /// The last step of opening: build the document record and register it.
     fn build_document(context: &OpenContext, data: DocumentOpenData<'_>) -> Document {
         let DocumentOpenData { name, path, bytes, mut info, mut parsed, structure: cos, render_password, password, xfa } = data;
+        let bytes = pidf_cos::Bytes::from(bytes);
         let mut config = RenderConfig { password: render_password.as_deref().map(Arc::from), ..Default::default() };
         let (mut editor, read_only_reason) = match cos {
             Ok(Ok(cos)) => {
@@ -471,7 +472,7 @@ mod tests {
             let (cos, renderer, session, id) = open_counting(bytes);
             assert_eq!((cos, renderer), (1, 1), "{name}: pidf-cos opens, renderer parses");
             let doc = session.get(id).expect("open");
-            assert!(Arc::ptr_eq(&doc.display, &doc.bytes), "{name}: nothing is drawn for display: the file itself is shown");
+            assert!(doc.display.same(&doc.bytes), "{name}: nothing is drawn for display: the file itself is shown");
             let shown = pool_render(&session, id);
             assert_eq!(doc.renderer.stats().parser_builds, 0, "{name}: the render pool parses nothing");
             let request = RenderRequest { page: 0, scale: 1.0, ..Default::default() };
@@ -495,7 +496,7 @@ mod tests {
         let (cos, renderer, session, id) = open_counting(bytes);
         assert_eq!((cos, renderer), (1, 1));
         let doc = session.get(id).expect("open");
-        assert!(!Arc::ptr_eq(&doc.display, &doc.bytes), "the comment is drawn into a display copy");
+        assert!(!doc.display.same(&doc.bytes), "the comment is drawn into a display copy");
         let shown = pool_render(&session, id);
         assert_eq!(doc.renderer.stats().parser_builds, 1, "the pool parses the display copy");
         let fresh = PageRenderer::new(doc.display.clone(), crate::display_config(&doc.config)).render(RenderRequest {

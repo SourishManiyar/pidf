@@ -150,7 +150,7 @@ pub(crate) struct LazyStructure {
 
 impl LazyStructure {
     /// Open `bytes` for inspection, within [`INSPECT_STREAM_LIMIT`].
-    pub(crate) fn new(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<Self, String> {
+    pub(crate) fn new(bytes: impl Into<pidf_cos::Bytes>, password: Option<&str>) -> Result<Self, String> {
         Document::open_with_stream_limit(bytes, password, INSPECT_STREAM_LIMIT).map(Self::over).map_err(|e| e.to_string())
     }
 

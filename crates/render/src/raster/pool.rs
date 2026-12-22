@@ -7,6 +7,7 @@ use super::{
 use super::{AtomicBool, Receiver, sync_channel};
 #[cfg(not(target_arch = "wasm32"))]
 use hayro::hayro_interpret::DecodedImages;
+use pidf_cos::Bytes;
 
 /// How long one page may render before the pool gives up on it (the watchdog).
 pub const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
@@ -263,7 +264,7 @@ pub struct RenderPool {
     wake: Mutex<Vec<SyncSender<()>>>,
     pub(super) results: ResultReceiver,
     pub(super) results_tx: Arc<WorkQueue>,
-    bytes: Arc<Vec<u8>>,
+    bytes: Bytes,
     pub(super) config: RenderConfig,
     pub(super) _workers: Mutex<Vec<JoinHandle<()>>>,
     stuck_after: std::time::Duration,
@@ -275,18 +276,18 @@ pub struct RenderPool {
 }
 
 impl RenderPool {
-    pub fn new(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig) -> Self {
-        Self::with_mode(bytes, threads, config, false, None)
+    pub fn new(bytes: impl Into<Bytes>, threads: usize, config: RenderConfig) -> Self {
+        Self::with_mode(bytes.into(), threads, config, false, None)
     }
 
     /// [`Self::new`], starting from `parsed` when it is of these bytes with this configuration's
     /// password (see [`ParsedPdf`]): its workers then share that parse, and none parses the
     /// document again. Otherwise `parsed` is dropped and the pool parses as [`Self::new`] does.
-    pub fn with_parsed(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, parsed: Option<ParsedPdf>) -> Self {
-        Self::with_mode(bytes, threads, config, false, parsed)
+    pub fn with_parsed(bytes: impl Into<Bytes>, threads: usize, config: RenderConfig, parsed: Option<ParsedPdf>) -> Self {
+        Self::with_mode(bytes.into(), threads, config, false, parsed)
     }
 
-    fn with_mode(bytes: Arc<Vec<u8>>, threads: usize, config: RenderConfig, inline: bool, parsed: Option<ParsedPdf>) -> Self {
+    fn with_mode(bytes: Bytes, threads: usize, config: RenderConfig, inline: bool, parsed: Option<ParsedPdf>) -> Self {
         let threads = if inline || cfg!(target_arch = "wasm32") { 0 } else { threads.max(1) };
         let shared = Arc::new(Shared::default());
         // The shared parse, ready before any worker asks for it.
@@ -350,8 +351,8 @@ impl RenderPool {
     }
 
     /// A pool without worker threads: renders inside `try_recv` (the web path; also used in tests).
-    pub fn new_inline(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
-        Self::with_mode(bytes, 0, config, true, None)
+    pub fn new_inline(bytes: impl Into<Bytes>, config: RenderConfig) -> Self {
+        Self::with_mode(bytes.into(), 0, config, true, None)
     }
 
     /// A pool of one thread, without replacements, that renders the same document with the same
@@ -623,7 +624,7 @@ pub(super) fn worker_settings(config: &RenderConfig, stop: &Arc<std::sync::atomi
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn worker(
     id: usize,
-    bytes: Arc<Vec<u8>>,
+    bytes: Bytes,
     config: RenderConfig,
     shared: Arc<Shared>,
     wake: Receiver<()>,

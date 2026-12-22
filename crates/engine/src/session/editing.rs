@@ -516,9 +516,9 @@ impl Session {
         }
         if scope == Scope::Metadata {
             let bytes = if editor.cos.is_modified() {
-                Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
+                pidf_cos::Bytes::from(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
             } else {
-                editor.cos.bytes().clone()
+                editor.cos.source_bytes()
             };
             for (field, value) in info_fields(&mut doc.info, &editor.cos) {
                 *field = value;
@@ -667,7 +667,7 @@ impl Session {
     /// still fails, [`Self::show_released`] draws the original rather than nothing. Save writes
     /// from the editor, never from these.
     pub(crate) fn release_working(doc: &mut Document) {
-        let Some(original) = doc.editor.as_ref().map(|e| e.cos.bytes().clone()) else { return };
+        let Some(original) = doc.editor.as_ref().map(|e| e.cos.source_bytes()) else { return };
         // Dropping the pool stops its workers; each lets go of the file when it exits.
         doc.renderer = RenderPool::new_inline(Arc::new(Vec::new()), doc.config.clone());
         doc.display = original.clone();
@@ -710,10 +710,16 @@ impl Session {
         Self::release_working(doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
-        let bytes = if editor.cos.is_modified() {
-            Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
-        } else {
-            editor.cos.bytes().clone()
+        // An unsigned document's working file and display copy are written as one file (see
+        // `working_and_display`). A signed one draws signature states read from the working file,
+        // so its display copy is written after it, below.
+        let together = if doc.signatures.is_empty() { crate::document::working_and_display_together(editor, &doc.captions) } else { None };
+        let bytes = match &together {
+            Some((bytes, _)) => bytes.clone(),
+            None if editor.cos.is_modified() => {
+                pidf_cos::Bytes::from(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
+            }
+            None => editor.cos.source_bytes(),
         };
         // The structure is read through the editor's document, which these bytes were written
         // from: the file isn't opened again.
@@ -746,7 +752,11 @@ impl Session {
             doc.links = OnceLock::new();
         }
         let mut signatures = signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache);
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        doc.display = match together {
+            // The edit left no signature: nothing drawn depends on the working file.
+            Some((_, display)) if signatures.is_empty() => display,
+            _ => display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions),
+        };
         doc.signatures = Arc::new(signatures);
         doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;

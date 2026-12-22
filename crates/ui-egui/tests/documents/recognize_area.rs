@@ -91,7 +91,7 @@ fn an_area_of_a_scan_is_recognised_onto_the_clipboard() {
     let said = notice(&h);
     assert!(said.starts_with("Copied 4 recognised words (lowest confidence: "), "{said}");
     let after = h.state().session.get(h.state().views[0].id).unwrap().bytes.clone();
-    assert!(std::sync::Arc::ptr_eq(&before, &after), "the document is not changed");
+    assert!(before.same(&after), "the document is not changed");
     assert_eq!(h.state().quick_tool, QuickTool::RecognizeArea, "the tool stays for the next area");
 }
 

@@ -441,7 +441,7 @@ fn words_that_depend_on_the_one_before_are_kept_in_place() {
 fn a_kept_ocr_word_can_be_edited_after_a_save() {
     let (mut s, id) = uneven_phrase();
     s.apply(id, Edit::EditTextBlock { page: 0, block: 0, text: "John Smyth Example".into(), style: Default::default() }).unwrap();
-    let saved = s.get(id).unwrap().bytes.clone();
+    let saved = std::sync::Arc::new(s.get(id).unwrap().bytes.to_vec());
     let id = s.open("saved.pdf", None, saved, None).unwrap();
     assert_eq!(scan_and_drawn(&s, id), (vec!["John".to_owned(), "Example".to_owned()], vec!["Smyth".to_owned()]));
     let john = s.get(id).unwrap().text_blocks(0).iter().position(|b| b.text == "John").unwrap();

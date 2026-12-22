@@ -2,7 +2,6 @@
 use egui_kittest::{Harness, kittest::Queryable};
 use pidf_render::{PageRenderer, RenderRequest};
 use pidf_ui_egui::PiDFApp;
-use std::sync::Arc;
 
 fn hidden_text() -> Vec<u8> {
     let body = "BT /F1 24 Tf 3 Tr 40 150 Td (QQQ) Tj ET";
@@ -28,7 +27,7 @@ fn hidden_text() -> Vec<u8> {
     bytes
 }
 
-fn pixels(bytes: Arc<Vec<u8>>) -> Vec<u8> {
+fn pixels(bytes: impl Into<pidf_cos::Bytes>) -> Vec<u8> {
     let mut renderer = PageRenderer::new(bytes, Default::default());
     let rendered = renderer.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(rendered.error.is_none(), "{:?}", rendered.error);

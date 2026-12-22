@@ -791,7 +791,7 @@ impl PiDFApp {
         let field_conflicts = if self.views[i].id == clip.from { pidf_engine::FieldConflicts::Merge } else { pidf_engine::FieldConflicts::Rename };
         if self.apply_edit(Edit::InsertPagesFrom {
             name: clip.name.clone(),
-            bytes: clip.bytes.clone(),
+            bytes: clip.bytes.owned_buffer(),
             pages: Some(clip.pages.clone()),
             at,
             field_conflicts,

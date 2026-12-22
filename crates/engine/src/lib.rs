@@ -187,8 +187,8 @@ use sources::{open_source, open_source_with};
 #[cfg(test)]
 use test_hooks::{
     break_page_tree_on_next_edit, check_refresh_panic, maybe_break_page_tree, panic_in_next_refresh_write, panic_on_refresh, record_full_refresh,
-    record_link_scan, record_marker_scan, record_refresh_write_off_thread, refresh_writes_off_thread, reset_secondary_scan_counts,
-    secondary_scan_counts, take_full_refreshes, take_refresh_write_panic,
+    record_link_scan, record_marker_scan, record_refresh_write_off_thread, record_refresh_written_together, refresh_writes_off_thread,
+    refresh_written_together, reset_secondary_scan_counts, secondary_scan_counts, take_full_refreshes, take_refresh_write_panic,
 };
 use xfa_form::{
     XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, decode_data_file, image_content_type, is_xfa_data_file, note_warnings, strip_xfa, sync_xfa_state,

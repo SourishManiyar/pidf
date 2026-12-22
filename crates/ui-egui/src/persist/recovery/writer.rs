@@ -44,7 +44,7 @@ pub(crate) struct Job {
     pub(crate) doc: DocId,
     pub(crate) store: RecoveryStore,
     pub(crate) meta: RecoveryMeta,
-    pub(crate) bytes: Arc<Vec<u8>>,
+    pub(crate) bytes: pidf_cos::Bytes,
 }
 
 impl Job {

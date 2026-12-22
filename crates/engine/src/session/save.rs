@@ -21,7 +21,7 @@ pub struct SaveJob {
 
 enum SaveWork {
     /// Nothing to write anew: these bytes.
-    As(Arc<Vec<u8>>),
+    As(pidf_cos::Bytes),
     /// An incremental update of `cos`, or (`base`) of the last saved file with `cos`'s changes
     /// laid over it: a restored snapshot can be based on an earlier revision.
     Incremental { cos: pidf_cos::Document, opts: SaveOptions, base: Option<(Arc<Vec<u8>>, Option<String>)> },
@@ -49,7 +49,7 @@ impl SaveJob {
     /// Guarded: a panic is an error. Runs on any thread.
     pub fn run(self) -> Result<SavedFile, EditError> {
         let bytes = match self.what {
-            SaveWork::As(bytes) => bytes,
+            SaveWork::As(bytes) => crate::document::own_buffer(&bytes),
             SaveWork::Incremental { cos, opts, base } => guard(|| match base {
                 None => write_incremental(&cos, &opts),
                 Some((saved, reopen)) => {
@@ -128,7 +128,7 @@ impl Session {
         }
         let on_saved = Arc::ptr_eq(editor.cos.bytes(), &editor.saved);
         if !editor.cos.is_modified() && on_saved && (!editor.cos.reconstructed() || doc.is_signed()) {
-            return Ok(SaveJob { what: SaveWork::As(editor.saved.clone()), check, state });
+            return Ok(SaveJob { what: SaveWork::As(editor.saved.clone().into()), check, state });
         }
         // What the user removed again before saving (a cleared redaction mark) stays out of the file.
         let opts = SaveOptions { mod_date: self.now().map(pidf_cos::pdf_date), drop_unlinked: true, ..SaveOptions::default() };
@@ -365,7 +365,7 @@ impl Session {
                     Some(e) => match writable(&e.cos)
                         .and_then(|c| write_incremental(&c, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string())))
                     {
-                        Ok(b) => Arc::new(b),
+                        Ok(b) => pidf_cos::Bytes::from(b),
                         Err(_) => continue,
                     },
                     None => d.bytes.clone(),

@@ -134,7 +134,7 @@ impl PiDFApp {
         };
         let job = match self.session.area_job(id, page, region, settings) {
             Ok(AreaJob::Text(text)) => return answer_now(self, own_text_outcome(text)),
-            Ok(AreaJob::Read(job)) => job,
+            Ok(AreaJob::Read(job)) => *job,
             Err(e) => return answer_now(self, outcome(Err(e))),
         };
         // Models missing (or Tesseract chosen and absent): say how to fix it before reading.

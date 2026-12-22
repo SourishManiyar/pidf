@@ -3335,7 +3335,7 @@ fn the_opacity_set_for_a_tool_goes_into_its_new_comments() {
     let c = comments(&h);
     assert_eq!(c.len(), 1, "{c:?}");
     // The new comment carries /CA 0.5 (read back from the document's bytes).
-    let bytes = h.state().session.get(h.state().views[0].id).unwrap().bytes.as_ref().clone();
+    let bytes = h.state().session.get(h.state().views[0].id).unwrap().bytes.to_vec();
     let doc = pidf_cos::Document::open(std::sync::Arc::new(bytes)).unwrap();
     let opacities: Vec<f64> = doc
         .object_numbers()

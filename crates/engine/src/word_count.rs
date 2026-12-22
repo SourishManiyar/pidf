@@ -226,7 +226,7 @@ mod tests {
             bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
         }
         bytes.extend_from_slice(format!("trailer\n<< /Root 1 0 R /Size {} >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
-        ExportSource { bytes: std::sync::Arc::new(bytes), config: Default::default(), pages: bodies.len(), sizes: vec![(200.0, 300.0); bodies.len()] }
+        ExportSource { bytes: bytes.into(), config: Default::default(), pages: bodies.len(), sizes: vec![(200.0, 300.0); bodies.len()] }
     }
 
     const MARKED: &str = "BT /F1 12 Tf 10 270 Td (Body words) Tj ET
@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(count(src.clone(), &[], Options::default(), |_| true).unwrap().total, Counts::default());
         assert!(count(src.clone(), &[2], Options::default(), |_| true).unwrap_err().contains("bounds"));
         assert!(count(src.clone(), &[0, 1], Options::default(), |done| done < 1).unwrap_err().contains("cancelled"));
-        let invalid = ExportSource { bytes: std::sync::Arc::new(b"not a PDF".to_vec()), ..src };
+        let invalid = ExportSource { bytes: b"not a PDF".to_vec().into(), ..src };
         assert!(count(invalid, &[0], Options::default(), |_| true).is_err());
     }
 
@@ -326,7 +326,7 @@ mod tests {
         })
         .unwrap();
         doc.update_dict(ObjRef::new(2, 0), |d| d.set(b"Resources".to_vec(), resources)).unwrap();
-        src.bytes = std::sync::Arc::new(pidf_cos::write_full(&doc, &Default::default()).unwrap());
+        src.bytes = pidf_cos::write_full(&doc, &Default::default()).unwrap().into();
         let report = count(src, &[0], Options { exclude_tables: true, ..Options::default() }, |_| true).unwrap();
         assert_eq!(report.total.words, 4, "the unrelated form's MCID must not be excluded");
         assert!(report.unclassified_structure);

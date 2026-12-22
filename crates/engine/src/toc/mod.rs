@@ -187,7 +187,7 @@ pub struct RenderSource<'a> {
 }
 
 impl<'a> RenderSource<'a> {
-    pub fn new(bytes: std::sync::Arc<Vec<u8>>, config: pidf_render::RenderConfig, pages: &'a [pidf_render::PageInfo], doc: &'a Document) -> Self {
+    pub fn new(bytes: impl Into<pidf_cos::Bytes>, config: pidf_render::RenderConfig, pages: &'a [pidf_render::PageInfo], doc: &'a Document) -> Self {
         Self { renderer: pidf_render::PageRenderer::new(bytes, config), pages, doc }
     }
 }
@@ -197,7 +197,7 @@ impl<'a> RenderSource<'a> {
 /// reads the same pages, within the same bounds, as [`crate::Document::create_toc`].
 pub struct TocJob {
     pub(crate) doc: Document,
-    pub(crate) bytes: std::sync::Arc<Vec<u8>>,
+    pub(crate) bytes: pidf_cos::Bytes,
     pub(crate) config: pidf_render::RenderConfig,
     pub(crate) pages: Vec<pidf_render::PageInfo>,
 }

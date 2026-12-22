@@ -1010,7 +1010,7 @@ mod writer_tests {
         let store = RecoveryStore::new(dir.path()).gated(&gate);
         let writer = AutosaveWriter::start(egui::Context::default()).unwrap();
         let meta = RecoveryMeta { key: "k".into(), name: "k.pdf".into(), path: None, saved_at: 1, encrypted: false, instance: None };
-        writer.submit(Job { doc: DocId(1), store: store.clone(), meta, bytes: Arc::new(b"%PDF-1.7\n".to_vec()) });
+        writer.submit(Job { doc: DocId(1), store: store.clone(), meta, bytes: b"%PDF-1.7\n".to_vec().into() });
         assert!(gate.reached(1));
         writer.cancel_within("k", Duration::from_millis(50));
         store.remove("k");

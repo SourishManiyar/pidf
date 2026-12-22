@@ -5479,7 +5479,7 @@ fn image_signature_preview_layers_are_read_only_and_survive_encrypted_save() {
         assert_eq!(ok(&mut a, "doc_info", json!({ "doc": doc })), before);
         let d = a.session().docs().iter().find(|d| d.id.0 == doc).unwrap();
         assert_eq!(d.edit_generation(), generation);
-        assert!(std::sync::Arc::ptr_eq(&bytes, &d.bytes));
+        assert!(bytes.same(&d.bytes));
         assert!(d.image_signature_preview(0, 1).unwrap().unwrap().render_background(f32::NAN).is_err());
         assert!(d.image_signature_preview(0, 999).is_err());
     }

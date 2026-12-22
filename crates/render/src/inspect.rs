@@ -8,6 +8,7 @@
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::sync::Arc;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

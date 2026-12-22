@@ -27,6 +27,12 @@ impl Document {
         &self.data
     }
 
+    /// [`Self::source`], shared: the file this document reads, as a working file's bytes are
+    /// kept. Unlike [`Self::bytes`], never more than the document reads.
+    pub fn source_bytes(&self) -> crate::Bytes {
+        self.data.bytes()
+    }
+
     /// [`Self::source`], shared (cheap to clone).
     pub(crate) fn shared_source(&self) -> crate::document::Source {
         self.data.clone()

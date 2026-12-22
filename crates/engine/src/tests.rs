@@ -750,7 +750,7 @@ trailer << /Root 1 0 R >>
 
     // Reload rebuilds the pool when retaining a view preference. That path must keep
     // the display-only fallback too; otherwise Chinese disappears after a file refresh.
-    let bytes = doc.bytes.clone();
+    let bytes = crate::document::own_buffer(&doc.bytes);
     assert!(s.set_hide_comments(id, true));
     s.reload(id, bytes).unwrap();
     let doc = s.get(id).unwrap();
@@ -809,20 +809,20 @@ fn metadata_edits_and_history_reuse_the_render_pool() {
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.title.as_deref(), Some("Report"));
     assert_eq!(doc.renderer.stats(), stats);
-    assert!(Arc::ptr_eq(&doc.display, &display));
+    assert!(doc.display.same(&display));
     assert_eq!(pixels.as_ref().len(), 200 * 300 * 4);
 
     s.undo(id).unwrap();
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.title, None);
     assert_eq!(doc.renderer.stats(), stats);
-    assert!(Arc::ptr_eq(&doc.display, &display));
+    assert!(doc.display.same(&display));
 
     s.redo(id).unwrap();
     let doc = s.get(id).unwrap();
     assert_eq!(doc.info.title.as_deref(), Some("Report"));
     assert_eq!(doc.renderer.stats(), stats);
-    assert!(Arc::ptr_eq(&doc.display, &display));
+    assert!(doc.display.same(&display));
 }
 
 #[test]
@@ -2245,7 +2245,7 @@ fn recovered_documents_reopen_unsaved_at_their_original_path() {
     let snap = s.autosave_snapshots().remove(0);
     // A new session after a crash.
     let mut s2 = Session::new();
-    let rid = s2.open(snap.name.clone(), None, snap.bytes.clone(), None).unwrap();
+    let rid = s2.open(snap.name.clone(), None, crate::document::own_buffer(&snap.bytes), None).unwrap();
     s2.mark_recovered(rid, Some("/docs/report.pdf".into()));
     let d = s2.get(rid).unwrap();
     assert!(d.dirty);
@@ -2895,7 +2895,7 @@ fn convert_to_pdfa_needs_the_owners_rights_on_an_encrypted_document() {
 #[test]
 fn combine_source_check_says_why_a_file_cannot_be_combined() {
     let (mut s, id) = session_with(1);
-    let plain = s.get(id).unwrap().bytes.clone();
+    let plain = crate::document::own_buffer(&s.get(id).unwrap().bytes);
     assert_eq!(crate::combine_source_check(&plain, None), Ok(()));
     // Page assembly withheld (Changes::None) without a password to open it.
     let p = Protection { changes: Changes::None, ..protection(None, Some("boss")) };
@@ -3109,14 +3109,14 @@ fn form_fixture() -> Vec<u8> {
 
 /// Whether `needle` appears in `bytes`, or in any stream of the PDF they hold once decoded (so
 /// compressed object streams are searched too), as literal or hex string bytes.
-fn appears_in_pdf(bytes: &Arc<Vec<u8>>, needle: &str) -> bool {
+fn appears_in_pdf(bytes: &[u8], needle: &str) -> bool {
     let hex: String = needle.bytes().map(|b| format!("{b:02x}")).collect();
     let forms = [needle.as_bytes().to_vec(), hex.clone().into_bytes(), hex.to_uppercase().into_bytes()];
     let found = |hay: &[u8]| forms.iter().any(|f| hay.windows(f.len()).any(|w| w == f.as_slice()));
     if found(bytes) {
         return true;
     }
-    let doc = pidf_cos::Document::open(bytes.clone()).unwrap();
+    let doc = pidf_cos::Document::open(bytes.to_vec()).unwrap();
     doc.object_numbers().into_iter().any(|num| match &*doc.get(pidf_cos::ObjRef { num, generation: 0 }) {
         pidf_cos::Object::Stream(st) => st.decoded().is_ok_and(|d| found(&d)),
         _ => false,
@@ -3158,7 +3158,10 @@ fn password_field_values_are_kept_in_memory_but_written_to_no_file() {
     for (_, _, part) in s.split_by_size(id, 1).unwrap() {
         assert!(!appears_in_pdf(&part, "hunter2"), "Split");
     }
-    assert!(!appears_in_pdf(&s.combine(&[("form.pdf".into(), s.get(id).unwrap().bytes.clone())]).unwrap(), "hunter2"), "Combine");
+    assert!(
+        !appears_in_pdf(&s.combine(&[("form.pdf".into(), crate::document::own_buffer(&s.get(id).unwrap().bytes))]).unwrap(), "hunter2"),
+        "Combine"
+    );
     // Reopened, the field is empty, as in any reader.
     let mut t = Session::new();
     let reopened = t.open("saved.pdf", None, saved, None).unwrap();
@@ -5786,7 +5789,7 @@ fn validated_signatures_without_layers_keep_their_appearance() {
     let display = doc.display.clone();
     assert!(!display.windows(b"Signature valid".len()).any(|w| w == b"Signature valid"));
     // With nothing to draw, the display copy aliases the file exactly as before.
-    assert!(Arc::ptr_eq(&doc.display, &doc.bytes));
+    assert!(doc.display.same(&doc.bytes));
 }
 
 #[test]
@@ -6073,7 +6076,7 @@ fn check_layered_round_trip(signed: Arc<Vec<u8>>, password: Option<&str>, anchor
     s.set_trusted_certificates(vec![anchor.clone()]);
     let doc = s.get(vid).unwrap();
     assert_eq!(doc.signatures[0].status, SignatureStatus::Valid);
-    assert!(Arc::ptr_eq(&doc.display, &doc.bytes), "trust does not build a signature display copy");
+    assert!(doc.display.same(&doc.bytes), "trust does not build a signature display copy");
     assert!(bytes_has(&doc.display, b"Not Verified"));
     assert!(!bytes_has(&doc.display, b"Signature valid"));
     let mut renderer = pidf_render::PageRenderer::new(doc.display.clone(), doc.config.clone());
@@ -6166,7 +6169,7 @@ fn real_layered_signatures_round_trip_behind_a_user_password() {
     s.set_trusted_certificates(vec![anchor.clone()]);
     let doc = s.get(vid).unwrap();
     assert_eq!(doc.signatures[0].status, SignatureStatus::Valid);
-    assert!(Arc::ptr_eq(&doc.display, &doc.bytes), "encrypted signature artwork remains original");
+    assert!(doc.display.same(&doc.bytes), "encrypted signature artwork remains original");
     let saved = s.save_bytes(vid).unwrap();
     let mut t = Session::new().with_clock(|| 1_800_000_000);
     t.set_trusted_certificates(vec![anchor.clone()]);
@@ -6551,7 +6554,7 @@ fn a_failed_display_write_drops_the_marks() {
     let unwritable = pidf_cos::Document::open_with_stream_limit(doc.bytes.clone(), None, 1).unwrap();
     let editor = doc.editor.as_mut().unwrap();
     let shown = write_display_copy(editor, &doc.bytes, &unwritable, &mut signatures);
-    assert!(Arc::ptr_eq(&shown, &doc.bytes), "the page falls back to the file's own artwork");
+    assert!(shown.same(&doc.bytes), "the page falls back to the file's own artwork");
     assert!(!signatures[0].verdict_shown, "so nothing counts as drawn");
     // Logged once, however many refreshes lose the copy again.
     write_display_copy(editor, &doc.bytes, &unwritable, &mut signatures);
@@ -6562,7 +6565,7 @@ fn a_failed_display_write_drops_the_marks() {
 #[test]
 fn background_open_uses_the_current_caption_language_at_commit() {
     let (mut s, id) = trusted_named_layer_session();
-    let bytes = s.get(id).unwrap().bytes.clone();
+    let bytes = crate::document::own_buffer(&s.get(id).unwrap().bytes);
     let prepared = s.open_context().prepare_open("background.pdf", None, bytes, None).unwrap();
     s.set_signature_captions(StatusCaptions {
         valid: "Signatur gültig".into(),
@@ -7421,7 +7424,7 @@ fn active_xfa_does_not_run_pdf_container_scripts_but_keeps_requested_alerts() {
     s.apply(id, Edit::SetFieldValue { name: "qty".into(), value: FieldValue::Text("3".into()) }).unwrap();
     assert_eq!(s.take_js_output(id).alerts, [js::Message::plain("Field message")]);
     // Saved XFA keeps its container scripts for inspection, but does not execute them.
-    let saved = s.get(id).unwrap().bytes.clone();
+    let saved = crate::document::own_buffer(&s.get(id).unwrap().bytes);
     let reopened = s.open("saved.pdf", None, saved, None).unwrap();
     assert!(s.run_javascript(reopened, "", None).unwrap().alerts.is_empty());
     // Making the form static restores the ordinary PDF context; undo restores XFA's.
@@ -9598,7 +9601,7 @@ fn xfa_rows_in_areas_are_laid_out_read_calculated_and_written_where_adobe_binds_
     assert_eq!(d.text_at(&path("form[0].page[0].rest[0]")), Some("29"));
     // Reopened, the values come back from that data.
     let mut s2 = Session::new().with_clock(|| 1_700_000_000);
-    let id2 = s2.open("again.pdf", None, s.get(id).unwrap().bytes.clone(), None).expect("reopens");
+    let id2 = s2.open("again.pdf", None, crate::document::own_buffer(&s.get(id).unwrap().bytes), None).expect("reopens");
     let v2 = |n: &str| s2.get(id2).unwrap().form.iter().find(|f| f.name == n).unwrap().value.first().cloned().unwrap_or_default();
     assert_eq!((v2("days_2"), v2("rest")), ("2".into(), "29".into()));
 }
@@ -9944,8 +9947,8 @@ fn xfa_scripts_can_remove_rows_twice_and_reset_fields_by_name() {
 }
 
 /// Streams in `bytes` (every revision) that hold an XFA datasets packet.
-fn datasets_streams(bytes: &Arc<Vec<u8>>) -> usize {
-    let cos = pidf_cos::Document::open(bytes.clone()).unwrap();
+fn datasets_streams(bytes: &[u8]) -> usize {
+    let cos = pidf_cos::Document::open(bytes.to_vec()).unwrap();
     cos.object_numbers()
         .into_iter()
         .filter(|&n| {
@@ -10108,8 +10111,8 @@ fn comments_without_appearances_are_drawn_but_not_saved() {
     };
     check(&s);
     let doc = s.get(id).unwrap();
-    assert!(Arc::ptr_eq(&doc.bytes, &original), "the working file is the file as opened");
-    assert!(!Arc::ptr_eq(&doc.display, &doc.bytes) && Arc::ptr_eq(&doc.export_source().bytes, &doc.display), "page images show it too");
+    assert!(doc.bytes.whole().is_some_and(|b| Arc::ptr_eq(b, &original)), "the working file is the file as opened");
+    assert!(!doc.display.same(&doc.bytes) && doc.export_source().bytes.same(&doc.display), "page images show it too");
     // After an edit (a scoped refresh) they are still drawn, and Save writes no appearances.
     s.apply(id, rect_comment(0, [150.0, 270.0, 190.0, 290.0])).unwrap();
     check(&s);
@@ -10949,10 +10952,10 @@ fn the_working_file_is_let_go_of_before_the_next_is_written() {
     let (mut s, id) = session_with(2);
     s.apply(id, Edit::RotatePages { pages: vec![1], degrees: 90 }).unwrap();
     let doc = s.doc_mut(id).unwrap();
-    let (working, original) = (Arc::downgrade(&doc.bytes), doc.editor.as_ref().unwrap().cos.bytes().clone());
-    assert!(!Arc::ptr_eq(&doc.bytes, &original), "an edited working file is a buffer of its own");
+    let (working, original) = (Arc::downgrade(doc.bytes.buffer()), doc.editor.as_ref().unwrap().cos.bytes().clone());
+    assert!(!Arc::ptr_eq(doc.bytes.buffer(), &original), "an edited working file is a buffer of its own");
     Session::release_working(doc);
-    assert!(Arc::ptr_eq(&doc.bytes, &original) && Arc::ptr_eq(&doc.display, &original));
+    assert!(doc.bytes.whole().is_some_and(|b| Arc::ptr_eq(b, &original)) && doc.display.whole().is_some_and(|b| Arc::ptr_eq(b, &original)));
     // The old renderer's workers let go of the file when they exit, just after.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while working.upgrade().is_some() {
@@ -10995,7 +10998,7 @@ fn edits_let_go_of_the_previous_working_file() {
     for (name, step) in steps {
         let (bytes, display) = {
             let doc = s.get(id).unwrap();
-            (Arc::downgrade(&doc.bytes), Arc::downgrade(&doc.display))
+            (Arc::downgrade(doc.bytes.buffer()), Arc::downgrade(doc.display.buffer()))
         };
         step(&mut s);
         // The old renderer's workers let go of the file when they exit, just after.
@@ -11246,7 +11249,7 @@ fn a_signed_document_rebuilt_from_object_headers_refuses_edits() {
     s.mark_signed(id, signed, None).unwrap();
     // A broken startxref: the file opens only by rebuilding from object headers, and any save
     // of it is a full rewrite.
-    let mut bytes = s.get(id).unwrap().bytes.as_ref().clone();
+    let mut bytes = s.get(id).unwrap().bytes.to_vec();
     let sx = bytes.windows(10).rposition(|w| w == b"startxref\n").unwrap() + 10;
     let end = sx + bytes[sx..].iter().position(|b| !b.is_ascii_digit()).unwrap();
     bytes.splice(sx..end, b"1".iter().copied());
@@ -13328,7 +13331,7 @@ fn buttons_and_combs_left_to_the_viewer_are_displayed() {
         8 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /Ff 16777216 /MaxLen 4 /T (d) /V (AB) /DA (/Helv 12 Tf 0 g) /MK << /BC [0 0 1] >> /Rect [20 80 220 110] /F 4 /P 3 0 R >> endobj\n\
         trailer << /Root 1 0 R >>\n%%EOF"
         .to_vec();
-    let render = |bytes: Arc<Vec<u8>>| {
+    let render = |bytes: pidf_cos::Bytes| {
         let mut r = pidf_render::PageRenderer::new(bytes, pidf_render::RenderConfig::default());
         r.render(pidf_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() })
     };
@@ -13357,7 +13360,7 @@ fn buttons_and_combs_left_to_the_viewer_are_displayed() {
     // Print as Image: the page as a picture, at 72 dpi so it is the size of the page here.
     let raster = pidf_print::Raster { dpi: 72.0, grayscale: false, colour: None };
     let pictures = crate::print_raster::rasterize(s.get(id).unwrap(), &[0], &raster, pidf_print::Content::Document).unwrap();
-    let printed = render(Arc::new(pictures));
+    let printed = render(pictures.into());
     assert!(count(&printed, (24, 154, 56, 186), &red) > 60, "the check box prints");
     assert!(count(&printed, (104, 154, 216, 186), &grey) > 1000, "and the push button");
     // The file is saved as it was: no widget has an appearance.
@@ -13505,7 +13508,7 @@ fn need_appearances_buttons_are_displayed_from_their_captions() {
         )
         .into_bytes()
     };
-    let render = |bytes: Arc<Vec<u8>>| {
+    let render = |bytes: pidf_cos::Bytes| {
         let mut r = pidf_render::PageRenderer::new(bytes, pidf_render::RenderConfig::default());
         r.render(pidf_render::RenderRequest { page: 0, scale: 1.0, ..Default::default() })
     };
@@ -13527,7 +13530,7 @@ fn need_appearances_buttons_are_displayed_from_their_captions() {
     let shown = render(s.get(id).unwrap().display.clone());
     let raster = pidf_print::Raster { dpi: 72.0, grayscale: false, colour: None };
     let pictures = crate::print_raster::rasterize(s.get(id).unwrap(), &[0], &raster, pidf_print::Content::Document).unwrap();
-    let printed = render(Arc::new(pictures));
+    let printed = render(pictures.into());
     for (page, how) in [(&shown, "shown"), (&printed, "printed")] {
         let (check, check_corner) = (ink(page, inside(20, 100)), ink(page, top_left(20, 100)));
         assert!(check > 100 && check < 600, "{how}: a check mark, not the 28 x 28 square: {check}");
@@ -14524,7 +14527,7 @@ fn invalidated_prompt_retains_the_documents_worker_until_completion() {
     let InteractiveEvent::Prompt(_, reply) = pending.receiver.recv_timeout(std::time::Duration::from_secs(2)).unwrap() else {
         panic!("expected prompt")
     };
-    let same_file = s.get(id).unwrap().bytes.clone();
+    let same_file = crate::document::own_buffer(&s.get(id).unwrap().bytes);
     assert!(matches!(s.reload(id, same_file), Err(OpenError::Invalid(reason)) if reason.contains("a script is still running")));
     for _ in 0..3 {
         s.invalidate_javascript(id);

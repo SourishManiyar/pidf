@@ -2234,7 +2234,7 @@ fn suspended_signature_preview_releases_layers_and_rebuilds_without_editing() {
     assert_eq!(v.comments.selected, Some((0, 0)), "the user's selection survives suspension");
     v.signature_drag.prepare(&ctx, doc, v.comments.selected, 1.0);
     assert!(v.signature_drag.contains(0, 0), "reactivating the view rebuilds the selected image's preview");
-    assert!(Arc::ptr_eq(&bytes, &doc.bytes));
+    assert!(bytes.same(&doc.bytes));
     assert_eq!(doc.edit_generation(), generation);
     assert_eq!(doc.can_undo(), Some("Add signature"));
     assert!(doc.dirty);

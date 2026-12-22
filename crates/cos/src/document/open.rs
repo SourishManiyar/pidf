@@ -65,13 +65,13 @@ impl Document {
 
     /// Parse a document. Damaged cross-reference data is reconstructed; see `repair_log`.
     /// Encrypted documents open only if their user password is empty; see `open_with_password`.
-    pub fn open(data: Arc<Vec<u8>>) -> Result<Self, CosError> {
+    pub fn open(data: impl Into<crate::Bytes>) -> Result<Self, CosError> {
         Self::open_with_password(data, None)
     }
 
     /// Parse a document, authenticating encrypted ones with `password` (owner or user; `None`
     /// tries the empty password). Fails with `NeedsPassword` / `WrongPassword` as appropriate.
-    pub fn open_with_password(data: Arc<Vec<u8>>, password: Option<&str>) -> Result<Self, CosError> {
+    pub fn open_with_password(data: impl Into<crate::Bytes>, password: Option<&str>) -> Result<Self, CosError> {
         Self::open_with_stream_limit(data, password, crate::object::MAX_DECODED)
     }
 
@@ -79,8 +79,8 @@ impl Document {
     /// Inspection can use this without changing the editing reader's default limit. Such a
     /// document is read-only: objects in a larger object stream read as missing, so the
     /// writers refuse to save it ([`CosError::ReadOnlyLimit`]).
-    pub fn open_with_stream_limit(data: Arc<Vec<u8>>, password: Option<&str>, stream_limit: usize) -> Result<Self, CosError> {
-        Self::open_as(Source::whole(data), Credentials::Password(password), stream_limit)
+    pub fn open_with_stream_limit(data: impl Into<crate::Bytes>, password: Option<&str>, stream_limit: usize) -> Result<Self, CosError> {
+        Self::open_as(Source::of(data.into()), Credentials::Password(password), stream_limit)
     }
 
     /// This document, read within a tighter decompression bound for object streams, as
@@ -106,12 +106,12 @@ impl Document {
     /// `/Encrypt` dictionary and `/ID` as this document, whose file key is then reused, so no
     /// password is needed or kept; unencrypted data opens as [`open`](Self::open) does. Data
     /// encrypted differently fails with `NeedsPassword`.
-    pub fn open_with_same_credentials(&self, data: Arc<Vec<u8>>) -> Result<Self, CosError> {
+    pub fn open_with_same_credentials(&self, data: impl Into<crate::Bytes>) -> Result<Self, CosError> {
         let credentials = match &self.security {
             Some(handler) => Credentials::Handler { handler, id0: self.first_id() },
             None => Credentials::Password(None),
         };
-        Self::open_as(Source::whole(data), credentials, self.stream_limit)
+        Self::open_as(Source::of(data.into()), credentials, self.stream_limit)
     }
 
     /// [`Self::open_with_same_credentials`] of the first `len` bytes of `buf` (the revision a

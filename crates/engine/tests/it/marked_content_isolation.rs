@@ -48,7 +48,7 @@ fn fixture(parts: &[String]) -> Arc<Vec<u8>> {
     Arc::new(write_incremental(&doc, &SaveOptions::default()).unwrap())
 }
 
-fn render(bytes: Arc<Vec<u8>>) -> (Vec<u8>, String) {
+fn render(bytes: impl Into<pidf_cos::Bytes>) -> (Vec<u8>, String) {
     let mut renderer = PageRenderer::new(bytes, Default::default());
     let pixels = renderer.render(RenderRequest { page: 0, scale: 1.0, ..Default::default() });
     assert!(pixels.error.is_none(), "{:?}", pixels.error);

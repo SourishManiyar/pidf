@@ -638,13 +638,13 @@ pub struct OcrGuard {
     pub(crate) pages: usize,
     pub(crate) revisions: usize,
     /// The document's working bytes when the job started; any edit rewrites them, so a shared
-    /// `Arc` pointer means "untouched".
-    pub(crate) bytes: Arc<Vec<u8>>,
+    /// buffer means "untouched".
+    pub(crate) bytes: pidf_cos::Bytes,
 }
 
 /// Everything recognition needs from a document, detached from the session.
 pub struct OcrJob {
-    bytes: Arc<Vec<u8>>,
+    bytes: pidf_cos::Bytes,
     password: Option<String>,
     infos: Vec<PageInfo>,
     /// Per page: the render scale (pixels per point) that shows its images at their own
@@ -1059,7 +1059,7 @@ impl Session {
         let Some(doc) = self.get(guard.doc) else {
             return Some("the document is no longer open".into());
         };
-        if !Arc::ptr_eq(&doc.bytes, &guard.bytes) {
+        if !doc.bytes.same(&guard.bytes) {
             return Some("the document changed since recognition started".into());
         }
         let now = doc.info.pages.len();
@@ -1341,8 +1341,9 @@ pub enum AreaJob {
     /// (rows top to bottom, as a column selection copies it). Nothing is recognised.
     Text(String),
     /// The area holds no text of the page's own: recognise it with this job (one page, its
-    /// [`OcrSettings::region`] set). [`OcrJob::run`] it anywhere, then [`area_reading`].
-    Read(OcrJob),
+    /// [`OcrSettings::region`] set). [`OcrJob::run`] it anywhere, then [`area_reading`]. Boxed:
+    /// a job is far larger than a line of text.
+    Read(Box<OcrJob>),
 }
 
 /// What was read in an area: the text, how many words, and the lowest confidence band among
@@ -1410,7 +1411,7 @@ impl Session {
             .ocr_job(id, &[page], OcrSettings { skip_text_pages: false, force_ocr: true, region: None, ..settings })
             .ok_or("the document could not be read")?;
         job.settings.region = Some(job.region_pixels(page, region).ok_or("the area is not a rectangle")?);
-        Ok(AreaJob::Read(job))
+        Ok(AreaJob::Read(Box::new(job)))
     }
 }
 
@@ -1895,12 +1896,12 @@ mod tests {
 
         // Applying the now-stale result is refused with its named reason and writes nothing.
         let after_edit = s.get(id).unwrap().bytes.clone();
-        assert!(!Arc::ptr_eq(&after_edit, &guard.bytes), "the edit rewrote the working bytes");
+        assert!(!after_edit.same(&guard.bytes), "the edit rewrote the working bytes");
         let revisions = s.get(id).unwrap().revision_ends().len();
         let why = s.apply_ocr_checked(id, &found, &guard).unwrap_err();
         assert_eq!(why, "the document changed since recognition started", "{why}");
         assert_eq!(s.get(id).unwrap().revision_ends().len(), revisions, "the refusal wrote no revision");
-        assert!(Arc::ptr_eq(&s.get(id).unwrap().bytes, &after_edit), "the refused apply wrote nothing");
+        assert!(s.get(id).unwrap().bytes.same(&after_edit), "the refused apply wrote nothing");
         assert!(crate::tests::page_texts(&s, id)[0].trim().is_empty(), "no text layer landed");
 
         // A fresh recognition over the current document applies: same flow, valid now.
@@ -2210,7 +2211,7 @@ mod tests {
         let before = s.get(id).unwrap().bytes.clone();
         let bytes = s.editable_ocr_bytes(id, &found).unwrap();
         // The open document was never touched.
-        assert!(Arc::ptr_eq(&s.get(id).unwrap().bytes, &before), "the source bytes are the same allocation");
+        assert!(s.get(id).unwrap().bytes.same(&before), "the source bytes are the same allocation");
         let mut out = Session::new();
         let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
         let otext = crate::tests::page_texts(&out, oid)[0].clone().to_lowercase();

@@ -148,7 +148,7 @@ fn a_layout_preset_applies_as_one_step_undoes_and_never_touches_the_document() {
     let doc = |app: &PiDFApp| {
         let v = &app.views[0];
         let d = app.session.get(v.id).unwrap();
-        (format!("{:?} {:?} {}", v.fit, v.layout, v.continuous), d.dirty, d.undo_depth(), d.info.pages.len(), std::sync::Arc::clone(&d.bytes))
+        (format!("{:?} {:?} {}", v.fit, v.layout, v.continuous), d.dirty, d.undo_depth(), d.info.pages.len(), d.bytes.clone())
     };
     let before_doc = doc(h.state());
     let before = h.state().layout_state();

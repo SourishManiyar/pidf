@@ -60,6 +60,22 @@ impl Source {
     pub(crate) fn buf(&self) -> &Arc<Vec<u8>> {
         &self.buf
     }
+
+    /// What `bytes` are: their buffer when they start it (a whole buffer or a prefix of one, as
+    /// a working file inside the buffer of its display copy is), else a copy of them, which no
+    /// caller makes (a document's bytes always start their buffer).
+    pub(crate) fn of(bytes: crate::Bytes) -> Self {
+        let range = bytes.range();
+        if range.start == 0 {
+            return Self { buf: bytes.buffer().clone(), len: range.end };
+        }
+        Self::whole(Arc::new(bytes.to_vec()))
+    }
+
+    /// These bytes, shared, as the crate's byte view.
+    pub(crate) fn bytes(&self) -> crate::Bytes {
+        crate::Bytes::prefix(self.buf.clone(), self.len).unwrap_or_default()
+    }
 }
 
 impl std::ops::Deref for Source {

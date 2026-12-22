@@ -1,18 +1,21 @@
+#[cfg(test)]
+use super::Arc;
 use super::annotations::{FieldWalk, MAX_LINK_ATTACHMENT_TEXT_BYTES};
 use super::model::{Attachment, AttachmentSource, FontInfo, PageInfo, Portfolio, PortfolioView, Xfa};
 use super::navigation::text_string;
 use super::{
-    Arc, AssertUnwindSafe, DecryptionError, Dictionary, DocInfo, HashMap, HashSet, LazyStructure, LoadPdfError, Object, ObjectId, OnceCell,
-    OpenError, Pdf, Structure, as_bool, as_reference, catch_unwind,
+    AssertUnwindSafe, DecryptionError, Dictionary, DocInfo, HashMap, HashSet, LazyStructure, LoadPdfError, Object, ObjectId, OnceCell, OpenError,
+    Pdf, Structure, as_bool, as_reference, catch_unwind,
 };
 use crate::ParsedPdf;
+use pidf_cos::Bytes;
 
 /// Check that `bytes` still open as the same document: the parser reads them and the page
 /// count matches. Content-only edits skip the full [`inspect`] (seconds on very large files)
 /// but must still catch an edit that produced something the viewer cannot display, so the
 /// caller can roll it back. Never panics: parser crashes are caught and reported.
-pub fn check_pages(bytes: Arc<Vec<u8>>, password: Option<&str>, expected: usize) -> Result<(), OpenError> {
-    let pdf = renderer_parse(&bytes, password)?;
+pub fn check_pages(bytes: impl Into<Bytes>, password: Option<&str>, expected: usize) -> Result<(), OpenError> {
+    let pdf = renderer_parse(&bytes.into(), password)?;
     let pages = catch_unwind(AssertUnwindSafe(|| pdf.pages().len()))
         .map_err(|p| OpenError::Invalid(format!("the page tree could not be read: {}", crate::raster::panic_message(&p))))?;
     if pages != expected {
@@ -23,7 +26,7 @@ pub fn check_pages(bytes: Arc<Vec<u8>>, password: Option<&str>, expected: usize)
 
 /// The renderer's parse of `bytes`, or why it can't open them. Never panics: a parser crash is
 /// reported.
-pub(super) fn renderer_parse(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, OpenError> {
+pub(super) fn renderer_parse(bytes: &Bytes, password: Option<&str>) -> Result<Pdf, OpenError> {
     catch_unwind(AssertUnwindSafe(|| crate::raster::parse_pdf(bytes, password)))
         .map_err(|p| OpenError::Invalid(format!("the parser crashed: {}", crate::raster::panic_message(&p))))?
         .map_err(|e| match e {
@@ -71,7 +74,7 @@ pub(super) fn renderer_pages(pdf: &Pdf, file_size: usize) -> Result<(DocInfo, bo
 
 /// Inspect a document. Fails only if the renderer itself cannot open the file (or needs a
 /// password). Never panics: parser crashes are caught and reported.
-pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, OpenError> {
+pub fn inspect(bytes: impl Into<Bytes>, password: Option<&str>) -> Result<DocInfo, OpenError> {
     inspect_with_cos(bytes, None, password)
 }
 
@@ -79,7 +82,8 @@ pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, O
 /// [`pidf_cos::Document`] (the editor's), instead of opening them again: nothing is parsed twice,
 /// and the objects inspection reads are the editor's own, shared. Inspection still decodes no
 /// more than its own limit from any object stream ([`crate::structure::INSPECT_STREAM_LIMIT`]).
-pub fn inspect_with_cos(bytes: Arc<Vec<u8>>, cos: Option<&pidf_cos::Document>, password: Option<&str>) -> Result<DocInfo, OpenError> {
+pub fn inspect_with_cos(bytes: impl Into<Bytes>, cos: Option<&pidf_cos::Document>, password: Option<&str>) -> Result<DocInfo, OpenError> {
+    let bytes = bytes.into();
     let pdf = renderer_parse(&bytes, password)?;
     let (mut info, unlinked) = renderer_pages(&pdf, bytes.len())?;
     // Geometry no longer needs the renderer parser. Do not overlap its allocations with
@@ -99,10 +103,11 @@ pub fn inspect_with_cos(bytes: Arc<Vec<u8>>, cos: Option<&pidf_cos::Document>, p
 /// is no editor, so nothing is drawn into a display copy and these very bytes are shown: the
 /// parse comes first, as in [`inspect`], and is kept.
 pub fn inspect_for_rendering(
-    bytes: Arc<Vec<u8>>,
+    bytes: impl Into<Bytes>,
     cos: Option<&pidf_cos::Document>,
     password: Option<&str>,
 ) -> Result<(DocInfo, ParsedPdf), OpenError> {
+    let bytes = bytes.into();
     let mut structure = DocInfo::default();
     if cos.is_some() {
         // With no pages yet, the structure labels one placeholder for each page it reads.
@@ -144,12 +149,7 @@ pub(super) fn finish(mut info: DocInfo, unlinked: bool) -> Result<DocInfo, OpenE
 /// page tree, to label. Whatever can be read is read, as the eager reader it replaces did: an
 /// unreadable catalog leaves the document information, and a page tree that disagrees with the
 /// renderer's still gives bookmarks, fields and attachments. What can't be read is a warning.
-pub(super) fn read_structure(
-    info: &mut DocInfo,
-    cos: Option<&pidf_cos::Document>,
-    bytes: &Arc<Vec<u8>>,
-    password: Option<&str>,
-) -> Result<(), String> {
+pub(super) fn read_structure(info: &mut DocInfo, cos: Option<&pidf_cos::Document>, bytes: &Bytes, password: Option<&str>) -> Result<(), String> {
     let doc = match cos {
         Some(cos) => LazyStructure::from_document(cos),
         None => LazyStructure::new(bytes.clone(), password)?,

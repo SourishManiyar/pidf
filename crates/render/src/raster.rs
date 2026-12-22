@@ -30,6 +30,7 @@ use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::AlphaColor;
 use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
 use hayro::{RenderCache, RenderSettings, render_into, render_into_reporting, render_size};
+use pidf_cos::Bytes;
 
 use crate::{Pixels, ReadingColors};
 
@@ -676,19 +677,19 @@ fn forget_doc_cache(renderer: u64) {
 #[derive(Clone)]
 pub struct ParsedPdf {
     pdf: Arc<Pdf>,
-    bytes: Arc<Vec<u8>>,
+    bytes: Bytes,
     password: Option<Arc<str>>,
 }
 
 impl ParsedPdf {
-    pub(crate) fn new(pdf: Pdf, bytes: Arc<Vec<u8>>, password: Option<&str>) -> Self {
+    pub(crate) fn new(pdf: Pdf, bytes: Bytes, password: Option<&str>) -> Self {
         Self { pdf: Arc::new(pdf), bytes, password: password.map(Arc::from) }
     }
 
     /// The parse, when it is of `bytes` (the same allocation, not equal bytes) opened with
     /// `password`; `None` otherwise, and the caller parses.
-    pub(crate) fn of(&self, bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Option<Arc<Pdf>> {
-        (Arc::ptr_eq(&self.bytes, bytes) && self.password.as_deref() == password).then(|| self.pdf.clone())
+    pub(crate) fn of(&self, bytes: &Bytes, password: Option<&str>) -> Option<Arc<Pdf>> {
+        (self.bytes.same(bytes) && self.password.as_deref() == password).then(|| self.pdf.clone())
     }
 }
 
@@ -715,18 +716,28 @@ pub fn parses_total() -> u64 {
 
 /// Parse `bytes` (every parse of the renderer goes through here, to be counted). May panic in
 /// the parser: callers catch it.
-pub(crate) fn parse_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, hayro::hayro_syntax::LoadPdfError> {
+pub(crate) fn parse_pdf(bytes: &Bytes, password: Option<&str>) -> Result<Pdf, hayro::hayro_syntax::LoadPdfError> {
     // Not counted on a thread that is exiting: the count is only ever read on a live one.
     let _ = PARSES.try_with(|n| n.set(n.get().saturating_add(1)));
     PARSES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Pdf::new_with_password(bytes.clone(), password.unwrap_or(""))
+    Pdf::new_with_password(pdf_data(bytes), password.unwrap_or(""))
+}
+
+/// `bytes` as the parser holds them: their buffer when they are all of it, else the view (a
+/// working file that its display copy's update follows in one buffer), so the parser never sees
+/// past their end.
+pub(crate) fn pdf_data(bytes: &Bytes) -> hayro::hayro_syntax::PdfData {
+    match bytes.whole() {
+        Some(buf) => buf.clone().into(),
+        None => Arc::new(bytes.clone()).into(),
+    }
 }
 
 /// A single-threaded renderer over one parsed document (used by the CLI and tests). Every page
 /// is read through one cache for the document (see [`with_doc_cache`]), so a pass over all the
 /// pages (export, print, OCR, word count, find URLs, compare) parses each font once.
 pub struct PageRenderer {
-    bytes: Arc<Vec<u8>>,
+    bytes: Bytes,
     config: RenderConfig,
     pdf: Option<Arc<Pdf>>,
     /// Finds this renderer's cache ([`DOC_CACHES`]).
@@ -742,13 +753,14 @@ impl Drop for PageRenderer {
 }
 
 impl PageRenderer {
-    pub fn new(bytes: Arc<Vec<u8>>, config: RenderConfig) -> Self {
+    pub fn new(bytes: impl Into<Bytes>, config: RenderConfig) -> Self {
         Self::with_parsed(bytes, config, None)
     }
 
     /// [`Self::new`], using `parsed` when it is of these bytes with this password, so nothing
     /// is parsed again.
-    pub fn with_parsed(bytes: Arc<Vec<u8>>, config: RenderConfig, parsed: Option<&ParsedPdf>) -> Self {
+    pub fn with_parsed(bytes: impl Into<Bytes>, config: RenderConfig, parsed: Option<&ParsedPdf>) -> Self {
+        let bytes = bytes.into();
         let (pdf, parser_builds) = match parsed.and_then(|p| p.of(&bytes, config.password.as_deref())) {
             Some(pdf) => (Some(pdf), 0),
             // No bytes is no document: nothing to parse, and every request answers "could not be
@@ -843,7 +855,7 @@ impl PageRenderer {
     }
 }
 
-fn parse(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Option<Pdf> {
+fn parse(bytes: &Bytes, password: Option<&str>) -> Option<Pdf> {
     catch_unwind(AssertUnwindSafe(|| parse_pdf(bytes, password).ok())).ok().flatten()
 }
 

@@ -4,9 +4,9 @@ use super::core::inspect;
 use super::core::spend;
 use super::model::{DestView, LinkTarget, MAX_DEST_NAME_BYTES, OutlineItem, PageInfo};
 use super::{
-    Arc, AssertUnwindSafe, BTreeMap, Dictionary, HashMap, HashSet, Inspector, LazyStructure, MAX_LABEL_BYTES, MAX_LABEL_TOTAL_BYTES,
-    MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, Object, ObjectId, Structure, alpha, as_f32, as_i64,
-    as_reference, catch_unwind, roman,
+    AssertUnwindSafe, BTreeMap, Dictionary, HashMap, HashSet, Inspector, LazyStructure, MAX_LABEL_BYTES, MAX_LABEL_TOTAL_BYTES, MAX_LABEL_TREE_DEPTH,
+    MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, Object, ObjectId, Structure, alpha, as_f32, as_i64, as_reference, catch_unwind,
+    roman,
 };
 
 /// `DocInfo::outline` holds the first this many bookmarks in outline order. Opening a document
@@ -492,7 +492,8 @@ fn label_work(left: &mut usize, count: usize) -> Result<(), &'static str> {
 /// the name leads to no page of it. A key matches `name` written in UTF-8 or in PDFDocEncoding,
 /// or as a text string (UTF-16 or PDFDocEncoding) that reads as `name`, the way a link's string
 /// destination is read.
-pub fn named_destination(bytes: Arc<Vec<u8>>, password: Option<&str>, name: &str) -> Option<(usize, DestView)> {
+pub fn named_destination(bytes: impl Into<pidf_cos::Bytes>, password: Option<&str>, name: &str) -> Option<(usize, DestView)> {
+    let bytes = bytes.into();
     // PDFDocEncoding bytes that are also UTF-8 read as UTF-8, so only this finds "Ã©" written C3 A9.
     let pdfdoc: Option<Vec<u8>> = name.chars().map(pidf_cos::pdfdoc_byte).collect();
     let find = |doc: &dyn Structure| {
@@ -545,7 +546,8 @@ pub struct NamedDestinations {
 /// the tree's depth and cycles as [`named_destination`] reads it, its keys' bytes by the
 /// document's text allowance, and the list by [`MAX_NAMED_DESTINATIONS`]. `None` when the
 /// document can't be read. Read like [`named_destination`].
-pub fn named_destinations(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Option<NamedDestinations> {
+pub fn named_destinations(bytes: impl Into<pidf_cos::Bytes>, password: Option<&str>) -> Option<NamedDestinations> {
+    let bytes = bytes.into();
     catch_unwind(AssertUnwindSafe(|| {
         let doc = LazyStructure::new(bytes, password).ok()?;
         Some(named_destinations_in(&doc))

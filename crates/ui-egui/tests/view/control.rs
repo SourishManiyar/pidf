@@ -2169,7 +2169,7 @@ fn navigation_history_for_os(os: egui::os::OperatingSystem) {
     assert_eq!(h.state().views[0].current, 0);
     assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().bytes, before);
     assert!(!h.state().session.get(h.state().views[0].id).unwrap().dirty);
-    h.state_mut().open_bytes("reopened.pdf", None, before.as_ref().clone()).unwrap();
+    h.state_mut().open_bytes("reopened.pdf", None, before.to_vec()).unwrap();
     assert!(h.state().views.last().unwrap().back.is_empty());
     assert!(h.state().views.last().unwrap().forward.is_empty());
 }

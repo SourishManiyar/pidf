@@ -32,6 +32,70 @@ impl Bytes {
     pub(crate) fn detached(&self) -> Self {
         Self::from(self.to_vec())
     }
+
+    /// The first `len` bytes of `buf`, without copying: a file inside a larger buffer that holds
+    /// more after it (a working file followed by its display copy's update, say). `None` past
+    /// the end of `buf`.
+    pub fn prefix(buf: Arc<Vec<u8>>, len: usize) -> Option<Self> {
+        (len <= buf.len()).then_some(Self { buf, range: 0..len })
+    }
+
+    /// The buffer these bytes are (part of): for identity and sharing, never for reading, as it
+    /// may hold more than these bytes.
+    pub fn buffer(&self) -> &Arc<Vec<u8>> {
+        &self.buf
+    }
+
+    /// The buffer, when these bytes are all of it.
+    pub fn whole(&self) -> Option<&Arc<Vec<u8>>> {
+        (self.range.start == 0 && self.range.end == self.buf.len()).then_some(&self.buf)
+    }
+
+    /// Where in [`Self::buffer`] these bytes are.
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// Whether these are the very same bytes as `other`: the same part of the same buffer (not
+    /// merely equal ones).
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.buf, &other.buf) && self.range == other.range
+    }
+
+    /// These bytes as a slice.
+    pub fn as_slice(&self) -> &[u8] {
+        self
+    }
+
+    /// These bytes in a buffer of exactly them: their own buffer when they are all of it, else a
+    /// copy. For what has to hold a file on its own; reading needs neither.
+    pub fn owned_buffer(&self) -> Arc<Vec<u8>> {
+        self.whole().cloned().unwrap_or_else(|| Arc::new(self.to_vec()))
+    }
+}
+
+impl From<&Arc<Vec<u8>>> for Bytes {
+    fn from(buf: &Arc<Vec<u8>>) -> Self {
+        Self::from(buf.clone())
+    }
+}
+
+impl PartialEq<Arc<Vec<u8>>> for Bytes {
+    fn eq(&self, other: &Arc<Vec<u8>>) -> bool {
+        **self == ***other
+    }
+}
+
+impl PartialEq<Vec<u8>> for Bytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<[u8]> for Bytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        **self == *other
+    }
 }
 
 impl From<Vec<u8>> for Bytes {
@@ -94,5 +158,18 @@ mod tests {
         let own = view.detached();
         assert!(!own.borrows_other_than(&other) && own == view && own.as_ptr() != view.as_ptr());
         assert!(!Bytes::from(file.clone()).borrows_other_than(&other), "a whole buffer is its own");
+    }
+
+    #[test]
+    fn a_prefix_is_its_buffer_until_its_end() {
+        let file = Arc::new(b"0123456789".to_vec());
+        let first = Bytes::prefix(file.clone(), 4).expect("in range");
+        assert_eq!(first.as_slice(), b"0123");
+        assert!(Arc::ptr_eq(first.buffer(), &file) && first.whole().is_none() && first.range() == (0..4));
+        assert!(Bytes::prefix(file.clone(), 11).is_none());
+        let all = Bytes::prefix(file.clone(), 10).expect("in range");
+        assert!(all.whole().is_some_and(|w| Arc::ptr_eq(w, &file)));
+        assert!(all.same(&Bytes::from(&file)) && !all.same(&first) && !all.same(&Bytes::from(file.to_vec())));
+        assert!(all == file && first == b"0123".to_vec() && first == *b"0123".as_slice());
     }
 }

@@ -263,7 +263,7 @@ pub struct PageClip {
     /// The document the pages were copied from: pasting back into it keeps field names.
     pub from: DocId,
     pub name: String,
-    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub bytes: pidf_cos::Bytes,
     pub pages: Vec<usize>,
 }
 
@@ -281,7 +281,7 @@ pub(crate) enum CopyPage {
 pub(crate) struct DocumentCopyJob {
     pub(crate) pages: Vec<CopyPage>,
     span: Option<crate::canvas::TextSpan>,
-    bytes: std::sync::Arc<Vec<u8>>,
+    bytes: pidf_cos::Bytes,
     password: Option<std::sync::Arc<str>>,
 }
 

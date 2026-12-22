@@ -7410,7 +7410,7 @@ fn private_new_chinese_keyboard_input_preserves_font_layout_and_saved_pixels() {
     let all: String = (0..pages).flat_map(|p| h.state().session.get(id).unwrap().text_lines(p)).map(|l| l.text).collect();
     let new: String = "测试编辑删除龘".chars().filter(|c| !all.contains(*c)).take(4).collect();
     assert!(new.chars().count() >= 2);
-    let pixels = |bytes: Arc<Vec<u8>>, page| {
+    let pixels = |bytes: pidf_cos::Bytes, page| {
         let mut r = PageRenderer::new(bytes, Default::default());
         let p = r.render(RenderRequest { page, scale: 1.5, ..Default::default() });
         assert!(p.error.is_none() && p.warnings.is_empty());

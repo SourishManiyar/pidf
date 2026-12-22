@@ -28,6 +28,19 @@ pub(crate) fn record_refresh_write_off_thread() {
     REFRESH_WRITES_OFF_THREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Working files refreshes wrote together with their display copy, as one file, in this process.
+static REFRESH_WRITTEN_TOGETHER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn record_refresh_written_together() {
+    REFRESH_WRITTEN_TOGETHER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many working files refreshes wrote together with their display copy as one file, in this
+/// process (other tests running at the same time add theirs: only an increase means something).
+pub(crate) fn refresh_written_together() -> usize {
+    REFRESH_WRITTEN_TOGETHER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How many working files refreshes wrote on a thread of their own, in this process (other tests
 /// running at the same time add theirs: only an increase means something).
 pub(crate) fn refresh_writes_off_thread() -> usize {
