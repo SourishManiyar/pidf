@@ -72,12 +72,6 @@ pidf-prc-render = { path = "crates/prc-render", version = "0.2.0" }
 # pdf
 hayro = "0.7.1"
 hayro-syntax = "0.7.2"
-# Not in the app: a dev-dependency of pidf-render (the inspector's test oracle and test
-# documents) and used by xtask. No default features: `rayon` only parallelised lopdf's eager
-# object load, and `chrono`/`chrono-clock` only add DateTime <-> Object conversions, which
-# nothing here calls. Encryption's random bytes come from `getrandom`, a non-optional lopdf
-# dependency.
-lopdf = { version = "0.45", default-features = false }
 # zlib-rs: miniz_oxide took about 1.7 µs for every fixed-Huffman block, empty or not
 # (`pidf_filters::FLATE_READ_WORK`). Other dependencies still build flate2's default
 # miniz_oxide backend; flate2 prefers zlib-rs when both are built. `flate::tests::a_copy_from_before_the_start_is_damage` shows which runs.
@@ -159,7 +153,6 @@ hayro-syntax = { path = "vendor/hayro-syntax" }
 hayro-cmap = { path = "vendor/hayro-cmap" }
 hayro-postscript = { path = "vendor/hayro-postscript" }
 hayro-jbig2 = { path = "vendor/hayro-jbig2" }
-lopdf = { path = "vendor/lopdf" }
 vello_common = { path = "vendor/vello_common" }
 vello_cpu = { path = "vendor/vello_cpu" }
 # The egui and winit crates below are pinned to immutable storytold git revisions (egui

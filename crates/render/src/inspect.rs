@@ -106,9 +106,7 @@ pub struct DocInfo {
 }
 
 #[cfg(test)]
-mod compatibility;
-#[cfg(test)]
-mod differential_tests;
+mod fixture_regression;
 #[cfg(test)]
 mod portfolio_tests;
 #[cfg(test)]

@@ -656,11 +656,11 @@ mod for_rendering_tests {
     use crate::{RenderConfig, RenderPool, RenderRequest};
 
     /// Inspecting for display shows what `inspect` shows, through an open document or without
-    /// one, for every damaged file of the differential test: among them one whose page trees
+    /// one, for every damaged file of the fixture regression test: among them one whose page trees
     /// disagree (read again against the renderer's pages) and one whose catalog can't be read.
     #[test]
     fn inspecting_for_rendering_shows_what_inspect_shows() {
-        for f in super::super::differential_tests::fixtures() {
+        for f in super::super::fixture_regression::fixtures() {
             let bytes = Arc::new(f.bytes);
             let expected = format!("{:?}", inspect(bytes.clone(), f.password).expect("inspects"));
             let cos = pidf_cos::Document::open_with_password(bytes.clone(), f.password).ok();

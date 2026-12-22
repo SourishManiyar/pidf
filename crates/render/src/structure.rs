@@ -292,6 +292,7 @@ fn strip_private_data(object: &Object, depth: usize) -> Object {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_doc::{IntoObject, TestDoc, dict, refer};
 
     /// A hostile page-tree /Count must not abort the process: the bounded walk counts the real
     /// pages instead (fuzz finding: /Count 4294967295 made lopdf allocate 48 GiB).
@@ -315,24 +316,23 @@ trailer
     }
 
     fn nested_sparse_page_tree(repeated_and_cyclic: bool) -> Vec<u8> {
-        let mut doc = lopdf::Document::with_version("1.7");
+        let mut doc = TestDoc::with_version("1.7");
         let page_tree = |kids: Vec<u32>, count: i64, parent: Option<u32>| {
-            let mut d = lopdf::dictionary! { "Type" => "Pages", "Count" => count };
-            d.set("Kids", kids.into_iter().map(|k| lopdf::Object::Reference((k, 0))).collect::<Vec<_>>());
+            let mut d = dict! { "Type" => "Pages", "Count" => count };
+            d.set("Kids", kids.into_iter().map(|k| refer((k, 0))).collect::<Vec<_>>());
             if let Some(p) = parent {
-                d.set("Parent", lopdf::Object::Reference((p, 0)));
+                d.set("Parent", refer((p, 0)));
             }
-            lopdf::Object::Dictionary(d)
+            Object::Dict(d)
         };
-        doc.objects.insert((17, 0), lopdf::Object::Dictionary(lopdf::dictionary! { "Type" => "Catalog", "Pages" => (5, 0) }));
+        doc.objects.insert((17, 0), Object::Dict(dict! { "Type" => "Catalog", "Pages" => (5, 0) }));
         doc.objects.insert((5, 0), page_tree(vec![31, 88], if repeated_and_cyclic { 5 } else { 3 }, None));
         let nested = if repeated_and_cyclic { vec![12, 5, 31, 42] } else { vec![12, 42] };
         doc.objects.insert((88, 0), page_tree(nested, if repeated_and_cyclic { 4 } else { 2 }, Some(5)));
         for (id, parent) in [(31, 5), (12, 88), (42, 88)] {
-            doc.objects.insert((id, 0), lopdf::Object::Dictionary(lopdf::dictionary! { "Type" => "Page", "Parent" => (parent, 0) }));
+            doc.objects.insert((id, 0), Object::Dict(dict! { "Type" => "Page", "Parent" => (parent, 0) }));
         }
-        doc.max_id = 88;
-        doc.trailer.set("Root", lopdf::Object::Reference((17, 0)));
+        doc.trailer.set("Root", refer((17, 0)));
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         bytes
@@ -372,13 +372,14 @@ trailer
 
     #[test]
     fn inspection_loads_only_requested_objects_in_a_compressed_document() {
-        let mut source = lopdf::Document::with_version("1.7");
-        let catalog = source.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => (2, 0) });
-        source.add_object(lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![lopdf::Object::Reference((3, 0))], "Count" => 1 });
-        source
-            .add_object(lopdf::dictionary! { "Type" => "Page", "Parent" => (2, 0), "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()] });
-        source.trailer.set("Root", catalog);
-        let unused: Vec<_> = (0..300).map(|i| lopdf::Object::Reference(source.add_object(lopdf::dictionary! { "Unused" => i }))).collect();
+        let mut source = TestDoc::with_version("1.7");
+        let catalog = source.add_object(dict! { "Type" => "Catalog", "Pages" => (2, 0) });
+        source.add_object(dict! { "Type" => "Pages", "Kids" => vec![refer((3, 0))], "Count" => 1 });
+        source.add_object(
+            dict! { "Type" => "Page", "Parent" => (2, 0), "MediaBox" => vec![Object::Int(0), Object::Int(0), Object::Int(100), Object::Int(100)] },
+        );
+        source.trailer.set("Root", (catalog).into_object());
+        let unused: Vec<_> = (0..300).map(|i| refer(source.add_object(dict! { "Unused" => i }))).collect();
         // Keep these objects reachable when the full writer removes orphan objects,
         // through a catalog extension that the panel inspector has no reason to read.
         source.get_dictionary_mut(catalog).unwrap().set("Uninspected", unused);

@@ -15,6 +15,8 @@ mod raster;
 mod reading;
 mod structure;
 mod system_font;
+#[cfg(test)]
+mod test_doc;
 pub mod text;
 pub mod transition;
 

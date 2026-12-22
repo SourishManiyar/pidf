@@ -120,7 +120,7 @@ purely because `pdftotext` happens to make it in one place and not the other.
 ## Still to do
 
 - Acrobat itself as the reference, rather than other open renderers.
-- Oracles that are not external processes (hayro, `lopdf`) are ordinary dev-dependencies and are
+- Oracles that are not external processes (hayro) are ordinary dev-dependencies and are
   not routed through this crate.
 - Two renderers sometimes round the same page box to different pixel sizes, and those files are
   counted as unmeasurable rather than compared.

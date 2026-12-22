@@ -179,7 +179,7 @@ fn write_pdf_report(report: &mut String, pdf: &Path) -> anyhow::Result<()> {
         bail!("PDF {} exceeds the {MAX_PDF_BYTES}-byte diagnostic limit", pdf.display());
     }
     let bytes = fs::read(pdf).with_context(|| format!("read PDF {}", pdf.display()))?;
-    let doc = lopdf::Document::load_mem(&bytes).with_context(|| format!("parse PDF {}", pdf.display()))?;
+    let doc = crate::pdfdoc::Document::load_mem(&bytes).with_context(|| format!("parse PDF {}", pdf.display()))?;
     let pages = doc.get_pages();
     writeln!(report, "pdf: {} ({} bytes)", pdf.display(), bytes.len())?;
     writeln!(report, "  pages: {}", pages.len())?;
@@ -206,13 +206,9 @@ fn write_pdf_report(report: &mut String, pdf: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn info_value(doc: &lopdf::Document, key: &str) -> Option<String> {
-    let info = doc.trailer.get(b"Info").ok()?;
-    let (_, info) = doc.dereference(info).ok()?;
-    let dict = info.as_dict().ok()?;
-    let value = dict.get(key.as_bytes()).ok()?;
-    let (_, value) = doc.dereference(value).ok()?;
-    let bytes = value.as_str().ok()?;
+fn info_value(doc: &crate::pdfdoc::Document, key: &str) -> Option<String> {
+    let dict = doc.dict_of(doc.trailer.get(b"Info")?)?;
+    let bytes = &doc.deref(dict.get(key.as_bytes())?).as_string()?.bytes;
     Some(bounded_text(&pdf_string(bytes), MAX_METADATA_CHARS))
 }
 

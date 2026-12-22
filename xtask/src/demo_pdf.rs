@@ -2,7 +2,7 @@
 //!
 //! 1. Render a procedural PNG and fill the placeholders in `assets/demo/showcase.html`.
 //! 2. Print the HTML with headless Chrome (tagged PDF, outline from headings).
-//! 3. Post-process with `lopdf`: turn marker links into annotations, append an
+//! 3. Post-process with `pidf-cos` (`crate::pdfdoc`): turn marker links into annotations, append an
 //!    AcroForm page, add layers, page labels, attachments, metadata and outline.
 
 mod annots;
@@ -67,14 +67,14 @@ pub fn run(args: &[String]) -> Result<()> {
     chrome::print_to_pdf(&chrome, &html_path, &raw, &build.join("chrome.log"))?;
 
     println!("demo-pdf: post-processing");
-    let mut doc = lopdf::Document::load(&raw).with_context(|| format!("loading {}", raw.display()))?;
+    let mut doc = crate::pdfdoc::Document::load(&raw).with_context(|| format!("loading {}", raw.display()))?;
+    // New streams are compressed as they are made (`pdfdoc::stream`); Chrome's already are.
     let summary = postprocess::enhance(&mut doc, pdf::Stamp::now())?;
-    doc.compress();
     let foreign = foreign_fonts(&doc);
     if !foreign.is_empty() {
         bail!("the PDF embeds fonts that are not in ATTRIBUTION.toml (Chrome fell back to system fonts; AGENTS.md §1): {}", foreign.join(", "));
     }
-    doc.save(&out).with_context(|| format!("writing {}", out.display()))?;
+    doc.save(&out)?;
 
     println!(
         "demo-pdf: wrote {} ({} pages, {} annotations, {} form fields, outline: {})",
@@ -154,29 +154,27 @@ const STANDARD_14: &[&str] = &[
 ];
 
 /// Fonts in the document that are not allowed, as "name (embedded|referenced)".
-fn foreign_fonts(doc: &lopdf::Document) -> Vec<String> {
+fn foreign_fonts(doc: &crate::pdfdoc::Document) -> Vec<String> {
     let mut bad = std::collections::BTreeSet::new();
     for obj in doc.objects.values() {
-        let Ok(d) = obj.as_dict() else { continue };
-        if d.get(b"Type").and_then(|t| t.as_name()).ok() != Some(b"Font") {
+        let Some(d) = obj.as_dict() else { continue };
+        if d.name(b"Type") != Some(b"Font") {
             continue;
         }
-        let subtype = d.get(b"Subtype").and_then(|t| t.as_name()).unwrap_or(b"");
+        let subtype = d.name(b"Subtype").unwrap_or(b"");
         if subtype == b"Type0" {
             continue; // checked through its descendant CIDFont
         }
-        let name = d.get(b"BaseFont").and_then(|n| n.as_name()).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+        let name = d.name(b"BaseFont").map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
         // Strip the subset tag ("ABCDEF+Name").
         let plain = match name.split_once('+') {
             Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest.to_string(),
             _ => name.clone(),
         };
         let embedded = d
-            .get(b"FontDescriptor")
-            .ok()
-            .and_then(|r| r.as_reference().ok())
+            .reference(b"FontDescriptor")
             .and_then(|r| doc.get_dictionary(r).ok())
-            .is_some_and(|fd| fd.has(b"FontFile") || fd.has(b"FontFile2") || fd.has(b"FontFile3"));
+            .is_some_and(|fd| fd.contains(b"FontFile") || fd.contains(b"FontFile2") || fd.contains(b"FontFile3"));
         let allowed = if subtype == b"Type3" {
             // Chrome emits colour-emoji glyphs as Type 3 fonts named after the source font.
             plain.is_empty() || ALLOWED_FONT_PREFIXES.iter().any(|p| plain.starts_with(p))

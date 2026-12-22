@@ -1,49 +1,25 @@
-//! The structure inspector against the reader it replaces (AGENTS.md §5, Fidelity).
+//! What inspection shows of damaged and repaired files, kept as it is (AGENTS.md §5, Fidelity).
 //!
-//! Until the inspector read `pidf-cos` objects directly, a file that `pidf-cos` had to repair
-//! (or whose lazy read failed, or whose page tree disagreed with the renderer's) was inspected
-//! through lopdf's eager, tolerant loader instead. That loader is kept here, as a test oracle,
-//! and this test compares what it showed with what [`inspect`] and [`named_destinations`] show
-//! now, for every fixture that exercises repair or damage: pages and their labels, bookmarks,
-//! links, comments, form fields, attachments, fonts, named destinations, document information
-//! and the rest of [`DocInfo`].
-//!
-//! A difference is a bug, unless [`EXPECTED`] lists the file with the reason lopdf was the one
-//! that was wrong; even then, only where lopdf showed nothing at all, so no listed file loses
-//! anything. A listed file that no longer differs fails too, so the list stays true.
+//! These fixtures were the differential test's, which compared [`inspect`] and
+//! [`named_destinations`] with lopdf's eager, tolerant loader (the reader the inspector used for
+//! files `pidf-cos` had to repair) until lopdf left the repository (step 5a). Its last run found
+//! no difference beyond four files lopdf read nothing of. What a user sees of each file is now
+//! kept in `fixture_regression.txt`, by category: pages and their labels, bookmarks, links,
+//! comments, form fields, attachments, fonts, named destinations, document information and the
+//! rest of [`DocInfo`]. A change there is a change users see: check it, then record the new
+//! values with `PIDF_BLESS=1 cargo test -p pidf-render --lib fixture_regression`.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use super::compatibility::LopdfStructure;
-use super::navigation::named_destinations_in;
 use super::tests::{ATTACHMENTS, CUSTOM_INFO, DESTS, LAYERS, ORPHAN_FIELDS, TRANSITIONS};
-use super::{DocInfo, Inspector, NamedDestinations, PageInfo, inspect, named_destinations};
+use super::{DocInfo, NamedDestinations, inspect, named_destinations};
 
-/// Files where the compatibility reader showed less than inspection does now, and why it was
-/// wrong: (fixture, why). In every category where the two differ, it showed nothing.
-const EXPECTED: &[(&str, &str)] = &[
-    (
-        "rich: no header",
-        "lopdf refuses a file without a %PDF- header; pidf-cos, like the renderer and other viewers, reads a body that looks like PDF",
-    ),
-    (
-        "rich: cut off after the last object",
-        "with no cross-reference data and no trailer, lopdf finds no trailer and loads nothing; pidf-cos rebuilds the index from the \
-         object headers and finds the catalog by scanning",
-    ),
-    (
-        "rich: the trailer has no /Root",
-        "lopdf keeps the trailer and finds no catalog, so only the document information shows; pidf-cos finds the catalog by \
-         scanning and keeps the trailer's /Info",
-    ),
-    (
-        "rich: object streams, startxref points nowhere",
-        "lopdf's rebuild doesn't read objects inside object streams, so it loads nothing; pidf-cos's rebuild does",
-    ),
-];
+/// The values recorded, one block per fixture.
+const EXPECTED: &str = include_str!("fixture_regression.txt");
 
-/// One document to compare, and the password it opens with.
+/// One document to inspect, and the password it opens with.
 pub(super) struct Fixture {
     pub(super) name: String,
     pub(super) bytes: Vec<u8>,
@@ -77,21 +53,10 @@ fn shown(info: &DocInfo, named: Option<&NamedDestinations>) -> Vec<(&'static str
     ]
 }
 
-/// What the compatibility reader showed: the renderer's `pages`, filled by the inspector over
-/// lopdf's eagerly loaded (and, where it had to, repaired) document. When lopdf could not load
-/// the file either, the renderer's pages alone, numbered from 1, and no named destinations.
-fn compatibility(bytes: &[u8], password: Option<&str>, pages: Vec<PageInfo>) -> (DocInfo, Option<NamedDestinations>) {
-    let mut info = DocInfo { pages, ..Default::default() };
-    let Some(doc) = LopdfStructure::load(bytes, password) else { return (info, None) };
-    Inspector::new(&doc).fill(&mut info);
-    let named = named_destinations_in(&doc);
-    (info, Some(named))
-}
-
-/// Whether `bytes` took the compatibility reader before the port: `pidf-cos` repaired something
-/// while opening them (other than rebuilding a last update that has no `/Prev`, which the lazy
-/// reader read itself), an object can't be read, or the page tree `pidf-cos` reads has another
-/// number of pages than the renderer's `pages`.
+/// Whether `bytes` needs repair to be read: `pidf-cos` repaired something while opening them
+/// (other than rebuilding a last update that has no `/Prev`, which the lazy reader reads
+/// itself), an object can't be read, or the page tree `pidf-cos` reads has another number of
+/// pages than the renderer's `pages`. Every fixture does, or it tests nothing here.
 fn exercises_repair(bytes: &[u8], password: Option<&str>, pages: usize) -> bool {
     let Ok(doc) = pidf_cos::Document::open_with_stream_limit(Arc::new(bytes.to_vec()), password, 256 << 20) else { return true };
     (!doc.repair_log().is_empty() && !doc.rebuilt_unlinked_update())
@@ -121,40 +86,39 @@ fn page_tree_pages(doc: &pidf_cos::Document) -> usize {
     pages
 }
 
-#[test]
-fn inspection_shows_what_the_compatibility_reader_showed() {
-    let fixtures = fixtures();
-    let (mut found, mut lost) = (BTreeSet::new(), Vec::new());
-    let mut report = String::new();
-    let mut unrepaired = Vec::new();
-    for f in &fixtures {
+/// Every fixture's block: its name, then a line per category.
+fn record(fixtures: &[Fixture]) -> String {
+    let mut out = String::new();
+    for f in fixtures {
         let bytes = Arc::new(f.bytes.clone());
-        let now = inspect(bytes.clone(), f.password).unwrap_or_else(|e| panic!("{}: the renderer can't open it: {e}", f.name));
-        if !exercises_repair(&f.bytes, f.password, now.pages.len()) {
-            unrepaired.push(f.name.as_str());
-        }
-        let pages: Vec<PageInfo> = now.pages.iter().enumerate().map(|(i, p)| PageInfo { label: (i + 1).to_string(), ..p.clone() }).collect();
-        let nothing = shown(&DocInfo { pages: pages.clone(), ..Default::default() }, None);
-        let nothing_named = shown(&DocInfo::default(), Some(&NamedDestinations::default()));
-        let (then, then_named) = compatibility(&f.bytes, f.password, pages);
-        let now_named = named_destinations(bytes, f.password);
-        let listed = EXPECTED.iter().any(|(name, _)| *name == f.name);
-        let categories = shown(&then, then_named.as_ref()).into_iter().zip(shown(&now, now_named.as_ref())).zip(nothing.iter().zip(&nothing_named));
-        for (((category, was), (_, is)), ((_, empty), (_, empty_named))) in categories {
-            if was == is {
-                continue;
-            }
-            found.insert(f.name.clone());
-            report.push_str(&format!("{} / {category}:\n  compatibility: {was}\n  now:           {is}\n", f.name));
-            if listed && was != *empty && was != *empty_named {
-                lost.push(format!("{} / {category}", f.name));
-            }
+        let info = inspect(bytes.clone(), f.password).unwrap_or_else(|e| panic!("{}: the renderer can't open it: {e}", f.name));
+        assert!(exercises_repair(&f.bytes, f.password, info.pages.len()), "{} needs no repair", f.name);
+        let named = named_destinations(bytes, f.password);
+        let _ = writeln!(out, "== {}", f.name);
+        for (category, value) in shown(&info, named.as_ref()) {
+            let _ = writeln!(out, "{category}: {value}");
         }
     }
-    assert!(unrepaired.is_empty(), "fixtures that need no repair: {unrepaired:?}");
-    assert!(lost.is_empty(), "listed files that show something else than the compatibility reader showed: {lost:?}\n{report}");
-    let expected: BTreeSet<String> = EXPECTED.iter().map(|(name, _)| (*name).to_owned()).collect();
-    assert_eq!(found, expected, "files that differ from the compatibility reader:\n{report}");
+    out
+}
+
+#[test]
+fn inspection_of_damaged_files_shows_what_it_showed() {
+    let now = record(&fixtures());
+    if std::env::var_os("PIDF_BLESS").is_some() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/inspect/fixture_regression.txt");
+        std::fs::write(&path, &now).expect("records the values");
+        return;
+    }
+    let (expected, now): (Vec<&str>, Vec<&str>) = (EXPECTED.lines().collect(), now.lines().collect());
+    let mut fixture = "";
+    for (want, got) in expected.iter().zip(&now) {
+        if let Some(name) = want.strip_prefix("== ") {
+            fixture = name;
+        }
+        assert_eq!(got, want, "{fixture}: inspection shows something else (PIDF_BLESS=1 records it, once checked)");
+    }
+    assert_eq!(now.len(), expected.len(), "fixtures were added or removed (PIDF_BLESS=1 records them, once checked)");
 }
 
 // ── fixtures ─────────────────────────────────────────────────────────────────────────────────

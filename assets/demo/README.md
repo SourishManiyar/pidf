@@ -27,7 +27,7 @@ environment variable if you set one.
    system-ui weights come out as Type 3 fonts and emoji as Type 3 bitmap
    glyphs. The pages also get shadings, blend modes, soft masks, tiling
    patterns, links, named destinations and bookmarks built from the headings.
-3. **Post-processing with `lopdf`** (`xtask/src/demo_pdf/`) adds what a
+3. **Post-processing with `pidf-cos`** (`xtask/src/demo_pdf/`) adds what a
    browser cannot emit:
    - **Annotations.** The HTML contains marker links to
      `https://mark.pidf.invalid/<kind>/<id>`. Chrome turns each one into

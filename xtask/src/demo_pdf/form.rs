@@ -1,7 +1,7 @@
 //! The appended "Interactive Form" page: layout drawn with standard fonts plus a
 //! full AcroForm whose every widget carries its own appearance streams.
 
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use crate::pdfdoc::{Dictionary, Document, Object, ObjectId, Put, dictionary, literal, real, stream};
 
 use super::annots::{Annotator, LinkTarget, Rect};
 use super::pdf::{Content, Font, Fonts, Rgb, colors, form_xobject, name, text};
@@ -93,7 +93,7 @@ pub fn build(doc: &mut Document, annotator: &mut Annotator, inputs: FormInputs<'
             quadding: 0,
         },
         |d| {
-            d.set("AA", js_actions("AFDate_FormatEx(\"yyyy-mm-dd\");", "AFDate_KeystrokeEx(\"yyyy-mm-dd\");"));
+            d.put("AA", js_actions("AFDate_FormatEx(\"yyyy-mm-dd\");", "AFDate_KeystrokeEx(\"yyyy-mm-dd\");"));
         },
     );
     label(&mut c, COL2, row2 + 24.0, "Amount  (AFNumber_Format, right-aligned)");
@@ -107,7 +107,7 @@ pub fn build(doc: &mut Document, annotator: &mut Annotator, inputs: FormInputs<'
             quadding: 2,
         },
         |d| {
-            d.set("AA", js_actions("AFNumber_Format(2, 0, 0, 0, \"$\", true);", "AFNumber_Keystroke(2, 0, 0, 0, \"$\", true);"));
+            d.put("AA", js_actions("AFNumber_Format(2, 0, 0, 0, \"$\", true);", "AFNumber_Keystroke(2, 0, 0, 0, \"$\", true);"));
         },
     );
 
@@ -124,7 +124,7 @@ pub fn build(doc: &mut Document, annotator: &mut Annotator, inputs: FormInputs<'
             quadding: 0,
         },
         |d| {
-            d.set("Ff", 4096);
+            d.put("Ff", 4096);
         },
     );
 
@@ -203,7 +203,7 @@ pub fn build(doc: &mut Document, annotator: &mut Annotator, inputs: FormInputs<'
         "Every widget on this page has /AP normal appearances, so NeedAppearances is false.",
     ));
 
-    let content_id = b.doc.add_object(Stream::new(Dictionary::new(), c.into_bytes()));
+    let content_id = b.doc.add_object(stream(Dictionary::new(), c.into_bytes()));
     let resources = dictionary! {
         "Font" => inputs.fonts.dict(),
         "Properties" => dictionary! { "OCNotes" => inputs.print_only_ocg },
@@ -211,13 +211,13 @@ pub fn build(doc: &mut Document, annotator: &mut Annotator, inputs: FormInputs<'
     let page_dict = dictionary! {
         "Type" => "Page",
         "Parent" => inputs.pages_root,
-        "MediaBox" => vec![0.into(), 0.into(), PAGE_W.into(), PAGE_H.into()],
+        "MediaBox" => vec![Object::Int(0), Object::Int(0), real(PAGE_W), real(PAGE_H)],
         "Contents" => content_id,
         "Resources" => resources,
-        "Annots" => annots.into_iter().map(Object::Reference).collect::<Vec<_>>(),
+        "Annots" => annots.into_iter().map(Object::Ref).collect::<Vec<_>>(),
         "Tabs" => "R",
     };
-    b.doc.objects.insert(page, Object::Dictionary(page_dict));
+    b.doc.objects.insert(page, Object::Dict(page_dict));
     FormPage { page, fields }
 }
 
@@ -254,7 +254,7 @@ fn label(c: &mut Content, x: f32, y: f32, s: &str) {
 }
 
 fn js(code: &str) -> Dictionary {
-    dictionary! { "S" => "JavaScript", "JS" => Object::string_literal(code) }
+    dictionary! { "S" => "JavaScript", "JS" => literal(code) }
 }
 
 /// Format (/F) and keystroke (/K) additional actions.
@@ -269,7 +269,9 @@ fn field_box(c: &mut Content, w: f32, h: f32) {
 
 fn mk(extra: Dictionary) -> Dictionary {
     let mut d = dictionary! { "BC" => colors::INK_3.array(), "BG" => colors::FIELD.array() };
-    d.extend(&extra);
+    for (key, value) in extra.iter() {
+        d.set(key.clone(), value.clone());
+    }
     d
 }
 
@@ -302,15 +304,15 @@ impl Builder<'_> {
         let TextFieldSpec { field, tooltip, rect: r, value, display, quadding } = spec;
         let (w, h) = (r.w(), r.h());
         let mut d = self.widget_base(r);
-        d.set("FT", "Tx");
-        d.set("T", text(field));
-        d.set("TU", text(tooltip));
-        d.set("V", text(value));
-        d.set("DA", Object::string_literal(DA_TEXT));
-        d.set("Q", quadding);
-        d.set("MK", mk(Dictionary::new()));
+        d.put("FT", "Tx");
+        d.put("T", text(field));
+        d.put("TU", text(tooltip));
+        d.put("V", text(value));
+        d.put("DA", literal(DA_TEXT));
+        d.put("Q", quadding);
+        d.put("MK", mk(Dictionary::new()));
         customise(&mut d);
-        let multiline = d.get(b"Ff").and_then(Object::as_i64).is_ok_and(|ff| ff & 4096 != 0);
+        let multiline = d.int(b"Ff").is_some_and(|ff| ff & 4096 != 0);
 
         let shown = display.unwrap_or(value);
         let mut c = Content::new();
@@ -332,7 +334,7 @@ impl Builder<'_> {
         }
         c.restore().raw("EMC");
         let ap = self.xobject(w, h, c);
-        d.set("AP", dictionary! { "N" => ap });
+        d.put("AP", dictionary! { "N" => ap });
         self.add_field(d);
     }
 
@@ -357,23 +359,23 @@ impl Builder<'_> {
         let on_id = self.xobject(w, h, on);
         let off_id = self.xobject(w, h, off);
         let mut states = Dictionary::new();
-        states.set(on_state, on_id);
-        states.set("Off", off_id);
+        states.put(on_state, on_id);
+        states.put("Off", off_id);
         states
     }
 
     fn checkbox(&mut self, field: &str, tooltip: &str, r: Rect, checked: bool) {
         let state = if checked { "Yes" } else { "Off" };
         let mut d = self.widget_base(r);
-        d.set("FT", "Btn");
-        d.set("T", text(field));
-        d.set("TU", text(tooltip));
-        d.set("V", name(state));
-        d.set("AS", name(state));
-        d.set("DA", Object::string_literal(DA_ZAPF));
-        d.set("MK", mk(dictionary! { "CA" => Object::string_literal("4") }));
+        d.put("FT", "Btn");
+        d.put("T", text(field));
+        d.put("TU", text(tooltip));
+        d.put("V", name(state));
+        d.put("AS", name(state));
+        d.put("DA", literal(DA_ZAPF));
+        d.put("MK", mk(dictionary! { "CA" => literal("4") }));
         let n = self.check_appearances(r.w(), r.h(), "Yes", false);
-        d.set("AP", dictionary! { "N" => n });
+        d.put("AP", dictionary! { "N" => n });
         self.add_field(d);
     }
 
@@ -385,20 +387,20 @@ impl Builder<'_> {
             let r = Rect::xywh(COL2, y, 12.0, 12.0);
             let state = if *export == selected { *export } else { "Off" };
             let mut d = self.widget_base(r);
-            d.set("Parent", parent);
-            d.set("AS", name(state));
-            d.set("MK", mk(dictionary! { "CA" => Object::string_literal("l") }));
-            d.set("DA", Object::string_literal(DA_ZAPF));
+            d.put("Parent", parent);
+            d.put("AS", name(state));
+            d.put("MK", mk(dictionary! { "CA" => literal("l") }));
+            d.put("DA", literal(DA_ZAPF));
             let n = self.check_appearances(12.0, 12.0, export, true);
-            d.set("AP", dictionary! { "N" => n });
+            d.put("AP", dictionary! { "N" => n });
             let id = self.doc.add_object(d);
             self.widgets.push(id);
-            kids.push(Object::Reference(id));
+            kids.push(Object::Ref(id));
             c.fill_color(colors::INK).text(Font::Helv, 10.0, COL2 + 20.0, y + 2.5, caption);
         }
         self.doc.objects.insert(
             parent,
-            Object::Dictionary(dictionary! {
+            Object::Dict(dictionary! {
                 "FT" => "Btn",
                 "Ff" => 49152, // Radio | NoToggleToOff
                 "T" => text(field),
@@ -413,14 +415,14 @@ impl Builder<'_> {
     fn combo(&mut self, field: &str, tooltip: &str, r: Rect, options: &[&str], value: &str) {
         let (w, h) = (r.w(), r.h());
         let mut d = self.widget_base(r);
-        d.set("FT", "Ch");
-        d.set("Ff", 131_072); // Combo
-        d.set("T", text(field));
-        d.set("TU", text(tooltip));
-        d.set("Opt", options.iter().map(|o| text(o)).collect::<Vec<_>>());
-        d.set("V", text(value));
-        d.set("DA", Object::string_literal(DA_TEXT));
-        d.set("MK", mk(Dictionary::new()));
+        d.put("FT", "Ch");
+        d.put("Ff", 131_072); // Combo
+        d.put("T", text(field));
+        d.put("TU", text(tooltip));
+        d.put("Opt", options.iter().map(|o| text(o)).collect::<Vec<_>>());
+        d.put("V", text(value));
+        d.put("DA", literal(DA_TEXT));
+        d.put("MK", mk(Dictionary::new()));
         let mut c = Content::new();
         field_box(&mut c, w, h);
         let bw = h;
@@ -435,23 +437,23 @@ impl Builder<'_> {
         c.fill_color(colors::INK).text(Font::Helv, 10.0, 4.0, (h - 7.0) / 2.0, value);
         c.restore().raw("EMC");
         let ap = self.xobject(w, h, c);
-        d.set("AP", dictionary! { "N" => ap });
+        d.put("AP", dictionary! { "N" => ap });
         self.add_field(d);
     }
 
     fn list_box(&mut self, field: &str, tooltip: &str, r: Rect, options: &[&str], selected: &[usize]) {
         let (w, h) = (r.w(), r.h());
         let mut d = self.widget_base(r);
-        d.set("FT", "Ch");
-        d.set("Ff", 2_097_152); // MultiSelect
-        d.set("T", text(field));
-        d.set("TU", text(tooltip));
-        d.set("Opt", options.iter().map(|o| text(o)).collect::<Vec<_>>());
-        d.set("V", selected.iter().map(|&i| text(options[i])).collect::<Vec<_>>());
-        d.set("I", selected.iter().map(|&i| Object::from(i as i64)).collect::<Vec<_>>());
-        d.set("TI", 0);
-        d.set("DA", Object::string_literal(DA_TEXT));
-        d.set("MK", mk(Dictionary::new()));
+        d.put("FT", "Ch");
+        d.put("Ff", 2_097_152); // MultiSelect
+        d.put("T", text(field));
+        d.put("TU", text(tooltip));
+        d.put("Opt", options.iter().map(|o| text(o)).collect::<Vec<_>>());
+        d.put("V", selected.iter().map(|&i| text(options[i])).collect::<Vec<_>>());
+        d.put("I", selected.iter().map(|&i| Object::from(i as i64)).collect::<Vec<_>>());
+        d.put("TI", 0);
+        d.put("DA", literal(DA_TEXT));
+        d.put("MK", mk(Dictionary::new()));
         let row = 13.5;
         let mut c = Content::new();
         field_box(&mut c, w, h);
@@ -465,21 +467,21 @@ impl Builder<'_> {
         }
         c.restore().raw("EMC");
         let ap = self.xobject(w, h, c);
-        d.set("AP", dictionary! { "N" => ap });
+        d.put("AP", dictionary! { "N" => ap });
         self.add_field(d);
     }
 
     fn push_button(&mut self, field: &str, caption: &str, r: Rect, script: &str) {
         let (w, h) = (r.w(), r.h());
         let mut d = self.widget_base(r);
-        d.set("FT", "Btn");
-        d.set("Ff", 65_536); // Pushbutton
-        d.set("T", text(field));
-        d.set("TU", text("Runs a JavaScript app.alert"));
-        d.set("DA", Object::string_literal("/HeBo 9 Tf 1 g"));
-        d.set("H", "P");
-        d.set("MK", dictionary! { "BG" => colors::INK.array(), "CA" => text(caption) });
-        d.set("A", js(script));
+        d.put("FT", "Btn");
+        d.put("Ff", 65_536); // Pushbutton
+        d.put("T", text(field));
+        d.put("TU", text("Runs a JavaScript app.alert"));
+        d.put("DA", literal("/HeBo 9 Tf 1 g"));
+        d.put("H", "P");
+        d.put("MK", dictionary! { "BG" => colors::INK.array(), "CA" => text(caption) });
+        d.put("A", js(script));
         let mut appearances = Dictionary::new();
         for (key, fill) in [("N", colors::INK), ("D", colors::ACCENT)] {
             let mut c = Content::new();
@@ -487,27 +489,27 @@ impl Builder<'_> {
             let tw = Font::HelvBold.width(caption, 9.0);
             c.fill_color(colors::WHITE).text(Font::HelvBold, 9.0, (w - tw) / 2.0, (h - 6.5) / 2.0, caption);
             let id = self.xobject(w, h, c);
-            appearances.set(key, id);
+            appearances.put(key, id);
         }
-        d.set("AP", appearances);
+        d.put("AP", appearances);
         self.add_field(d);
     }
 
     fn signature(&mut self, field: &str, tooltip: &str, r: Rect) {
         let (w, h) = (r.w(), r.h());
         let mut d = self.widget_base(r);
-        d.set("FT", "Sig");
-        d.set("T", text(field));
-        d.set("TU", text(tooltip));
-        d.set("DA", Object::string_literal(DA_TEXT));
-        d.set("MK", mk(Dictionary::new()));
+        d.put("FT", "Sig");
+        d.put("T", text(field));
+        d.put("TU", text(tooltip));
+        d.put("DA", literal(DA_TEXT));
+        d.put("MK", mk(Dictionary::new()));
         let mut c = Content::new();
         c.fill_color(colors::FIELD).stroke_color(colors::BLUE).line_width(1.0).dash(3.0, 2.0).rect(0.5, 0.5, w - 1.0, h - 1.0).fill_stroke();
         c.raw("[] 0 d").stroke_color(colors::INK_3).line_width(0.5).move_to(24.0, 16.0).line_to(w - 12.0, 16.0).stroke();
         c.fill_color(colors::BLUE).text(Font::HelvBold, 12.0, 10.0, 19.0, "\u{00d7}");
         c.fill_color(colors::INK_3).text(Font::Helv, 7.0, 24.0, 6.0, "Sign here  -  unsigned signature field");
         let ap = self.xobject(w, h, c);
-        d.set("AP", dictionary! { "N" => ap });
+        d.put("AP", dictionary! { "N" => ap });
         self.add_field(d);
     }
 }
@@ -533,9 +535,9 @@ fn wrap(s: &str, font: Font, size: f32, width: f32) -> Vec<String> {
 /// The `/AcroForm` dictionary for `fields`.
 pub fn acroform(fonts: &Fonts, fields: &[ObjectId]) -> Dictionary {
     dictionary! {
-        "Fields" => fields.iter().map(|&id| Object::Reference(id)).collect::<Vec<_>>(),
+        "Fields" => fields.iter().map(|&id| Object::Ref(id)).collect::<Vec<_>>(),
         "DR" => dictionary! { "Font" => fonts.dict() },
-        "DA" => Object::string_literal("/Helv 0 Tf 0 g"),
+        "DA" => literal("/Helv 0 Tf 0 g"),
         "NeedAppearances" => false,
     }
 }

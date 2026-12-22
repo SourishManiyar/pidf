@@ -35,9 +35,6 @@ unicode-bidi = "0.3"
 self_cell = "1.3"
 
 [dev-dependencies]
-# The compatibility reader the inspector replaced, kept as the oracle of
-# `src/inspect/differential_tests.rs` and to build documents in tests (`inspect::compatibility`).
-lopdf = { workspace = true }
 # The content crate's parser, compared operator by operator against hayro's in
 # `tests/content_differential.rs` (L3 may depend on L2).
 pidf-content = { workspace = true }

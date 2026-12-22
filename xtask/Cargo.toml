@@ -11,14 +11,14 @@ workspace = true
 [dependencies]
 pidf-oracle = { workspace = true }
 pidf-cos = { workspace = true }
+# Content-stream operators, for the text sample of `pdfdoc` (macOS diagnostics).
+pidf-content = { workspace = true }
 anyhow = "1"
-# Without default features, as the workspace entry (root Cargo.toml) explains.
-lopdf = { version = "0.45", default-features = false }
 png = "0.18"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 toml = "1"
 # The demo-PDF time stamp goes through chrono (no hand-rolled calendar code). `clock` for the
-# ui-check run stamp (`chrono::Local::now`); lopdf's default features used to switch it on.
+# ui-check run stamp (`chrono::Local::now`).
 chrono = { workspace = true, features = ["clock"] }

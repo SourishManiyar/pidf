@@ -4,8 +4,9 @@ Permissively licensed crates PiDF carries with small patches, as root `[patch.cr
 entries (edit-session is a path dependency). Each directory keeps the upstream licence files
 unchanged. Every patch is marked `PiDF patch` in the source, is covered by a PiDF test, and should
 be proposed upstream. Remove a vendored copy once upstream releases its fixes. Vendoring copyleft
-code is never allowed (plan/adr/0001). hayro is the bootstrap renderer and lopdf the bootstrap
-inspector (ADR-0004); M2.6 replaces them with our own devices and `cos`/`model`.
+code is never allowed (plan/adr/0001). hayro is the bootstrap renderer (ADR-0004); M2.6 replaces it
+with our own devices. lopdf, the bootstrap inspector, was removed in step 5a of the 2026-12 performance
+patch, once the inspector, its tests and xtask read and write `pidf_cos` objects.
 
 Each patched crate has a `PATCHES.md` ledger: every patch numbered as in its `PiDF patch (N)`
 marker, the tests that cover it, and notes. Code comments cite these numbers as
@@ -47,7 +48,6 @@ checks the resolved revisions, and `apps/pidf/src/tests.rs` exercises E2+E3 on a
 | [hayro-jbig2](hayro-jbig2/PATCHES.md) | 0.3.0 | Apache-2.0 OR MIT | JBIG2 image decoder. | crates.io package. | 83 |
 | [hayro-cmap](hayro-cmap/PATCHES.md) | 0.1.0 | Apache-2.0 OR MIT | CMap parser. | crates.io package. Bundles Adobe's CMap resources (`assets/cmaps.brotli`, BSD-3-Clause, `assets/LICENSE.txt`), the `adobe_data` entry AGENTS.md §1.1 allows. | 27 |
 | [hayro-postscript](hayro-postscript/PATCHES.md) | 0.1.0 | Apache-2.0 OR MIT | PostScript token scanner used by CMaps. | crates.io package, upstream commit `a2354aebaf86f5ab13e5fd6b6b0521306488bf9d` (from the registry's `.cargo_vcs_info.json`, which the vendored tree omits). | 7 |
-| [lopdf](lopdf/PATCHES.md) | 0.45.0 | MIT | PDF object model behind the structure inspector (the bootstrap inspector, ADR-0004). | crates.io package. Remove once the inspector reads `pidf_cos` objects. | 35 |
 | [vello_common](vello_common/PATCHES.md) | 0.0.8 | Apache-2.0 OR MIT | Sparse-strip rasteriser core used by hayro. | crates.io package. `assets/probe.png` is listed in `ATTRIBUTION.toml`. | 13 |
 | [vello_cpu](vello_cpu/PATCHES.md) | 0.0.8 | Apache-2.0 OR MIT | CPU rasteriser used by hayro. | upstream commit `875f324f21da93019cae9e8e61d4abfd69893206`. | 9 |
 
