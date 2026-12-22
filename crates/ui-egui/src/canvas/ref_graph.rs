@@ -24,15 +24,18 @@ use std::sync::mpsc::TryRecvError;
 use pidf_engine::references::ReferenceGraph;
 
 /// A build: given the job's cancel flag (to give up early), the graph, or `None` when it failed.
+#[cfg(not(target_arch = "wasm32"))]
 type Build = Box<dyn FnOnce(&AtomicBool) -> Option<ReferenceGraph> + Send>;
 
 /// A finished build: its job number and the graph (`None`: the build failed).
+#[cfg(not(target_arch = "wasm32"))]
 type Answer = (u64, Option<ReferenceGraph>);
 
 /// The build under way or waiting for the worker.
 struct Job {
     /// Numbers jobs, so an answer of a job given up on is never taken for a later one, even one
     /// of the same generation (previews turned off and on again).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     id: u64,
     generation: u64,
     cancel: Arc<AtomicBool>,
@@ -48,6 +51,7 @@ pub struct RefGraphCache {
     /// A generation whose build failed: not tried again.
     failed: Option<u64>,
     /// The number the next job gets.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     next_id: u64,
     /// The worker, once a build was wanted.
     #[cfg(not(target_arch = "wasm32"))]
@@ -109,6 +113,7 @@ impl RefGraphCache {
     }
 
     /// A job for `generation`, with a fresh number and cancel flag; it becomes the one under way.
+    #[cfg(not(target_arch = "wasm32"))]
     fn new_job(&mut self, generation: u64) -> (u64, Arc<AtomicBool>) {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
