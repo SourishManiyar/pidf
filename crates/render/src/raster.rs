@@ -868,6 +868,13 @@ impl PageRenderer {
         finish(req, start, r, warnings)
     }
 
+    /// Let go of the fonts, objects, glyph outlines and decoded images this renderer keeps on
+    /// this thread, keeping its parse (a pool without threads whose document is hidden,
+    /// [`RenderPool::release_caches`]). The next page read starts a fresh cache.
+    pub fn release_caches(&self) {
+        forget_doc_cache(self.id);
+    }
+
     /// How many fonts this renderer's cache on this thread holds (tests).
     #[cfg(test)]
     pub(crate) fn cached_fonts(&self) -> usize {

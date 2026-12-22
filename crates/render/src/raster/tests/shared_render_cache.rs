@@ -41,7 +41,7 @@ fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
 /// draws one image; with `own_fonts`, every page has a font dictionary of its own (the same
 /// program under another name, as merged documents have), otherwise all share one font. The
 /// image is always shared.
-fn document(pages: usize, own_fonts: bool) -> Vec<u8> {
+pub(super) fn document(pages: usize, own_fonts: bool) -> Vec<u8> {
     let widths = vec!["600"; 95].join(" ");
     let font = |name: &str| {
         format!(
@@ -90,7 +90,7 @@ fn document(pages: usize, own_fonts: bool) -> Vec<u8> {
     assemble(&objects)
 }
 
-fn page_request(page: usize, kind: RequestKind) -> RenderRequest {
+pub(super) fn page_request(page: usize, kind: RequestKind) -> RenderRequest {
     RenderRequest { page, kind, scale: 1.0, ..Default::default() }
 }
 
@@ -206,7 +206,7 @@ fn a_renderer_stays_send_and_leaves_no_cache_behind() {
 
 /// A one-page scan: an image of 1200 × 1200 samples (about 4 MB decoded), compressed, over the
 /// whole 400 × 400 pt page.
-fn scan() -> Vec<u8> {
+pub(super) fn scan() -> Vec<u8> {
     const SIDE: usize = 1200;
     let samples: Vec<u8> = (0..SIDE * SIDE)
         .flat_map(|i| {

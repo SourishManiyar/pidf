@@ -92,6 +92,13 @@ pub(super) struct Shared {
     pub(super) parses: std::sync::atomic::AtomicUsize,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) parser: PoolParser,
+    /// How many times [`RenderPool::release_caches`] let go of the pool's caches: a worker that
+    /// sees it change starts a fresh cache before its next request, or as soon as it is woken.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) releases: std::sync::atomic::AtomicU64,
+    /// Test hook: how many times a worker that had parsed let go of its caches.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) worker_releases: std::sync::atomic::AtomicUsize,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) panic_page: Mutex<Option<usize>>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -231,6 +238,21 @@ impl PoolParser {
         lock(&self.images).clone()
     }
 
+    /// Start an empty decoded-image cache for the shared parse; the old one goes once the
+    /// workers holding it let go of it (each does at its next look at the pool,
+    /// [`RenderPool::release_caches`]). Nothing changes once the shared parse is retired.
+    fn release_images(&self) {
+        let mut images = lock(&self.images);
+        if images.is_some() {
+            *images = Some(DecodedImages::new());
+        }
+    }
+
+    /// How many bytes the shared parse's decoded images hold.
+    fn image_bytes(&self) -> usize {
+        lock(&self.images).as_ref().map_or(0, DecodedImages::bytes)
+    }
+
     /// After a shared render failed or timed out: later work parses privately, per worker
     /// (for the rest of the pool's life: the old one-parser-per-worker memory use). A parser
     /// that never became ready stays failed.
@@ -275,6 +297,8 @@ pub struct RenderPool {
     /// Used when threads are unavailable (wasm32 without atomics, or spawn failure): requests are
     /// rendered on the calling thread inside `try_recv`, one per call.
     inline: Option<std::cell::RefCell<PageRenderer>>,
+    /// [`Self::release_caches`] ran and no work was queued since: calling it again does nothing.
+    caches_released: std::sync::atomic::AtomicBool,
 }
 
 impl RenderPool {
@@ -327,6 +351,7 @@ impl RenderPool {
             replacements_left: Mutex::new(threads),
             retired_workers: Mutex::new(0),
             inline: None,
+            caches_released: std::sync::atomic::AtomicBool::new(false),
         };
         for _ in 0..threads {
             pool.spawn_worker();
@@ -422,6 +447,9 @@ impl RenderPool {
     /// A caller still waiting for a page (or text, or a thumbnail) must keep listing it in
     /// every call, or the finished result is dropped to save memory.
     pub fn set_queue(&self, requests: Vec<RenderRequest>) {
+        if !requests.is_empty() {
+            self.caches_released.store(false, Ordering::Release);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let obsolete = self.shared.queue.replace(requests);
         #[cfg(target_arch = "wasm32")]
@@ -429,6 +457,37 @@ impl RenderPool {
         #[cfg(not(target_arch = "wasm32"))]
         self.shared.cancel_in_flight(&obsolete);
         self.wake_workers();
+    }
+
+    /// Let go of what the pool keeps to draw faster, for a document that is not on screen (a
+    /// hidden tab): the decoded images, and the fonts, objects and glyph outlines each worker
+    /// keeps. The threads and the parse stay, so showing the document again parses nothing; its
+    /// images are decoded again as pages need them. A worker rendering now lets go once that
+    /// render ends, an idle one at once (it is woken for it). Cheap to call every frame: it
+    /// does nothing again until work is queued ([`Self::set_queue`]).
+    pub fn release_caches(&self) {
+        if self.caches_released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(r) = &self.inline {
+            r.borrow().release_caches();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shared.parser.release_images();
+            self.shared.releases.fetch_add(1, Ordering::AcqRel);
+            self.wake_workers();
+        }
+    }
+
+    /// How many bytes the decoded images shared by the pool's workers hold (diagnostics; a
+    /// worker that parsed on its own after a failure keeps a cache this doesn't count).
+    pub fn decoded_image_bytes(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.shared.parser.image_bytes();
+        #[cfg(target_arch = "wasm32")]
+        0
     }
 
     fn wake_workers(&self) {
@@ -617,7 +676,7 @@ impl Drop for RenderPool {
 /// where their dictionaries lie in one parse's memory.
 #[cfg(not(target_arch = "wasm32"))]
 struct WorkerCache<'a> {
-    images: Option<DecodedImages>,
+    images: std::cell::RefCell<Option<DecodedImages>>,
     cache: std::cell::RefCell<RenderCache<'a>>,
 }
 
@@ -625,7 +684,7 @@ struct WorkerCache<'a> {
 impl<'a> WorkerCache<'a> {
     fn new(images: Option<DecodedImages>) -> Self {
         let cache = std::cell::RefCell::new(Self::fresh(images.as_ref()));
-        Self { images, cache }
+        Self { images: std::cell::RefCell::new(images), cache }
     }
 
     fn fresh(images: Option<&DecodedImages>) -> RenderCache<'a> {
@@ -636,8 +695,33 @@ impl<'a> WorkerCache<'a> {
     fn refresh_if_full(&self) {
         let full = super::cache_is_full(&self.cache.borrow());
         if full {
-            *self.cache.borrow_mut() = Self::fresh(self.images.as_ref());
+            *self.cache.borrow_mut() = Self::fresh(self.images.borrow().as_ref());
         }
+    }
+
+    /// Let go of everything cached ([`RenderPool::release_caches`]): a fresh cache, reading
+    /// through `images` (the pool's new shared images; `None` for a private parse, whose
+    /// fresh cache decodes into its own).
+    fn release(&self, images: Option<DecodedImages>) {
+        *self.cache.borrow_mut() = Self::fresh(images.as_ref());
+        *self.images.borrow_mut() = images;
+    }
+}
+
+/// When the pool's caches were released since the worker last looked ([`RenderPool::release_caches`]:
+/// the document went out of sight), let go of the worker's own, keeping its parse. With the
+/// shared parse, the worker's fresh cache reads through the pool's new, empty images.
+#[cfg(not(target_arch = "wasm32"))]
+fn release_if_asked(shared: &Shared, seen: &mut u64, parsed: Option<&(Option<Arc<Pdf>>, WorkerCache<'_>, bool)>) {
+    let now = shared.releases.load(Ordering::Acquire);
+    if now == *seen {
+        return;
+    }
+    *seen = now;
+    if let Some((_, cache, shared_generation)) = parsed {
+        cache.release(shared.parser.shared_images().filter(|_| *shared_generation));
+        #[cfg(test)]
+        shared.worker_releases.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -658,15 +742,18 @@ pub(super) fn worker(
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let warnings = Arc::new(Mutex::new(Vec::new()));
+    // The pool's caches as this worker last let go of them (`RenderPool::release_caches`).
+    let mut releases = shared.releases.load(Ordering::Acquire);
     // A local cell keeps Pdf borrows used by RenderCache stable. Drop both on an
     // epoch change/panic before publishing an error or taking another request.
     loop {
         let reset_result = {
-            let parsed = std::cell::OnceCell::new();
+            let parsed: std::cell::OnceCell<(Option<Arc<Pdf>>, WorkerCache<'_>, bool)> = std::cell::OnceCell::new();
             loop {
                 if parsed.get().is_some_and(|(_, _, shared_generation)| *shared_generation) && !shared.parser.valid.load(Ordering::Acquire) {
                     break None;
                 }
+                release_if_asked(&shared, &mut releases, parsed.get());
                 let next = shared.queue.pop();
                 let Some(req) = next else {
                     if wake.recv().is_err() {

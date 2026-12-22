@@ -10217,6 +10217,10 @@ mod symbolic_truetype_mac_roman_text;
 // audit B1; vendored hayro patch 34, hayro-interpret patch 107).
 mod shared_render_cache;
 
+// A hidden tab's pool lets go of its caches and keeps its threads and parse (step 5a).
+#[cfg(not(target_arch = "wasm32"))]
+mod released_caches;
+
 /// Render `pdf`'s first page at 72 dpi with no time limit beyond the test's own.
 fn render_first_page(pdf: Vec<u8>) -> RenderedPage {
     let mut r = PageRenderer::new(Arc::new(pdf), RenderConfig::default());

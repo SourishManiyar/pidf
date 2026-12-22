@@ -14,6 +14,7 @@ use common::support;
 
 mod animate;
 mod control;
+mod hidden_tab_caches;
 mod pointer;
 mod scroll_prefetch;
 mod split_view;

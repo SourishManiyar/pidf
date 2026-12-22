@@ -290,6 +290,12 @@ impl DecodedImages {
     pub fn decodes(&self) -> usize {
         self.0.decodes()
     }
+
+    /// PiDF patch (111): how many bytes the decoded images held hold, for diagnostics (a render
+    /// pool reports what a document not on screen keeps).
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
 }
 
 /// A per-page interpretation context that borrows shared data from an [`InterpreterCache`].

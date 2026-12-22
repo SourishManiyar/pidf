@@ -407,6 +407,12 @@ impl DocView {
 
     /// Only the displayed document owns raster textures. Tabs keep their document and view
     /// state, but do not each retain a separate full application texture allowance.
+    ///
+    /// Called every frame for a document no view on screen shows (a hidden tab), never for the
+    /// active tab or a document in either pane of split view (`finish_render_frame`). Its pool
+    /// also lets go of its decoded images and font caches, keeping its threads and its parse:
+    /// showing the tab again parses nothing, and images are decoded again as pages need them
+    /// ([`RenderPool::release_caches`], once per hiding).
     pub(crate) fn suspend_rendering(&mut self, pool: &RenderPool) {
         let queued = !self.last_queue.is_empty();
         self.release_rasters();
@@ -418,6 +424,7 @@ impl DocView {
         if !pool.is_inline() {
             while pool.try_recv().is_some() {}
         }
+        pool.release_caches();
     }
 
     /// The view's half of [`DocView::suspend_rendering`]: its rasters and its demand go, and its

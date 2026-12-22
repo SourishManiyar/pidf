@@ -368,6 +368,16 @@ impl DecodedImageCache {
             .unwrap_or(0)
     }
 
+    /// PiDF patch (111): how many bytes the decoded images (and kept failures) hold, as counted
+    /// against the budget, for diagnostics. 0 when the lock is poisoned.
+    pub(crate) fn bytes(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .map(|locked| locked.bytes)
+            .unwrap_or(0)
+    }
+
     /// PiDF patch (82): how many of [`Self::decodes`] were of soft masks and `/Mask` images,
     /// for tests. 0 when the lock is poisoned.
     pub(crate) fn mask_decodes(&self) -> usize {
