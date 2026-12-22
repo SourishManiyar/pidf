@@ -145,6 +145,9 @@ impl PiDFApp {
             }
             return r;
         }
+        // Opened here, a portfolio inside waits for the reader through `present_portfolios`:
+        // `from_portfolio` matters only to a background open.
+        let _ = from_portfolio;
         let before = self.views.len();
         let opened = self.try_open(name, path, std::sync::Arc::new(bytes), None, activate);
         // Opening here adds the tab at once, unless a password is asked for first.

@@ -333,10 +333,14 @@ pub struct RenderPool {
 /// file, other decode limits), nothing is kept.
 #[derive(Clone)]
 pub struct KeptImages {
+    // Only pools with worker threads keep images, so the web build (no threads) has none.
     #[cfg(not(target_arch = "wasm32"))]
     images: DecodedImages,
+    #[cfg(not(target_arch = "wasm32"))]
     basis: pidf_cos::Document,
+    #[cfg(not(target_arch = "wasm32"))]
     password: Option<Arc<str>>,
+    #[cfg(not(target_arch = "wasm32"))]
     jbig2_work: Option<u64>,
 }
 
