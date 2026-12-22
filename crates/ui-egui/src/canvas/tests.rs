@@ -2272,6 +2272,62 @@ fn suspending_a_view_releases_owned_raster_textures_and_queue_state() {
     assert!(view.frame_queue.is_empty() && view.frame_visible.is_empty() && view.thumb_demand.is_empty());
 }
 
+/// A 20-page document whose every page has a paragraph, open in a session, and a view on it.
+fn edit_cache_doc() -> (pidf_engine::Session, DocView) {
+    let mut session = pidf_engine::Session::new();
+    let bytes = session.create_blank(300.0, 400.0, 20).unwrap();
+    let id = session.open("edit.pdf", None, bytes, None).unwrap();
+    for page in 0..20 {
+        let text = pidf_engine::AddedText { rect: [20.0, 300.0, 200.0, 330.0], text: format!("Line {page}"), ..Default::default() };
+        session.apply(id, Edit::AddText { page, text }).unwrap();
+    }
+    let info = session.get(id).unwrap().info.clone();
+    (session, DocView::new(id, &info, ViewDefaults::default()))
+}
+
+/// F-11: Edit text's per-page paragraphs and pictures are kept as shared slices, so the frames
+/// that read them (painting, input, the picture menu) share the cached ones instead of copying
+/// them every frame.
+#[test]
+fn edit_caches_share_the_cached_slices_on_a_hit() {
+    let (session, mut view) = edit_cache_doc();
+    let doc = session.get(view.id).unwrap();
+    let lines = cached_edit_lines(&mut view, doc, 3);
+    assert!(lines.iter().any(|b| b.text.contains("Line 3")), "{lines:?}");
+    assert!(Arc::ptr_eq(&lines, &cached_edit_lines(&mut view, doc, 3)), "a hit shares the cached paragraphs");
+    let images = cached_edit_images(&mut view, doc, 3);
+    assert!(Arc::ptr_eq(&images, &cached_edit_images(&mut view, doc, 3)), "a hit shares the cached pictures");
+}
+
+/// F-11: an edit cache holds at most [`MAX_EDIT_CACHE_PAGES`] pages, and a new edit generation
+/// drops the old one's entries (they describe the page before the edit).
+#[test]
+fn edit_caches_are_capped_and_cleared_on_a_new_generation() {
+    let (mut session, mut view) = edit_cache_doc();
+    {
+        let doc = session.get(view.id).unwrap();
+        for page in 0..MAX_EDIT_CACHE_PAGES {
+            cached_edit_lines(&mut view, doc, page);
+            cached_edit_images(&mut view, doc, page);
+        }
+        assert_eq!((view.edit_lines.len(), view.edit_images.len()), (MAX_EDIT_CACHE_PAGES, MAX_EDIT_CACHE_PAGES));
+        let kept = cached_edit_lines(&mut view, doc, 0);
+        assert_eq!(view.edit_lines.len(), MAX_EDIT_CACHE_PAGES, "a hit on a full cache keeps it");
+        cached_edit_lines(&mut view, doc, MAX_EDIT_CACHE_PAGES);
+        cached_edit_images(&mut view, doc, MAX_EDIT_CACHE_PAGES);
+        assert_eq!((view.edit_lines.len(), view.edit_images.len()), (1, 1), "a full cache is emptied before the next page loads");
+        assert!(!Arc::ptr_eq(&kept, &cached_edit_lines(&mut view, doc, 0)), "page 0 was dropped and read again");
+        assert_eq!(view.edit_lines.len(), 2);
+    }
+    let before = session.get(view.id).unwrap().edit_generation();
+    session.apply(view.id, Edit::RotatePages { pages: vec![5], degrees: 90 }).unwrap();
+    let doc = session.get(view.id).unwrap();
+    assert_ne!(doc.edit_generation(), before);
+    cached_edit_lines(&mut view, doc, 7);
+    let generations: Vec<u64> = view.edit_lines.values().map(|(g, _)| *g).collect();
+    assert_eq!(generations, vec![doc.edit_generation()], "the old generation's pages are dropped");
+}
+
 /// Edit text & images keeps its boxes while page input is blocked (the window unfocused, a
 /// dialog or the palette open): the page's paragraphs are still measured for the latest edit
 /// and drawn, instead of vanishing until the pointer comes back.

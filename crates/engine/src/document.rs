@@ -323,6 +323,12 @@ impl Document {
         self.editor.as_ref().and_then(|e| pidf_edit::page_images(&e.cos, page).ok()).unwrap_or_default()
     }
 
+    /// Edit a PDF: the images `page` draws (0-based), as one shared slice, for callers that keep
+    /// them across frames and hand them out without copying (Edit text & images).
+    pub fn page_images_shared(&self, page: usize) -> Arc<[pidf_edit::PageImage]> {
+        Arc::from(self.page_images(page))
+    }
+
     /// Mixed editable objects on one page. Source inventories are zero-based and added items
     /// appear once. Rectangles are user-space points, independent of the viewer's zoom.
     pub fn editable_objects(&self, page: usize) -> Result<Vec<EditableObject>, String> {
@@ -371,7 +377,13 @@ impl Document {
 
     /// Edit a PDF ▸ Edit text: the paragraphs on `page` (0-based).
     pub fn text_blocks(&self, page: usize) -> Vec<pidf_edit::TextBlock> {
-        self.editor.as_ref().and_then(|e| e.text_blocks(page).ok()).map(|b| b.as_ref().clone()).unwrap_or_default()
+        self.text_blocks_shared(page).to_vec()
+    }
+
+    /// Edit a PDF ▸ Edit text: the paragraphs on `page` (0-based), as the editor's cached shared
+    /// slice: no copy when the page is unchanged since they were last read.
+    pub fn text_blocks_shared(&self, page: usize) -> Arc<[pidf_edit::TextBlock]> {
+        self.editor.as_ref().and_then(|e| e.text_blocks(page).ok()).unwrap_or_else(|| Arc::from([]))
     }
 
     /// Saved measurement annotations, calculated from their geometry and PDF scales, plus

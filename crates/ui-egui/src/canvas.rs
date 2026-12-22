@@ -695,7 +695,7 @@ pub struct DocView {
     pub pending_edit: Option<Edit>,
     /// Edit text: the lines per page (with the document generation they were read at), and the
     /// line being edited.
-    pub(crate) edit_lines: HashMap<usize, (u64, Vec<pidf_engine::TextBlock>)>,
+    pub(crate) edit_lines: HashMap<usize, (u64, Arc<[pidf_engine::TextBlock]>)>,
     /// Edit text: a click on grouped artwork with text queued [`Edit::PrepareText`] for its page:
     /// the page and the point clicked (user space), whose paragraph opens once the page is
     /// prepared, so one click on grouped text starts editing it.
@@ -711,7 +711,7 @@ pub struct DocView {
     pub(crate) text_background: crate::edit_text_ui::TextBackground,
     pub(crate) move_background: crate::content_ui::MoveBackground,
     /// Edit text & images: the images per page (by document generation), and the selected one.
-    pub(crate) edit_images: HashMap<usize, (u64, Vec<pidf_engine::PageImage>)>,
+    pub(crate) edit_images: HashMap<usize, (u64, Arc<[pidf_engine::PageImage]>)>,
     pub(crate) objects: crate::object_ui::ObjectSelection,
     pub image_selection: Option<crate::edit_text_ui::ImageSelection>,
     /// Select tool: the picture clicked, to copy in its original format.
@@ -1829,14 +1829,37 @@ fn paint_page_tiles(
     }
 }
 
-/// Images parsed once per page and document edit generation, shared by painting and menus.
-fn cached_edit_images<'a>(view: &'a mut DocView, doc: &pidf_engine::Document, page: usize) -> &'a [pidf_engine::PageImage] {
-    let generation = doc.edit_generation();
-    let entry = view.edit_images.entry(page).or_insert_with(|| (generation, doc.page_images(page)));
-    if entry.0 != generation {
-        *entry = (generation, doc.page_images(page));
+/// Pages an edit cache ([`DocView::edit_lines`], [`DocView::edit_images`]) holds at most. Edit
+/// text works on the pages in view, so a handful is enough; without a cap, scrolling a long
+/// document in Edit text keeps every page's paragraphs and pictures until the next edit.
+pub(crate) const MAX_EDIT_CACHE_PAGES: usize = 16;
+
+/// `page`'s entry in an edit cache at the document's `generation`, loaded with `load` when
+/// missing. A hit hands out the cached slice itself (an `Arc` clone, no copy). Before a load, a
+/// full cache, or one holding another generation's entries (stale after an edit, undo or redo),
+/// is emptied.
+fn edit_cache_entry<T>(map: &mut HashMap<usize, (u64, Arc<[T]>)>, generation: u64, page: usize, load: impl FnOnce() -> Arc<[T]>) -> Arc<[T]> {
+    if let Some((g, entry)) = map.get(&page)
+        && *g == generation
+    {
+        return entry.clone();
     }
-    &entry.1
+    if map.len() >= MAX_EDIT_CACHE_PAGES || map.values().any(|(g, _)| *g != generation) {
+        map.clear();
+    }
+    let entry = load();
+    map.insert(page, (generation, entry.clone()));
+    entry
+}
+
+/// Images parsed once per page and document edit generation, shared by painting and menus.
+fn cached_edit_images(view: &mut DocView, doc: &pidf_engine::Document, page: usize) -> Arc<[pidf_engine::PageImage]> {
+    edit_cache_entry(&mut view.edit_images, doc.edit_generation(), page, || doc.page_images_shared(page))
+}
+
+/// Paragraphs parsed once per page and document edit generation, shared by the input handlers.
+fn cached_edit_lines(view: &mut DocView, doc: &pidf_engine::Document, page: usize) -> Arc<[pidf_engine::TextBlock]> {
+    edit_cache_entry(&mut view.edit_lines, doc.edit_generation(), page, || doc.text_blocks_shared(page))
 }
 
 fn draw_page(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFrame<'_>, i: usize) {
@@ -2293,7 +2316,7 @@ fn draw_pages(
             && let Some((page, Owner::Picture { index, .. })) = view.menu_for
             && let Some(sel) = view.image_selection.clone().filter(|s| (s.page, s.index) == (page, index))
         {
-            let images = cached_edit_images(view, doc, sel.page).to_vec();
+            let images = cached_edit_images(view, doc, sel.page);
             // Paste lands where the menu opened, on the picture's page: the right-click that opened
             // it went to that page (`page_input`), and another page's point means nothing there.
             let at = view.comments.context_at.filter(|(page, _)| *page == sel.page).map(|(_, at)| at);

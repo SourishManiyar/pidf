@@ -160,7 +160,7 @@ pub(crate) struct Editor {
 pub(crate) struct TextBlocksCache(std::sync::Mutex<Option<CachedTextBlocks>>);
 
 /// The document state, the page (0-based) and its text blocks.
-type CachedTextBlocks = (pidf_cos::ReadState, usize, Arc<Vec<pidf_edit::TextBlock>>);
+type CachedTextBlocks = (pidf_cos::ReadState, usize, Arc<[pidf_edit::TextBlock]>);
 
 impl Clone for TextBlocksCache {
     fn clone(&self) -> Self {
@@ -171,7 +171,7 @@ impl Clone for TextBlocksCache {
 
 impl Editor {
     /// The text blocks on `page` (0-based), from the cache when the document hasn't changed.
-    pub(crate) fn text_blocks(&self, page: usize) -> Result<Arc<Vec<pidf_edit::TextBlock>>, EditError> {
+    pub(crate) fn text_blocks(&self, page: usize) -> Result<Arc<[pidf_edit::TextBlock]>, EditError> {
         if let Ok(cache) = self.text_blocks.0.lock()
             && let Some((state, p, blocks)) = cache.as_ref()
             && *p == page
@@ -179,7 +179,7 @@ impl Editor {
         {
             return Ok(blocks.clone());
         }
-        let blocks = Arc::new(pidf_edit::text_blocks(&self.cos, page)?);
+        let blocks: Arc<[pidf_edit::TextBlock]> = Arc::from(pidf_edit::text_blocks(&self.cos, page)?);
         if let Ok(mut cache) = self.text_blocks.0.lock() {
             *cache = Some((self.cos.read_state(), page, blocks.clone()));
         }

@@ -6,8 +6,8 @@ use pidf_render::{DocInfo, LinkTarget, PageText};
 
 use super::area::{SignTab, paint_sign_tab, sign_tab_at, sign_tabs};
 use super::{
-    DocView, MARK_ICON_SHARE, PageEnv, PageFrame, PageSlot, PageXform, Selection, Span, cached_edit_images, click_unit, mark_anchor,
-    signature_badges, start_selection_drag, verdict_mark_rect,
+    DocView, MARK_ICON_SHARE, PageEnv, PageFrame, PageSlot, PageXform, Selection, Span, cached_edit_images, cached_edit_lines, click_unit,
+    mark_anchor, signature_badges, start_selection_drag, verdict_mark_rect,
 };
 use crate::page_cursor::{Layer, Subject};
 use crate::page_keys::PageKeys;
@@ -522,18 +522,12 @@ fn right_click(hits: &PageHits<'_>, under: &[crate::page_router::Hit], view: &mu
 }
 
 /// Edit text's paragraphs and pictures on page `i`, kept while the document is unchanged.
-fn edit_inventory(view: &mut DocView, doc: &pidf_engine::Document, i: usize) -> (Vec<pidf_engine::TextBlock>, Vec<pidf_engine::PageImage>) {
-    let generation = doc.edit_generation();
-    let lines = match view.edit_lines.get(&i) {
-        Some((g, l)) if *g == generation => l.clone(),
-        _ => {
-            let l = doc.text_blocks(i);
-            view.edit_lines.insert(i, (generation, l.clone()));
-            l
-        }
-    };
-    let images = cached_edit_images(view, doc, i).to_vec();
-    (lines, images)
+fn edit_inventory(
+    view: &mut DocView,
+    doc: &pidf_engine::Document,
+    i: usize,
+) -> (std::sync::Arc<[pidf_engine::TextBlock]>, std::sync::Arc<[pidf_engine::PageImage]>) {
+    (cached_edit_lines(view, doc, i), cached_edit_images(view, doc, i))
 }
 
 /// What the page modules have under a point on one page, for the page router.

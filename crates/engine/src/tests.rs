@@ -11768,6 +11768,20 @@ fn text_blocks_stay_cached_after_an_edit_and_follow_undo_and_redo() {
     assert!(Arc::ptr_eq(&redone, &blocks(&session)));
 }
 
+/// Edit text keeps a page's paragraphs across frames (F-11): the shared slice is the editor's own
+/// cached one, handed out without a copy while the page is unchanged.
+#[test]
+fn text_blocks_shared_hands_out_the_editors_cached_slice() {
+    let (session, id) = session_with(2);
+    let doc = session.get(id).unwrap();
+    let first = doc.text_blocks_shared(0);
+    assert_eq!(first[0].editor_text, "Page 1");
+    assert!(Arc::ptr_eq(&first, &doc.text_blocks_shared(0)), "a second read shares the first one's blocks");
+    assert!(Arc::ptr_eq(&first, &doc.editor.as_ref().unwrap().text_blocks(0).unwrap()), "the editor's cache is handed out as it is");
+    assert_eq!(doc.text_blocks(0), first.to_vec(), "the copying accessor reads the same blocks");
+    assert_eq!(doc.page_images_shared(0).to_vec(), doc.page_images(0));
+}
+
 /// #4199, #3797: the spaces typed into a paragraph are all there after saving and reopening.
 #[test]
 fn edited_text_keeps_every_space_typed_through_save_and_reopen() {
