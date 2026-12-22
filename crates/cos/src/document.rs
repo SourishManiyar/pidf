@@ -100,6 +100,9 @@ pub struct Document {
     /// What `/JBIG2Globals` streams of the file decode to, by object number: the images of a scan
     /// share them, and each would otherwise decode them again (see `Document::jbig2_globals`).
     jbig2_globals: Arc<Mutex<HashMap<u32, Arc<Vec<u8>>>>>,
+    /// What incremental writes made of edited objects, shared by clones (see
+    /// [`crate::writer::Written`]): the next write copies those bytes instead of serializing again.
+    written: Arc<Mutex<crate::writer::Written>>,
     stream_limit: usize,
     overlay: BTreeMap<u32, Slot>,
     next_num: u32,
@@ -135,4 +138,4 @@ impl std::fmt::Debug for Document {
 #[cfg(test)]
 mod prefix_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

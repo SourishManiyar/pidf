@@ -18,6 +18,9 @@ use crate::CosError;
 use crate::document::{Document, ObjectReader, XrefEntry, held_bytes};
 use crate::object::{Dict, ObjRef, Object, PdfString, Stream};
 
+mod written;
+pub(crate) use written::Written;
+
 /// Serialize one object. Deterministic: same object → same bytes.
 pub fn serialize(o: &Object, out: &mut Vec<u8>) {
     match o {
@@ -197,6 +200,35 @@ fn prepared<'a>(doc: &Document, source_num: u32, num: u32, generation: u16, o: &
     }
 }
 
+/// An edited object of an incremental write, as [`prepared`] and [`write_indirect`] write it: the
+/// bytes an earlier write of the same object made, when there are any (perf audit A3).
+fn write_edited(doc: &Document, write: u64, num: u32, generation: u16, o: &Arc<Object>, out: &mut Vec<u8>) {
+    let handler = match doc.output_security() {
+        (Some(_), encrypt_num) if Some(num) != encrypt_num && !doc.stored_as_is(num) => doc.output_security_shared(),
+        _ => None,
+    };
+    // An object whose encryption reads other objects is encrypted afresh each time.
+    let cacheable = handler.is_none() || written::encrypts_on_its_own(o);
+    if cacheable && let Some(bytes) = Written::get(doc.written(), write, num, generation, o, handler) {
+        out.extend_from_slice(&bytes);
+        return;
+    }
+    let start = out.len();
+    write_indirect(num, generation, &prepared(doc, num, num, generation, o), out);
+    #[cfg(test)]
+    SERIALIZED.with(|n| n.set(n.get() + 1));
+    if cacheable && let Some(bytes) = out.get(start..) {
+        Written::put(doc.written(), write, num, generation, o, handler, Arc::from(bytes));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Edited objects incremental writes serialized on this thread (rather than copied from
+    /// [`Written`]).
+    pub(crate) static SERIALIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn write_indirect(num: u32, generation: u16, o: &Object, out: &mut Vec<u8>) {
     let _ = writeln!(out, "{num} {generation} obj");
     serialize(o, out);
@@ -284,6 +316,7 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
     let mut out = Vec::new();
     let mut offsets: BTreeMap<u32, (u64, u16, bool)> = BTreeMap::new(); // num → (offset, gen, in use)
     let unlinked = if opts.drop_unlinked { unlinked_additions(&doc) } else { HashSet::new() };
+    let write = Written::begin(doc.written());
     for (num, generation, obj) in doc.overlay_entries() {
         match obj {
             // Written as free, so `/Size` still covers every number this document handed out. The
@@ -293,7 +326,7 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
             }
             Some(o) => {
                 offsets.insert(num, (base + out.len() as u64, generation, true));
-                write_indirect(num, generation, &prepared(&doc, num, num, generation, &o), &mut out);
+                write_edited(&doc, write, num, generation, &o, &mut out);
             }
             None => {
                 offsets.insert(num, (0, generation, false));

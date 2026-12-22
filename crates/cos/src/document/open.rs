@@ -34,6 +34,7 @@ impl Document {
             objstms: Arc::default(),
             unreadable: Arc::default(),
             jbig2_globals: Arc::default(),
+            written: Arc::default(),
             stream_limit: crate::object::MAX_DECODED,
             overlay: BTreeMap::new(),
             next_num: 1,
@@ -174,6 +175,7 @@ impl Document {
             objstms: Arc::default(),
             unreadable: Arc::default(),
             jbig2_globals: Arc::default(),
+            written: Arc::default(),
             stream_limit: stream_limit.min(crate::object::MAX_DECODED),
             overlay: BTreeMap::new(),
             next_num: 1,
@@ -461,6 +463,23 @@ impl Document {
 
     /// The handler used to write: the new one after `set_encryption` / `remove_encryption`,
     /// otherwise the one the document was opened with.
+    /// The handler [`Self::output_security`] gives, shared: what the writer keys serialized objects by.
+    pub(crate) fn output_security_shared(&self) -> Option<&Arc<pidf_crypt::SecurityHandler>> {
+        if self.encryption_changed { self.out_security.as_ref() } else { self.security.as_ref() }
+    }
+
+    /// Forget what incremental writes serialized, as a document just opened has (tests compare
+    /// with what serializing everything gives).
+    #[cfg(test)]
+    pub(crate) fn forget_written(&mut self) {
+        self.written = Arc::default();
+    }
+
+    /// What incremental writes of this document and its clones have serialized.
+    pub(crate) fn written(&self) -> &std::sync::Mutex<crate::writer::Written> {
+        &self.written
+    }
+
     pub(crate) fn output_security(&self) -> (Option<&pidf_crypt::SecurityHandler>, Option<u32>) {
         if self.encryption_changed { (self.out_security.as_deref(), self.out_encrypt_num) } else { (self.security.as_deref(), self.encrypt_num) }
     }
