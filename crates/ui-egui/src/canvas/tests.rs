@@ -474,16 +474,10 @@ fn history_search_view() -> DocView {
     let mut v = view(5, PageLayout::Single, true);
     v.texts.insert(
         3,
-        pidf_render::PageText {
-            glyphs: vec![pidf_render::TextGlyph {
-                text: "match".into(),
-                rect: [20.0, 260.0, 60.0, 280.0],
-                quad: [[20.0, 260.0], [60.0, 260.0], [60.0, 280.0], [20.0, 280.0]],
-                direction: [1.0, 0.0],
-            }],
-            line_of: vec![0],
-            space_before: vec![false],
-            truncated: false,
+        {
+            let mut t = pidf_render::PageText::default();
+            t.push_glyph("match", [20.0, 260.0, 60.0, 280.0], [[20.0, 260.0], [60.0, 260.0], [60.0, 280.0], [20.0, 280.0]], [1.0, 0.0], 0, false);
+            t
         }
         .into(),
     );
@@ -606,15 +600,7 @@ fn automatic_search_updates_do_not_record_history_or_discard_forward() {
 
 /// One glyph per character on one line, for the search-order tests below.
 fn find_test_text(s: &str) -> PageText {
-    PageText {
-        glyphs: s
-            .chars()
-            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
-            .collect(),
-        line_of: s.chars().map(|_| 0).collect(),
-        space_before: s.chars().map(|_| false).collect(),
-        truncated: false,
-    }
+    line_text(s)
 }
 
 /// A text-layer result for `page`, for the search tests below.
@@ -1055,6 +1041,102 @@ fn text_layers_evict_far_pages_but_keep_visible_and_matches() {
     assert!(v.text_failed.contains(&0) && v.text_failed.contains(&99), "failures are bytes-free: never evict");
 }
 
+/// The Search panel's excerpts are kept for the matches it lists and no more: a page searched
+/// later, ahead of others, pushes their matches past the listed ones and their excerpts go.
+#[test]
+fn excerpts_are_kept_for_the_listed_matches_only() {
+    let mut f = Find { case_query: "a".into(), ..Default::default() };
+    let text = find_test_text(&"a ".repeat(1500));
+    for page in [5, 2] {
+        f.set_page_matches(page, text.find_opts("a", false, false));
+        f.searched(page, &text);
+    }
+    assert_eq!(f.matches.len(), 3000);
+    assert_eq!(f.excerpts.len(), super::find::PANEL_RESULTS, "only the listed ones");
+    assert!(f.excerpts.keys().all(|(p, _)| *p == 2 || *p == 5));
+    let last_listed = &f.matches[super::find::PANEL_RESULTS - 1];
+    assert!(f.excerpts.contains_key(&(last_listed.0, last_listed.1.start)));
+    assert_eq!(f.excerpts.get(&(2, 0)).map(|e| (e.before.as_str(), e.hit.as_str())), Some(("", "a")));
+    f.forget_page(5);
+    assert!(!f.searched_pages.contains(&5) && f.excerpts.keys().all(|(p, _)| *p == 2));
+}
+
+/// Sets the search's text budget for the test and puts it back after.
+struct SearchBudget;
+
+impl SearchBudget {
+    fn set(bytes: usize) -> Self {
+        super::cache::SEARCH_TEXT_BUDGET.with(|b| b.set(Some(bytes)));
+        SearchBudget
+    }
+}
+
+impl Drop for SearchBudget {
+    fn drop(&mut self) {
+        super::cache::SEARCH_TEXT_BUDGET.with(|b| b.set(None));
+    }
+}
+
+/// Steps `h` until the Search panel's search has read every one of `pages` pages.
+fn search_everything(h: &mut egui_kittest::Harness<'_, PiDFApp>, pages: usize) {
+    for _ in 0..3000 {
+        h.run_steps(2);
+        if h.state().views[0].pages_searched() == pages {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("searched {} of {pages} pages", h.state().views[0].pages_searched());
+}
+
+/// F-04b: past the search's text budget, the pages farthest away are let go, and a refined query
+/// searches the pages still held at once and reads again only those let go, each once; the
+/// Search panel still lists every match with its context, its page's text kept or not.
+#[test]
+fn a_refined_search_past_the_text_budget_reads_again_only_the_pages_let_go() {
+    let _budget = SearchBudget::set(20_000);
+    let lines: Vec<String> = (0..30).map(|i| format!("Alpha page {i} beta gamma delta epsilon")).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PiDFApp::new();
+        app.open_bytes("thirty.pdf", None, text_pages_pdf(&refs)).unwrap();
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("edit.advanced_search"));
+    h.run_steps(2);
+    h.state_mut().views[0].find.as_mut().unwrap().query = "alpha".into();
+    search_everything(&mut h, 30);
+    let bytes = |h: &egui_kittest::Harness<'_, PiDFApp>| {
+        h.state().views[0].texts.values().map(|t| std::mem::size_of::<PageText>() + t.heap_bytes()).sum::<usize>()
+    };
+    let held: HashSet<usize> = h.state().views[0].texts.keys().copied().collect();
+    assert!(held.len() < 30, "the budget let pages go: {} held", held.len());
+    assert!(bytes(&h) <= 20_000, "{} bytes held", bytes(&h));
+    assert_eq!(h.state().views[0].find.as_ref().unwrap().matches.len(), 30);
+    let reads = |h: &egui_kittest::Harness<'_, PiDFApp>| h.state().session.get(h.state().views[0].id).unwrap().renderer.stats().text_interpretations;
+    let before = reads(&h);
+    h.state_mut().views[0].find.as_mut().unwrap().query = "alpha page".into();
+    search_everything(&mut h, 30);
+    for _ in 0..20 {
+        h.run_steps(1);
+    }
+    assert_eq!(reads(&h) - before, (30 - held.len()) as u64, "only the pages let go are read again, once each");
+    let find = h.state().views[0].find.as_ref().unwrap();
+    assert_eq!(find.matches.len(), 30);
+    // Every listed match keeps its excerpt, on pages let go too.
+    let gone: Vec<usize> = (0..30).filter(|p| !h.state().views[0].texts.contains_key(p)).collect();
+    assert!(!gone.is_empty());
+    for (p, range) in &find.matches {
+        let e = find.excerpts.get(&(*p, range.start)).unwrap_or_else(|| panic!("page {p}: no excerpt"));
+        assert_eq!((e.hit.as_str(), e.after.as_str()), ("Alpha page", format!("{p} beta gamma delta epsilon").as_str()));
+    }
+    h.run_steps(2);
+    // And the panel shows it.
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label_contains(&format!("Alpha page {} beta gamma", gone[0]));
+}
+
 /// A PDF of one line of text on each page, `lines[i]` on page `i`.
 fn text_pages_pdf(lines: &[&str]) -> Vec<u8> {
     let n = lines.len();
@@ -1248,15 +1330,7 @@ fn a_document_copy_reads_in_page_order_and_stops_when_cancelled() {
 #[test]
 fn select_all_of_the_document_only_while_scrolling_through_several_pages() {
     let info = thumbnail_info(3);
-    let one_line = |s: &str| PageText {
-        glyphs: s
-            .chars()
-            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
-            .collect(),
-        line_of: s.chars().map(|_| 0).collect(),
-        space_before: s.chars().map(|_| false).collect(),
-        truncated: false,
-    };
+    let one_line = line_text;
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
     for p in 0..3 {
         v.texts.insert(p, Arc::new(one_line("abc")));
@@ -1282,12 +1356,7 @@ fn select_all_of_the_document_only_while_scrolling_through_several_pages() {
 fn text_layers_keep_the_selection_page() {
     let info = thumbnail_info(100);
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
-    let text = PageText {
-        glyphs: vec![pidf_render::TextGlyph { text: "x".into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] }],
-        line_of: vec![0],
-        space_before: vec![false],
-        truncated: false,
-    };
+    let text = line_text("x");
     for p in 0..100 {
         v.texts.insert(p, Arc::new(text.clone()));
     }
@@ -1308,27 +1377,20 @@ fn text_layers_keep_the_selection_page() {
 
 /// One line of 10-wide glyphs, one per char.
 fn line_text(s: &str) -> PageText {
-    PageText {
-        glyphs: s
-            .chars()
-            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
-            .collect(),
-        line_of: s.chars().map(|_| 0).collect(),
-        space_before: s.chars().map(|_| false).collect(),
-        truncated: false,
+    let mut text = PageText::default();
+    for c in s.chars() {
+        text.push_glyph(c.encode_utf8(&mut [0; 4]), [0.0, 0.0, 10.0, 10.0], [[0.0, 0.0]; 4], [1.0, 0.0], 0, false);
     }
+    text
 }
 
 /// Two lines of two glyphs: "ab" at the top, "cd" below it.
 fn two_line_text() -> PageText {
-    let glyph =
-        |c: char, y: f32| pidf_render::TextGlyph { text: c.into(), rect: [0.0, y, 10.0, y + 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] };
-    PageText {
-        glyphs: vec![glyph('a', 0.0), glyph('b', 0.0), glyph('c', 20.0), glyph('d', 20.0)],
-        line_of: vec![0, 0, 1, 1],
-        space_before: vec![false; 4],
-        truncated: false,
+    let mut text = PageText::default();
+    for (c, y, line) in [("a", 0.0, 0), ("b", 0.0, 0), ("c", 20.0, 1), ("d", 20.0, 1)] {
+        text.push_glyph(c, [0.0, y, 10.0, y + 10.0], [[0.0, 0.0]; 4], [1.0, 0.0], line, false);
     }
+    text
 }
 
 /// Review of #5017: the selection bar goes where the drag ended, which is on screen: dragged
@@ -3967,15 +4029,15 @@ fn text_pages_are_listed_once_in_priority_order() {
     let sel = Selection { page: 0, span: Span::Run { anchor: 0, head: 0, head_page: 199, head_x: None } };
     let visible = [150usize, 151, 5];
     let done: HashSet<usize> = [5, 10, 152, 200].into_iter().collect();
-    let pages = collect_text_pages(250, 148, false, &visible, Some(sel), true, |p| !done.contains(p));
+    let pages = collect_text_pages(250, 148, false, &visible, Some(sel), Some(&HashSet::new()), |p| !done.contains(p));
     assert_eq!(&pages[..2], &[150, 151], "shown pages first, those already read left out");
     let mut seen = HashSet::new();
     assert!(pages.iter().all(|p| seen.insert(*p)), "no page twice");
     assert_eq!(pages.len(), 250 - done.len(), "every page not yet read, once");
     assert_eq!(pages[2], 0, "then the selection's pages, in order");
     assert_eq!(pages[197], 201, "then the search's, from page 149 on, past those listed and read");
-    assert!(collect_text_pages(0, 0, false, &[], None, true, |_| true).is_empty(), "no pages");
-    assert!(collect_text_pages(10, 3, true, &[3, 4], None, false, |_| true).is_empty(), "panning by hand, no selection or search");
+    assert!(collect_text_pages(0, 0, false, &[], None, Some(&HashSet::new()), |_| true).is_empty(), "no pages");
+    assert!(collect_text_pages(10, 3, true, &[3, 4], None, None, |_| true).is_empty(), "panning by hand, no selection or search");
 }
 
 /// The list is the one the earlier walk made (each page looked up in the list built so far), for
@@ -4003,7 +4065,7 @@ fn text_pages_match_the_earlier_walk() {
                     let need = |p: &usize| p % 5 != 2;
                     let sel = with_sel.then_some(sel);
                     assert_eq!(
-                        collect_text_pages(n, cur, hand, &visible, sel, searching, need),
+                        collect_text_pages(n, cur, hand, &visible, sel, searching.then_some(&HashSet::new()), need),
                         earlier(n, cur, hand, &visible, sel, searching, &need),
                         "{n} pages, at {cur}, hand {hand}, searching {searching}, selection {sel:?}"
                     );

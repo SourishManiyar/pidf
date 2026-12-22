@@ -51,14 +51,7 @@ fn result_bytes(page: &RenderedPage) -> usize {
         bytes = bytes.saturating_add(error.capacity());
     }
     if let Some(text) = &page.text {
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(&**text))
-            .saturating_add(text.glyphs.capacity().saturating_mul(std::mem::size_of::<crate::TextGlyph>()))
-            .saturating_add(text.line_of.capacity().saturating_mul(std::mem::size_of::<u32>()))
-            .saturating_add(text.space_before.capacity());
-        for glyph in &text.glyphs {
-            bytes = bytes.saturating_add(glyph.text.capacity());
-        }
+        bytes = bytes.saturating_add(std::mem::size_of_val(&**text)).saturating_add(text.heap_bytes());
     }
     if let Some(math) = &page.glyphs {
         bytes = bytes

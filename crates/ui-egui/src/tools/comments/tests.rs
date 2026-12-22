@@ -180,8 +180,6 @@ fn a_kept_comment_is_found_where_a_delete_moved_it() {
     assert_eq!((view.editing, view.editor_focus), (None, None), "the editor closes with the reply it was open on");
 }
 
-use pidf_render::TextGlyph;
-
 /// One glyph per character, `w` points wide, on a line of `em`-point text whose baseline is at `y`, drawn
 /// along `direction` (a unit vector in view space, y down).
 fn line(chars: &str, x: f32, y: f32, w: f32, em: f32, direction: [f32; 2]) -> PageText {
@@ -203,11 +201,14 @@ fn line(chars: &str, x: f32, y: f32, w: f32, em: f32, direction: [f32; 2]) -> Pa
                 xs.into_iter().fold(f32::NEG_INFINITY, f32::max),
                 ys.into_iter().fold(f32::NEG_INFINITY, f32::max),
             ];
-            TextGlyph { text: c.to_string(), rect, quad, direction }
+            (c, rect, quad)
         })
         .collect::<Vec<_>>();
-    let n = glyphs.len();
-    PageText { glyphs, line_of: vec![0; n], space_before: vec![false; n], truncated: false }
+    let mut text = PageText::default();
+    for (c, rect, quad) in glyphs {
+        text.push_glyph(c.encode_utf8(&mut [0; 4]), rect, quad, direction, 0, false);
+    }
+    text
 }
 
 fn annotation(subtype: &str, contents: Option<&str>, fill_sign: bool) -> Annotation {

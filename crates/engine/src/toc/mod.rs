@@ -296,12 +296,12 @@ impl PageSource for RenderSource<'_> {
             let h = (g.rect[3] - g.rect[1]).abs();
             match word.as_mut() {
                 Some((t, r, heights, n)) => {
-                    t.push_str(&g.text);
+                    t.push_str(text.glyph_text(g));
                     *r = [r[0].min(g.rect[0]), r[1].min(g.rect[1]), r[2].max(g.rect[2]), r[3].max(g.rect[3])];
                     *heights += h;
                     *n += 1;
                 }
-                None => word = Some((g.text.clone(), g.rect, h, 1)),
+                None => word = Some((text.glyph_text(g).to_owned(), g.rect, h, 1)),
             }
         }
         flush(&mut word, &mut out);

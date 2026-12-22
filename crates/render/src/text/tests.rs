@@ -1,7 +1,16 @@
+use super::layout::layout_raw as layout;
 use super::*;
 
-fn em_box(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> TextGlyph {
-    TextGlyph { text: text.into(), rect: [x0, y0, x1, y1], quad: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], direction: [1.0, 0.0] }
+fn raw_page(glyphs: Vec<RawGlyph>, line_of: Vec<u32>, space_before: Vec<bool>) -> PageText {
+    let mut page = PageText::default();
+    for ((g, line), space) in glyphs.into_iter().zip(line_of).zip(space_before) {
+        page.push_glyph(&g.text, g.rect, g.quad, g.direction, line, space);
+    }
+    page
+}
+
+fn em_box(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> RawGlyph {
+    RawGlyph { text: text.into(), rect: [x0, y0, x1, y1], quad: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], direction: [1.0, 0.0] }
 }
 
 #[test]
@@ -132,7 +141,7 @@ fn a_ligature_is_one_glyph_in_every_writing_direction() {
         let plain = extract_page(&control, page, &InterpreterSettings::default()).unwrap();
         assert_eq!(plain.plain_text(), "oWce", "Tm {turn}");
         assert_eq!(text.plain_text(), "office", "Tm {turn}");
-        assert_eq!(text.glyphs.iter().map(|g| g.text.as_str()).collect::<Vec<_>>(), ["o", "ffi", "c", "e"], "Tm {turn}");
+        assert_eq!(text.glyphs.iter().map(|g| text.glyph_text(g)).collect::<Vec<_>>(), ["o", "ffi", "c", "e"], "Tm {turn}");
         assert_eq!(text.glyphs[1].rect, plain.glyphs[1].rect, "the painted glyph's box, Tm {turn}");
         assert_eq!(text.find("ffi"), vec![1..2], "Tm {turn}");
         assert_eq!(text.find("of"), vec![0..2], "a match ending inside the ligature covers it, Tm {turn}");
@@ -219,7 +228,7 @@ fn actual_text_replaces_the_glyphs_it_marks_in_every_writing_direction() {
         let control = marked_text(&plain, page);
         assert_eq!(control.plain_text(), "axyb", "Tm {turn}");
         assert_eq!(text.plain_text(), "aน้ำb", "Tm {turn}");
-        assert_eq!(text.glyphs.iter().map(|g| g.text.as_str()).collect::<Vec<_>>(), ["a", "น้ำ", "b"], "Tm {turn}");
+        assert_eq!(text.glyphs.iter().map(|g| text.glyph_text(g)).collect::<Vec<_>>(), ["a", "น้ำ", "b"], "Tm {turn}");
         assert_eq!(text.find("น้ำ"), vec![1..2], "Tm {turn}");
         assert_eq!(text.line_rects(0..3).len(), 1, "one line, Tm {turn}");
         // The replacement's box is the union of the boxes of the glyphs it replaces.
@@ -239,7 +248,7 @@ fn redraw_dedupe_work_is_bounded_on_hostile_pages() {
     const N: usize = 100_000;
     let glyph = |text: &str| {
         let quad = [[100.0, 110.0], [110.0, 110.0], [110.0, 100.0], [100.0, 100.0]];
-        (0, [1.0, 0.0], TextGlyph { text: text.into(), rect: [100.0, 100.0, 110.0, 110.0], quad, direction: [1.0, 0.0] })
+        (0, [1.0, 0.0], RawGlyph { text: text.into(), rect: [100.0, 100.0, 110.0, 110.0], quad, direction: [1.0, 0.0] })
     };
     let mut dev = TextDevice::new();
     // A genuine redraw first: it is still deduplicated within the budget.
@@ -300,7 +309,7 @@ fn actual_text_over_painted_paths_reads_where_they_are_painted() {
     assert_eq!(painted.glyphs[0].rect, [100.0, 240.0, 160.0, 260.0]);
     assert_eq!(marked_text(&pdf, 1).glyphs[0].rect, [100.0, 200.0, 160.0, 260.0]);
     let between = marked_text(&pdf, 2);
-    assert_eq!(between.glyphs.iter().map(|g| g.text.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert_eq!(between.glyphs.iter().map(|g| between.glyph_text(g)).collect::<Vec<_>>(), ["a", "b", "c"]);
     let mixed = marked_text(&pdf, 3);
     assert_eq!(mixed.plain_text(), "x");
     assert!(mixed.glyphs[0].rect[2] - mixed.glyphs[0].rect[0] < 20.0, "{:?}", mixed.glyphs[0].rect);
@@ -656,7 +665,10 @@ fn the_annex_d2_alias_codes_read_as_an_ordinary_hyphen_and_space() {
         (name("MacRomanEncoding"), &b"BT /F1 20 Tf 1 0 0 1 20 150 Tm (a\xcab) Tj ET"[..]),
         (differences, &b"BT /F1 20 Tf 1 0 0 1 20 150 Tm (aXbYc) Tj ET"[..]),
     ]);
-    let texts = |page| extract_page(&pdf, page, &InterpreterSettings::default()).unwrap().glyphs.iter().map(|g| g.text.clone()).collect::<Vec<_>>();
+    let texts = |page| {
+        let p = extract_page(&pdf, page, &InterpreterSettings::default()).unwrap();
+        p.glyphs.iter().map(|g| p.glyph_text(g).to_owned()).collect::<Vec<_>>()
+    };
     assert_eq!(texts(0), ["a", "-", "b", " ", "c"], "WinAnsi 0xAD and 0xA0");
     assert_eq!(texts(1), ["a", " ", "b"], "MacRoman 0xCA");
     assert_eq!(texts(2), ["a", "\u{ad}", "b", "\u{a0}", "c"], "a named glyph keeps its glyph list value");
@@ -966,8 +978,8 @@ fn tracked_vertical_latin(tc: f32, tz: f32) {
     assert_eq!(text.glyphs.len(), 5);
     for (g, w0) in text.glyphs.iter().zip([667.0, 667.0, 722.0, 722.0, 667.0]) {
         let [x0, _, x1, _] = g.rect;
-        assert!((x1 - x0 - 24.0 * w0 / 1000.0 * tz / 100.0).abs() < 0.01, "{:?} is w0 wide: {:?}", g.text, g.rect);
-        assert!(((x0 + x1) / 2.0 - 100.0).abs() < 0.01, "{:?} is centred on the column: {:?}", g.text, g.rect);
+        assert!((x1 - x0 - 24.0 * w0 / 1000.0 * tz / 100.0).abs() < 0.01, "{:?} is w0 wide: {:?}", text.glyph_text(g), g.rect);
+        assert!(((x0 + x1) / 2.0 - 100.0).abs() < 0.01, "{:?} is centred on the column: {:?}", text.glyph_text(g), g.rect);
     }
 }
 
@@ -1184,14 +1196,14 @@ fn case_folding_keeps_one_character_per_character() {
     assert_eq!(fold_case("Σσς"), "σσσ");
 }
 
-fn g(t: &str, x0: f32, y0: f32, x1: f32) -> TextGlyph {
+fn g(t: &str, x0: f32, y0: f32, x1: f32) -> RawGlyph {
     let rect = [x0, y0, x1, y0 + 10.0];
-    TextGlyph { text: t.into(), rect, quad: [[x0, y0], [x1, y0], [x1, rect[3]], [x0, rect[3]]], direction: [1.0, 0.0] }
+    RawGlyph { text: t.into(), rect, quad: [[x0, y0], [x1, y0], [x1, rect[3]], [x0, rect[3]]], direction: [1.0, 0.0] }
 }
 
 /// A glyph whose em box is `w` × `h` at `origin`, advancing along `dir` with its up edge along
 /// `up` (a unit step of each), as a sheared or turned text matrix draws it.
-fn tilted(t: &str, origin: [f32; 2], dir: [f32; 2], up: [f32; 2], w: f32, h: f32) -> TextGlyph {
+fn tilted(t: &str, origin: [f32; 2], dir: [f32; 2], up: [f32; 2], w: f32, h: f32) -> RawGlyph {
     let p = |a: f32, b: f32| [origin[0] + dir[0] * a + up[0] * b, origin[1] + dir[1] * a + up[1] * b];
     let quad = [p(0.0, 0.0), p(w, 0.0), p(w, h), p(0.0, h)];
     let xs = quad.map(|q| q[0]);
@@ -1202,7 +1214,7 @@ fn tilted(t: &str, origin: [f32; 2], dir: [f32; 2], up: [f32; 2], w: f32, h: f32
         xs.iter().copied().fold(f32::MIN, f32::max),
         ys.iter().copied().fold(f32::MIN, f32::max),
     ];
-    TextGlyph { text: t.into(), rect, quad, direction: dir }
+    RawGlyph { text: t.into(), rect, quad, direction: dir }
 }
 
 /// #3693: pointing at the middle of a glyph in sheared or turned text finds that glyph, not
@@ -1213,7 +1225,7 @@ fn nearest_finds_the_glyph_under_the_pointer_in_sheared_and_turned_text() {
     // (writing direction, up edge) in view space (y down): upright, sheared 0.35, turned 45°.
     for (dir, up) in [([1.0, 0.0], [0.0, -1.0]), ([1.0, 0.0], [0.35, -1.0]), ([s, -s], [-s, -s])] {
         let mut advance = 0.0;
-        let glyphs: Vec<TextGlyph> = "film in the list of tiny jilt flit"
+        let glyphs: Vec<RawGlyph> = "film in the list of tiny jilt flit"
             .chars()
             .map(|c| {
                 let w = if "filjt ".contains(c) { 3.0 } else { 6.0 };
@@ -1270,7 +1282,7 @@ fn lines_words_and_search() {
 /// the following glyph.
 #[test]
 fn a_match_ending_on_a_separator_stops_before_the_next_glyph() {
-    let glyphs: Vec<TextGlyph> = "quickbrown"
+    let glyphs: Vec<RawGlyph> = "quickbrown"
         .chars()
         .enumerate()
         .map(|(i, c)| {
@@ -1282,7 +1294,7 @@ fn a_match_ending_on_a_separator_stops_before_the_next_glyph() {
         let mut space_before = vec![false; 10];
         space_before[5] = !line_break;
         let line_of = (0..10).map(|i| u32::from(line_break && i >= 5)).collect();
-        let page = PageText { glyphs: glyphs.clone(), line_of, space_before, truncated: false };
+        let page = raw_page(glyphs.clone(), line_of, space_before);
         let plain = if line_break { "quick\nbrown" } else { "quick brown" };
         assert_eq!(page.plain_text(), plain);
         assert_eq!(page.find("quick "), vec![0..5]);
@@ -1307,7 +1319,7 @@ fn phrase_search_ignores_repeated_spaces() {
     v.push(g(" ", 52.0, 10.0, 58.0));
     word(&mut v, "brown", 58.0, 10.0, 6.0);
     let n = v.len();
-    let t = PageText { glyphs: v, line_of: vec![0; n], space_before: vec![false; n], truncated: false };
+    let t = raw_page(v, vec![0; n], vec![false; n]);
     assert_eq!(t.plain_text(), "quick  brown");
     assert_eq!(t.find("quick brown"), vec![0..12]);
     assert_eq!(t.find("quick  brown"), vec![0..12], "the query's own run of spaces is collapsed too");
@@ -1327,7 +1339,7 @@ fn limited_search_stops_after_the_requested_matches() {
     assert_eq!(text.find_opts_limited("o", false, false, 10), vec![0..1, 1..2, 2..3, 3..4]);
 }
 
-fn word(v: &mut Vec<TextGlyph>, s: &str, x: f32, y: f32, advance: f32) {
+fn word(v: &mut Vec<RawGlyph>, s: &str, x: f32, y: f32, advance: f32) {
     for (i, c) in s.chars().enumerate() {
         let x0 = x + i as f32 * advance;
         v.push(g(&c.to_string(), x0, y, x0 + 6.0));
@@ -1363,7 +1375,7 @@ fn condensed_double_letters_are_kept() {
         }
         assert_eq!(layout(v.clone()).plain_text(), "Alle", "at {scale} horizontal scaling");
         // Each letter redrawn a fifth of a point to the right is still one letter.
-        let bold: Vec<TextGlyph> = v.iter().flat_map(|c| [c.clone(), g(&c.text, c.rect[0] + 0.2, 10.0, c.rect[2] + 0.2)]).collect();
+        let bold: Vec<RawGlyph> = v.iter().flat_map(|c| [c.clone(), g(&c.text, c.rect[0] + 0.2, 10.0, c.rect[2] + 0.2)]).collect();
         assert_eq!(layout(bold).plain_text(), "Alle", "fake bold at {scale} horizontal scaling");
     }
 }
@@ -1396,10 +1408,10 @@ fn ocr_condensed_double_letters_are_kept() {
             }
             assert_eq!(layout(v.clone()).plain_text(), word, "at {scale} horizontal scaling");
             // Each letter drawn twice at the same place is still one letter.
-            let bold: Vec<TextGlyph> = v.iter().flat_map(|c| [c.clone(), c.clone()]).collect();
+            let bold: Vec<RawGlyph> = v.iter().flat_map(|c| [c.clone(), c.clone()]).collect();
             assert_eq!(layout(bold).plain_text(), word, "fake bold at {scale} horizontal scaling");
             // And redrawn a quarter of its own width to the right (the match reaches half of it).
-            let shifted: Vec<TextGlyph> = v
+            let shifted: Vec<RawGlyph> = v
                 .iter()
                 .flat_map(|c| {
                     let d = (c.rect[2] - c.rect[0]) * 0.25;
@@ -1428,7 +1440,7 @@ fn two_columns_read_left_then_right_even_if_drawn_interleaved() {
 #[test]
 fn runs_on_one_baseline_read_as_one_line_in_any_drawing_order() {
     // Glyphs of `h` pt on the baseline `base`, 0.6 em apart.
-    let sized = |v: &mut Vec<TextGlyph>, s: &str, x: f32, base: f32, h: f32| {
+    let sized = |v: &mut Vec<RawGlyph>, s: &str, x: f32, base: f32, h: f32| {
         for (i, c) in s.chars().enumerate() {
             let x0 = x + i as f32 * h * 0.6;
             v.push(em_box(&c.to_string(), x0, base - 0.8 * h, x0 + h * 0.6, base + 0.2 * h));
@@ -1744,7 +1756,7 @@ fn form_rows_in_mixed_sizes_still_read_across() {
     // 8 pt labels beside 12 pt values on one baseline, rows 30 pt apart: the tops differ by 4 pt, but the first
     // lines overlap, so each row reads label then value.
     let mut v = Vec::new();
-    let sized = |v: &mut Vec<TextGlyph>, s: &str, x: f32, base: f32, h: f32| {
+    let sized = |v: &mut Vec<RawGlyph>, s: &str, x: f32, base: f32, h: f32| {
         for (i, c) in s.chars().enumerate() {
             let x0 = x + i as f32 * h * 0.6;
             v.push(em_box(&c.to_string(), x0, base - h, x0 + h * 0.6, base));
@@ -2078,7 +2090,7 @@ fn a_mark_between_a_space_and_its_taken_back_letter_keeps_the_space_before_both(
 #[test]
 fn two_taken_back_spaces_on_a_line_each_stay_before_their_letter() {
     // Drawn left to right: " הנידמה" and " רקבמ", each space's advance taken back by its next letter, then " לע".
-    let word = |v: &mut Vec<TextGlyph>, x: &mut f32, first: &str, rest: &[&str]| {
+    let word = |v: &mut Vec<RawGlyph>, x: &mut f32, first: &str, rest: &[&str]| {
         v.push(em_box(" ", *x, 0.0, *x + 3.5, 11.0));
         v.push(em_box(first, *x - 0.1, 0.0, *x + 6.4, 11.0));
         *x += 6.4;
@@ -2218,17 +2230,16 @@ fn rtl_line_with_number_and_punctuation_reads_in_logical_order() {
 /// Two lines, "ab cd" and "e fg": words stop at blank glyphs, word gaps and line ends.
 #[test]
 fn words_and_lines_around_a_glyph() {
-    let t = PageText {
-        glyphs: Vec::from(["a", "b", " ", "c", "d", "e", "f", "g"].map(|s| TextGlyph {
+    let t = raw_page(
+        Vec::from(["a", "b", " ", "c", "d", "e", "f", "g"].map(|s| RawGlyph {
             text: s.into(),
             rect: [0.0; 4],
             quad: [[0.0; 2]; 4],
             direction: [1.0, 0.0],
         })),
-        line_of: vec![0, 0, 0, 0, 0, 1, 1, 1],
-        space_before: vec![false, false, false, false, false, false, true, false],
-        truncated: false,
-    };
+        vec![0, 0, 0, 0, 0, 1, 1, 1],
+        vec![false, false, false, false, false, false, true, false],
+    );
     assert_eq!(t.word_at(1), Some((0, 1)));
     assert_eq!(t.word_at(3), Some((3, 4)));
     assert_eq!(t.word_at(4), Some((3, 4)));
@@ -2290,7 +2301,7 @@ fn turned_short_doubled_word_does_not_interleave() {
 fn large_backward_tj_adjustment_stays_in_one_run() {
     let text = page_glyphs("BT /F1 12 Tf 50 Tz 1 0 0 1 100 200 Tm [(wor) 3000 (ld)] TJ ET");
     assert_eq!(text.plain_text(), "ld wor");
-    assert_eq!(text.glyphs.iter().map(|g| g.text.as_str()).collect::<Vec<_>>(), ["l", "d", "w", "o", "r"]);
+    assert_eq!(text.glyphs.iter().map(|g| text.glyph_text(g)).collect::<Vec<_>>(), ["l", "d", "w", "o", "r"]);
     assert!(text.line_of.iter().all(|line| *line == 0));
     assert_eq!(text.space_before, [false, false, true, false, false]);
 }
@@ -2300,7 +2311,7 @@ fn reset_prefix_requires_one_glyph_height_of_progress() {
     let mut glyphs = Vec::new();
     word(&mut glyphs, "abc", 10.0, 10.0, 6.0);
     word(&mut glyphs, "abc", 10.0, 10.0, 6.0);
-    let glyphs: Vec<&TextGlyph> = glyphs.iter().collect();
+    let glyphs: Vec<&RawGlyph> = glyphs.iter().collect();
     assert!(!restarts_run(&glyphs, 0, 3, 9.99));
     assert!(!restarts_run(&glyphs, 0, 3, 10.0));
     assert!(restarts_run(&glyphs, 0, 3, 10.01));
@@ -2311,13 +2322,13 @@ fn reset_prefix_uses_the_existing_redraw_position_tolerance() {
     let mut near = Vec::new();
     word(&mut near, "abc", 10.0, 10.0, 6.0);
     word(&mut near, "abc", 11.99, 10.0, 6.0);
-    let near: Vec<&TextGlyph> = near.iter().collect();
+    let near: Vec<&RawGlyph> = near.iter().collect();
     assert!(restarts_run(&near, 0, 3, 10.01));
 
     let mut far = Vec::new();
     word(&mut far, "abc", 10.0, 10.0, 6.0);
     word(&mut far, "abc", 12.01, 10.0, 6.0);
-    let far: Vec<&TextGlyph> = far.iter().collect();
+    let far: Vec<&RawGlyph> = far.iter().collect();
     assert!(!restarts_run(&far, 0, 3, 10.01));
 }
 
@@ -2327,7 +2338,7 @@ fn reset_prefix_rejects_non_finite_positions() {
     word(&mut glyphs, "abc", 10.0, 10.0, 6.0);
     word(&mut glyphs, "abc", 10.0, 10.0, 6.0);
     glyphs[3].rect[0] = f32::NAN;
-    let glyphs: Vec<&TextGlyph> = glyphs.iter().collect();
+    let glyphs: Vec<&RawGlyph> = glyphs.iter().collect();
     assert!(!restarts_run(&glyphs, 0, 3, 10.01));
 }
 
@@ -2430,7 +2441,7 @@ fn page_glyphs(ops: &str) -> PageText {
 
 fn assert_single_word(text: PageText) {
     assert_eq!(text.plain_text(), "world");
-    assert_eq!(text.glyphs.iter().map(|g| g.text.as_str()).collect::<String>(), "world");
+    assert_eq!(text.glyphs.iter().map(|g| text.glyph_text(g)).collect::<String>(), "world");
     assert_eq!(text.line_of, [0; 5]);
     assert_eq!(text.space_before, [false; 5]);
 }
@@ -2478,7 +2489,7 @@ fn a_combining_mark_drawn_last_stays_with_its_letter() {
     v.push(g("Z", 200.0, 10.0, 206.0));
     v.push(g("\u{301}", 16.0, 10.0, 16.0));
     let t = layout(v);
-    assert_eq!(t.glyphs.iter().map(|g| g.text.as_str()).collect::<Vec<_>>(), ["a", "b", "\u{301}", "Z"]);
+    assert_eq!(t.glyphs.iter().map(|g| t.glyph_text(g)).collect::<Vec<_>>(), ["a", "b", "\u{301}", "Z"]);
 }
 
 #[test]
@@ -2508,14 +2519,14 @@ fn many_combining_marks_stay_with_their_letters() {
     }
     let t = layout(v);
     let expected: Vec<&str> = letters.iter().flat_map(|c| [c.as_str(), "\u{301}"]).collect();
-    assert_eq!(t.glyphs.iter().map(|g| g.text.as_str()).collect::<Vec<_>>(), expected);
+    assert_eq!(t.glyphs.iter().map(|g| t.glyph_text(g)).collect::<Vec<_>>(), expected);
     assert!(t.line_of.iter().all(|line| *line == 0));
 }
 
 /// `count` runs of three glyphs, each starting within 3 pt of x = 10 on one baseline, so they all overprint one
 /// another. Every glyph has a text of its own, so no glyph is taken for a fake-bold copy. With `separated`, each run
 /// follows a far-off glyph, which makes it a run of its own.
-fn overprinted_runs(count: usize, separated: bool) -> Vec<TextGlyph> {
+fn overprinted_runs(count: usize, separated: bool) -> Vec<RawGlyph> {
     let mut v = Vec::new();
     for k in 0..count {
         let text: String = (0..3).map(|i| char::from_u32(0x4E00 + (3 * k + i) as u32).unwrap()).collect();
@@ -2533,7 +2544,7 @@ fn a_dense_overprint_joins_its_runs_and_keeps_each_whole() {
     // 150 runs of three glyphs: about 100 000 overlapping pairs, far more than the sweep's budget. The segment is
     // joined as one component, so the sweep is skipped, and each run still comes out whole.
     let v = overprinted_runs(150, false);
-    let refs: Vec<&TextGlyph> = v.iter().collect();
+    let refs: Vec<&RawGlyph> = v.iter().collect();
     let height = |i: usize| (refs[i].rect[3] - refs[i].rect[1]).max(0.1);
     let mut sc = Scratch { text: (0..150).map(|k| Run { start: 3 * k, end: 3 * k + 3 }).collect(), ..Default::default() };
     assert!(collide(&refs, &height, 10.0, &mut sc), "more pairs than the budget");
@@ -2585,13 +2596,13 @@ fn a_redraw_is_found_among_look_alike_runs_up_to_the_candidate_limit() {
     // line in its second or third glyph, so none redraws another. A run of "abc" at the place of the newest run is
     // found, as the newest candidates are checked first. One at the place of the oldest run is 40 candidates back,
     // past the limit, so it is kept.
-    let abc = |v: &mut Vec<TextGlyph>, k: usize| {
+    let abc = |v: &mut Vec<RawGlyph>, k: usize| {
         let (b, c) = (16.0 + 2.5 * (k % 4) as f32, 22.0 + 2.5 * (k / 4) as f32);
         v.push(g("a", 10.0, 10.0, 16.0));
         v.push(g("b", b, 10.0, b + 6.0));
         v.push(g("c", c, 10.0, c + 6.0));
     };
-    let far = |v: &mut Vec<TextGlyph>| {
+    let far = |v: &mut Vec<RawGlyph>| {
         for _ in 0..4 {
             let x = 500.0 + 10.0 * v.len() as f32;
             v.push(g("|", x, 10.0, x + 6.0));
@@ -2604,9 +2615,11 @@ fn a_redraw_is_found_among_look_alike_runs_up_to_the_candidate_limit() {
     }
     abc(&mut v, 39);
     far(&mut v);
-    assert_eq!(layout(v.clone()).glyphs.iter().filter(|g| g.text == "a").count(), 40);
+    let a = layout(v.clone());
+    assert_eq!(a.glyphs.iter().filter(|g| a.glyph_text(g) == "a").count(), 40);
     abc(&mut v, 0);
-    assert_eq!(layout(v).glyphs.iter().filter(|g| g.text == "a").count(), 41);
+    let b = layout(v);
+    assert_eq!(b.glyphs.iter().filter(|g| b.glyph_text(g) == "a").count(), 41);
 }
 
 #[test]
@@ -2629,7 +2642,7 @@ fn a_redraw_is_found_past_an_earlier_run_with_the_same_key() {
     v.push(g("Z", 300.0, 10.0, 306.0));
     word(&mut v, "Hello", 10.6, 10.0, 9.0);
     let t = layout(v);
-    assert_eq!(t.glyphs.iter().filter(|g| g.text == "H").count(), 2, "{:?}", t.plain_text());
+    assert_eq!(t.glyphs.iter().filter(|g| t.glyph_text(g) == "H").count(), 2, "{:?}", t.plain_text());
     assert_eq!(t.glyphs.len(), 12);
 }
 
@@ -2795,8 +2808,8 @@ fn a_heading_above_a_table_does_not_hide_its_gutter() {
         word(&mut v, qty, 100.0, y, 6.0);
     }
     let t = layout(v);
-    let first = (0..t.glyphs.len()).find(|&i| t.glyphs[i].text == "N").expect("\"Name\"");
-    let last = (0..t.glyphs.len()).find(|&i| t.glyphs[i].text == "7").expect("\"7\"");
+    let first = (0..t.glyphs.len()).find(|&i| t.glyph_text(&t.glyphs[i]) == "N").expect("\"Name\"");
+    let last = (0..t.glyphs.len()).find(|&i| t.glyph_text(&t.glyphs[i]) == "7").expect("\"7\"");
     let x = (t.glyphs[last].rect[0] + t.glyphs[last].rect[2]) / 2.0;
     let rows = t.visual_between(first, last, Some(x)).expect("rows");
     assert_eq!(t.column_text(&rows), "Name\tQty\nApple\t12\nPear\t7");
@@ -2935,7 +2948,7 @@ fn a_point_between_lines_is_not_taken_by_a_far_line_level_with_it() {
     let t = layout(v);
     // y 27: between the right lines (16..26 and 28..38), within the left line at 22..32.
     let i = t.nearest(205.0, 27.0).expect("a glyph");
-    assert!(t.glyphs[i].rect[0] >= 200.0, "took {:?} at {:?}", t.glyphs[i].text, t.glyphs[i].rect);
+    assert!(t.glyphs[i].rect[0] >= 200.0, "took {:?} at {:?}", t.glyph_text(&t.glyphs[i]), t.glyphs[i].rect);
 }
 
 /// The mirror image: a point in the gutter just right of the left column, between two of its
@@ -2952,7 +2965,7 @@ fn a_point_in_the_gutter_is_not_taken_by_the_far_column_level_with_it() {
     let t = layout(v);
     // y 21: between the left lines (10..20 and 22..32), within the right line at 16..26.
     let i = t.nearest(70.0, 21.0).expect("a glyph");
-    assert!(t.glyphs[i].rect[2] <= 64.0, "took {:?} at {:?}", t.glyphs[i].text, t.glyphs[i].rect);
+    assert!(t.glyphs[i].rect[2] <= 64.0, "took {:?} at {:?}", t.glyph_text(&t.glyphs[i]), t.glyphs[i].rect);
 }
 
 /// The same, with the left line level with the point the longest of its column (ragged right):
@@ -2968,7 +2981,7 @@ fn a_long_level_line_does_not_hide_the_gutter_from_its_column() {
     }
     let t = layout(v);
     let i = t.nearest(205.0, 27.0).expect("a glyph");
-    assert!(t.glyphs[i].rect[0] >= 200.0, "took {:?} at {:?}", t.glyphs[i].text, t.glyphs[i].rect);
+    assert!(t.glyphs[i].rect[0] >= 200.0, "took {:?} at {:?}", t.glyph_text(&t.glyphs[i]), t.glyphs[i].rect);
 }
 
 /// An invoice's seal beside its QR code, the code drawn with a barcode font: eight flush rows of
@@ -3015,7 +3028,7 @@ fn a_point_beside_a_barcode_takes_the_text_not_the_code_row() {
     let is_code = |i: usize| t.glyphs[i].rect[2] <= 58.0;
     // Right of "four five six" (ends at 125.4), in the leading below it and level with code row 3.
     let i = t.nearest(120.0, 117.5).expect("a glyph");
-    assert!(!is_code(i), "took the code's {:?} at {:?}", t.glyphs[i].text, t.glyphs[i].rect);
+    assert!(!is_code(i), "took the code's {:?} at {:?}", t.glyph_text(&t.glyphs[i]), t.glyphs[i].rect);
     // Over the code, its row still wins.
     let i = t.nearest(30.0, 117.5).expect("a glyph");
     assert!(is_code(i));
@@ -3057,7 +3070,7 @@ fn prose_left_of_a_table_does_not_hide_its_rows() {
     }
     word(&mut v, "Some unrelated prose", 10.0, 17.0, 6.0);
     let t = layout(v);
-    let at = |c: &str, x: f32| t.glyphs.iter().position(|g| g.text == c && (g.rect[0] - x).abs() < 0.5).expect("a glyph");
+    let at = |c: &str, x: f32| t.glyphs.iter().position(|g| t.glyph_text(g) == c && (g.rect[0] - x).abs() < 0.5).expect("a glyph");
     let (name, two) = (at("N", 200.0), at("2", 296.0));
     let picked = t.visual_between(name, two, Some(t.glyphs[two].rect[2] + 4.0)).expect("rows");
     assert_eq!(t.column_text(&picked), "Name\tQty\nApple\t12");
@@ -3124,19 +3137,18 @@ fn right_to_left_rows_read_right_to_left() {
 #[test]
 fn vertical_lines_keep_reading_order() {
     // Written downwards: the em box's edge towards the next line is its left one.
-    let cell = |t: &str, x: f32, y: f32| TextGlyph {
+    let cell = |t: &str, x: f32, y: f32| RawGlyph {
         text: t.into(),
         rect: [x, y, x + 10.0, y + 10.0],
         quad: [[x, y], [x, y + 10.0], [x + 10.0, y + 10.0], [x + 10.0, y]],
         direction: [0.0, 1.0],
     };
-    let t = PageText {
+    let t = raw_page(
         // Right column 日本 first, then the left column 語文, each top to bottom.
-        glyphs: vec![cell("日", 40.0, 10.0), cell("本", 40.0, 20.0), cell("語", 20.0, 10.0), cell("文", 20.0, 20.0)],
-        line_of: vec![0, 0, 1, 1],
-        space_before: vec![false; 4],
-        truncated: false,
-    };
+        vec![cell("日", 40.0, 10.0), cell("本", 40.0, 20.0), cell("語", 20.0, 10.0), cell("文", 20.0, 20.0)],
+        vec![0, 0, 1, 1],
+        vec![false; 4],
+    );
     let all = t.glyphs_in([0.0, 0.0, 60.0, 40.0]);
     assert_eq!(t.column_text(&all), "日本\n語文");
     // A drag from one vertical column into the next at the same height is not along a row:
@@ -3282,7 +3294,7 @@ fn paragraph_selection_includes_lines_with_footnote_references() {
     );
     assert_eq!(leading_script.plain_text(), "1 See the appendix2 for details");
     let marker = leading_script.glyphs.first().unwrap().rect;
-    let body = leading_script.glyphs.iter().find(|g| g.text == "S").unwrap().rect;
+    let body = leading_script.glyphs.iter().find(|g| leading_script.glyph_text(g) == "S").unwrap().rect;
     let last = leading_script.glyphs.last().unwrap().rect;
     let center = |r: [f32; 4]| ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
     let (start_x, start_y) = center(marker);
@@ -3830,12 +3842,7 @@ fn text_on_a_page_whose_box_has_no_area_is_extracted() {
 /// The glyph under a point is the first whose box holds it, edges included; between glyphs, none.
 #[test]
 fn the_glyph_at_a_point_is_the_first_whose_box_holds_it() {
-    let text = PageText {
-        glyphs: vec![em_box("a", 0.0, 0.0, 10.0, 10.0), em_box("b", 8.0, 0.0, 20.0, 10.0)],
-        line_of: vec![0, 0],
-        space_before: vec![false, false],
-        truncated: false,
-    };
+    let text = raw_page(vec![em_box("a", 0.0, 0.0, 10.0, 10.0), em_box("b", 8.0, 0.0, 20.0, 10.0)], vec![0, 0], vec![false, false]);
     assert_eq!(text.glyph_at(5.0, 5.0), Some(0));
     assert_eq!(text.glyph_at(9.0, 5.0), Some(0), "the first of overlapping boxes");
     assert_eq!(text.glyph_at(20.0, 10.0), Some(1), "an edge is in");
@@ -3889,7 +3896,7 @@ fn a_taken_back_neutral_at_the_edge_of_a_left_to_right_line_keeps_its_place() {
 fn a_mark_reaching_left_of_its_letter_does_not_reorder_overprinting_runs() {
     // A first run "ABCDEF", then a second run drawn back over it, its "c" starting 1 pt right of "A" and the acute on
     // that "c" reaching 1.5 pt left of "A".
-    let mut v: Vec<TextGlyph> =
+    let mut v: Vec<RawGlyph> =
         "ABCDEF".chars().zip(0u8..).map(|(c, k)| em_box(&c.to_string(), 100.0 + 6.0 * f32::from(k), 0.0, 106.0 + 6.0 * f32::from(k), 11.0)).collect();
     v.push(em_box("c", 101.0, 0.0, 107.0, 11.0));
     v.push(em_box("\u{301}", 98.5, 0.0, 102.5, 11.0));
@@ -3921,7 +3928,7 @@ fn a_hebrew_mark_after_a_latin_letter_stays_with_the_hebrew_word() {
 #[test]
 fn marks_do_not_decide_a_lines_direction() {
     let line = |marks: bool| {
-        let mut v: Vec<TextGlyph> =
+        let mut v: Vec<RawGlyph> =
             ["a", "b", "c", "d"].iter().zip(0u8..).map(|(c, k)| em_box(c, 6.0 * f32::from(k), 0.0, 6.0 * f32::from(k) + 6.0, 11.0)).collect();
         let mut x = 27.5;
         for c in ["ו", "ל", "ש"] {
@@ -3949,7 +3956,7 @@ fn marks_do_not_decide_a_lines_direction() {
 #[test]
 fn a_ligature_counts_each_of_its_letters_toward_a_lines_direction() {
     let line = |latin: &[&str]| {
-        let mut v: Vec<TextGlyph> = Vec::new();
+        let mut v: Vec<RawGlyph> = Vec::new();
         let step = 12.0 / latin.len() as f32;
         for (k, t) in latin.iter().enumerate() {
             let x = step * k as f32;
@@ -4014,4 +4021,36 @@ fn an_unattached_alphabetic_mark_reads_with_the_glyphs_at_its_place() {
     }
     let text = layout(v).plain_text();
     assert_eq!(text, "שלום\u{345}ab");
+}
+
+#[test]
+fn a_glyph_keeps_its_text_in_the_page_arena() {
+    let long = "x".repeat(usize::from(u16::MAX) + 128);
+    let parts = ["o", "\u{FB03}", "น้ำ", "", long.as_str()];
+    let mut page = PageText::default();
+    for part in parts {
+        page.push_glyph(part, [0.0; 4], [[0.0; 2]; 4], [1.0, 0.0], 0, false);
+    }
+    assert_eq!(page.glyphs.iter().map(|g| page.glyph_text(g)).collect::<Vec<_>>(), parts);
+}
+
+/// F-04b: a glyph's text is a slice of the page's arena; one whose offsets lie outside it, or
+/// split a character, reads as empty rather than failing.
+#[test]
+fn glyph_text_reads_the_arena_and_tolerates_bad_offsets() {
+    let mut page = PageText::default();
+    page.push_glyph("é", [0.0; 4], [[0.0; 2]; 4], [1.0, 0.0], 0, false);
+    page.push_glyph("ffi", [0.0; 4], [[0.0; 2]; 4], [1.0, 0.0], 0, true);
+    assert_eq!(page.text, "éffi");
+    assert_eq!(page.glyphs.iter().map(|g| page.glyph_text(g)).collect::<Vec<_>>(), ["é", "ffi"]);
+    assert_eq!((page.line_of.len(), page.space_before.len(), page.truncated), (2, 2, false));
+    let bad = [
+        TextGlyph { offset: 1, len: 1, ..page.glyphs[0] },
+        TextGlyph { offset: 4, len: 2, ..page.glyphs[0] },
+        TextGlyph { offset: u32::MAX, len: u32::MAX, ..page.glyphs[0] },
+    ];
+    for g in &bad {
+        assert_eq!(page.glyph_text(g), "", "{g:?}");
+    }
+    assert!(page.heap_bytes() >= page.text.len() + 2 * std::mem::size_of::<TextGlyph>());
 }

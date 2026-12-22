@@ -177,7 +177,7 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Folds a text layer into `hash`: each glyph's text and boxes, then the line and space structure.
 fn hash_text(mut hash: u64, text: &PageText) -> u64 {
     for glyph in &text.glyphs {
-        hash = fnv1a(hash, glyph.text.as_bytes());
+        hash = fnv1a(hash, text.glyph_text(glyph).as_bytes());
         for value in glyph.rect.iter().chain(glyph.quad.iter().flatten()).chain(glyph.direction.iter()) {
             hash = fnv1a(hash, &value.to_bits().to_le_bytes());
         }

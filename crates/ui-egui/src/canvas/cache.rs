@@ -71,6 +71,43 @@ const MAX_CACHED_PAGES: usize = 24;
 /// `MAX_CACHED_PAGES` so raster tuning never silently retunes text memory.
 pub(super) const MAX_CACHED_TEXT_PAGES: usize = 24;
 
+/// While a search is on, text layers are kept up to [`search_text_budget`] bytes, at this much
+/// for each page of the document. Measured on the text fixtures (132 typeset pages), a page's
+/// text takes 123 KB on average and 234 KB at most (70 bytes a glyph), so at 256 KiB a page every
+/// page of a document up to the cap stays while the reader refines the query: a refinement
+/// searches what is kept, and nothing is extracted again.
+const SEARCH_TEXT_BYTES_PER_PAGE: usize = 256 * 1024;
+
+/// The least a search keeps (a short document's dense pages may run past their share).
+const MIN_SEARCH_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most a search keeps: 512 of the densest pages measured, about 1,000 typical ones. Past
+/// it, the pages farthest from the reader go first; they were searched already, so they aren't
+/// asked for again for the same query ([`Find::searched_pages`]), and the Search panel keeps its
+/// excerpts of them ([`Find::excerpts`]). Only a changed query reads them again. Before the
+/// arena, a search kept every page's text without a cap, at about 124 bytes a glyph.
+const MAX_SEARCH_TEXT_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a search budget in place of [`search_text_budget`]'s.
+    pub(super) static SEARCH_TEXT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes of text layers a search keeps on a document of `pages` pages.
+pub(super) fn search_text_budget(pages: usize) -> usize {
+    #[cfg(test)]
+    if let Some(budget) = SEARCH_TEXT_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
+    pages.saturating_mul(SEARCH_TEXT_BYTES_PER_PAGE).clamp(MIN_SEARCH_TEXT_BYTES, MAX_SEARCH_TEXT_BYTES)
+}
+
+/// The bytes a text layer holds.
+fn text_bytes(text: &PageText) -> usize {
+    std::mem::size_of::<PageText>().saturating_add(text.heap_bytes())
+}
+
 pub(super) fn rgba_bytes(width: usize, height: usize) -> usize {
     width.saturating_mul(height).saturating_mul(4)
 }
@@ -210,7 +247,7 @@ impl DocView {
         // took over stays in control. `document_changed` clamps `current`; if the view no longer
         // sits where the automatic choice left it, `follow_page` ends it.
         if let Some(f) = self.find.as_mut() {
-            f.matches.clear();
+            f.forget_searched();
             f.current = None;
         }
     }
@@ -242,6 +279,10 @@ impl DocView {
         self.slow_pages.remove(&page);
         self.texts.remove(&page);
         self.text_failed.remove(&page);
+        // Searched again once its new text comes.
+        if let Some(f) = self.find.as_mut() {
+            f.forget_page(page);
+        }
         self.errors.remove(&page);
         self.cut_pages.remove(&page);
         self.warned_pages.remove(&page);
@@ -556,30 +597,47 @@ impl DocView {
         queue
     }
 
-    /// Drop text layers nothing can still need. Every visited page's text used to stay
-    /// cached for the session. Keep visible, selected and matched pages plus the nearest
-    /// prefetch window; evicted pages re-extract on revisit. (Count window only: unlike
-    /// rasters there is no byte budget here.) While a search is active keep everything:
-    /// demand still wants every page, so evicting would re-request evicted pages each
-    /// frame and churn the workers. Failures are never evicted either: they cost nothing
-    /// to remember, and evicting one would re-request and re-fail it every frame.
+    /// Drop text layers nothing can still need. Every visited page's text used to stay cached
+    /// for the session. Keep visible and selected pages, then the pages nearest the current one:
+    /// [`MAX_CACHED_TEXT_PAGES`] of them, or while a search is on, as many as fit in
+    /// [`search_text_budget`] (matched pages first, and the current match's page before them, as
+    /// going to it centres it by its glyphs). A page the search has read and let go is not asked
+    /// for again for the same query (`plan_renders`). Failures are never evicted either: they
+    /// cost nothing to remember, and evicting one would re-request and re-fail it every frame.
     fn retain_text_layers(&mut self) {
-        if self.texts.len() <= MAX_CACHED_TEXT_PAGES {
+        let searching = self.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty());
+        let budget = search_text_budget(self.page_sizes.len());
+        if !searching && self.texts.len() <= MAX_CACHED_TEXT_PAGES {
             return;
         }
-        if self.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty()) {
+        if searching && self.texts.values().fold(0usize, |sum, t| sum.saturating_add(text_bytes(t))) <= budget {
             return;
         }
         let mut keep: HashSet<usize> = self.frame_visible.clone();
         if let Some(s) = self.selection {
             keep.extend(s.pages());
         }
-        if let Some(f) = self.find.as_ref() {
-            keep.extend(f.matches.iter().map(|(p, _)| *p));
-        }
         let mut rest: Vec<usize> = self.texts.keys().filter(|p| !keep.contains(*p)).copied().collect();
         rest.sort_by_key(|p| p.abs_diff(self.current));
-        keep.extend(rest.into_iter().take(MAX_CACHED_TEXT_PAGES));
+        if !searching {
+            if let Some(f) = self.find.as_ref() {
+                keep.extend(f.matches.iter().map(|(p, _)| *p));
+            }
+            keep.extend(rest.into_iter().take(MAX_CACHED_TEXT_PAGES));
+        } else {
+            let current_match = self.find.as_ref().and_then(|f| f.current.and_then(|c| f.matches.get(c))).map(|(p, _)| *p);
+            let matched: HashSet<usize> = self.find.as_ref().map(|f| f.matches.iter().map(|(p, _)| *p).collect()).unwrap_or_default();
+            // Stable: nearest first within each rank.
+            rest.sort_by_key(|p| (Some(*p) != current_match, !matched.contains(p)));
+            let mut used = keep.iter().filter_map(|p| self.texts.get(p)).fold(0usize, |sum, t| sum.saturating_add(text_bytes(t)));
+            for p in rest {
+                let bytes = self.texts.get(&p).map_or(0, |t| text_bytes(t));
+                if used.saturating_add(bytes) <= budget {
+                    used = used.saturating_add(bytes);
+                    keep.insert(p);
+                }
+            }
+        }
         self.texts.retain(|p, _| keep.contains(p));
     }
 
@@ -716,6 +774,7 @@ impl DocView {
                         let previous = f.current.and_then(|c| f.matches.get(c).cloned());
                         let follow = f.follow_page(self.current);
                         f.set_page_matches(r.request.page, Vec::new());
+                        f.forget_page(r.request.page);
                         match follow {
                             // An automatic choice keeps following its anchor; a failure never
                             // flashes, so the view stays exactly where it was.

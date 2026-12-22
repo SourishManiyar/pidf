@@ -1286,7 +1286,7 @@ pub(crate) fn shown_under_redactions(
         // A page that cannot be read back cannot be confirmed clean.
         let (Some(info), Some(text)) = (pages.get(pi), renderer.render(request).text) else { return Err(RedactError::Unreadable(pi + 1).into()) };
         let rects = rects_of.get(&pi).cloned().unwrap_or_default();
-        for glyph in text.glyphs.iter().filter(|g| !g.text.trim().is_empty()) {
+        for glyph in text.glyphs.iter().filter(|g| !text.glyph_text(g).trim().is_empty()) {
             let [x0, y0, x1, y1] = info.view_rect_to_user(glyph.rect).map(f64::from);
             let area = (x1 - x0) * (y1 - y0);
             if area.is_nan() || area <= 0.0 {

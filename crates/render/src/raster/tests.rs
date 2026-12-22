@@ -2202,7 +2202,7 @@ fn a_symbolic_truetype_font_without_an_encoding_reads_its_glyph_names() {
         pdf.extend(format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
         let mut r = PageRenderer::new(Arc::new(pdf), RenderConfig::default());
         let page = r.filtered_text(0, crate::text::TextFilter::default()).expect("the page has text");
-        page.glyphs.iter().map(|g| g.text.as_str()).collect()
+        page.glyphs.iter().map(|g| page.glyph_text(g)).collect()
     };
     assert_eq!(text_of(""), format!("Solid stateW{uni_char}?<=A"));
     // An encoding says what the codes are, so they read through it.
@@ -10359,7 +10359,8 @@ fn japanese_substitute_spaces_keep_pdf_widths_and_unicode() {
         let mut renderer = PageRenderer::new(Arc::new(pdf), RenderConfig::default());
         let text = renderer.render(RenderRequest { page: 0, kind: RequestKind::Text, ..Default::default() });
         assert!(text.error.is_none(), "{:?}", text.error);
-        let glyphs: String = text.text.unwrap().glyphs.iter().map(|glyph| glyph.text.as_str()).collect();
+        let page = text.text.unwrap();
+        let glyphs: String = page.glyphs.iter().map(|glyph| page.glyph_text(glyph)).collect();
         assert_eq!(glyphs, "日\u{2002}\u{2002}本", "glyph substitution must not rewrite Unicode");
     }
 }
@@ -10414,7 +10415,8 @@ fn a_soft_hyphen_a_substitute_lacks_draws_its_hyphen() {
         let mut renderer = PageRenderer::new(Arc::new(soft), RenderConfig::default());
         let text = renderer.render(RenderRequest { page: 0, kind: RequestKind::Text, ..Default::default() });
         assert!(text.error.is_none(), "{:?}", text.error);
-        let glyphs: String = text.text.unwrap().glyphs.iter().map(|glyph| glyph.text.as_str()).collect();
+        let page = text.text.unwrap();
+        let glyphs: String = page.glyphs.iter().map(|glyph| page.glyph_text(glyph)).collect();
         assert_eq!(glyphs, "\u{ad}", "{base_font}: drawing the hyphen must not rewrite Unicode");
     }
 }

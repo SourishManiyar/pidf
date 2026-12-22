@@ -61,7 +61,9 @@ use cache::{
     rgba_bytes,
 };
 use cache::{OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, TILE_BYTES, scale_tag, tag_scale, texture_bytes, tile_side};
+pub use find::Excerpt;
 pub use find::Find;
+pub(crate) use find::PANEL_RESULTS;
 use find::find_bar;
 pub(crate) use navigation::shortcuts;
 pub(crate) use organize::drop_gap;
@@ -2766,8 +2768,10 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     // Text layers: visible pages for selection, every page while a search is active. (Select All
     // of the document needs no more: shown pages highlight as their text comes, and Copy reads
     // the rest, as text far away is let go to bound memory.)
-    let searching = view.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty());
-    let text_pages = collect_text_pages(info.pages.len(), cur, hand, &visible_now, view.selection, searching, |p| {
+    // A page the search has read is not asked for again for the same query when its text has
+    // been let go under the search's budget (`retain_text_layers`), unless it is shown.
+    let searched = view.find.as_ref().filter(|f| !f.case_query.trim().is_empty()).map(|f| &f.searched_pages);
+    let text_pages = collect_text_pages(info.pages.len(), cur, hand, &visible_now, view.selection, searched, |p| {
         !view.texts.contains_key(p) && !view.text_failed.contains(p)
     });
     queue.extend(text_pages.into_iter().map(|page| RenderRequest {
@@ -2784,8 +2788,9 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
 
 /// The pages whose text layers to ask for, in order, each once: those shown (unless panning by
 /// hand), then those a selection covers (a selection across pages copies and marks every page it
-/// covers, scrolled past or not), then while `searching` every other page from `cur` on, wrapping
-/// round. `need_text` says whether a page lacks its layer. Pages already listed are found in a
+/// covers, scrolled past or not), then while a search is on (`searched`, the pages it has read)
+/// every other page from `cur` on, wrapping round, but those it has read. `need_text` says whether
+/// a page lacks its layer. Pages already listed are found in a
 /// set: a search of a long document lists every page, and looking each up in the list was
 /// quadratic.
 fn collect_text_pages(
@@ -2794,7 +2799,7 @@ fn collect_text_pages(
     hand: bool,
     visible_now: &[usize],
     selection: Option<Selection>,
-    searching: bool,
+    searched: Option<&HashSet<usize>>,
     need_text: impl Fn(&usize) -> bool,
 ) -> Vec<usize> {
     let mut text_pages: Vec<usize> = Vec::new();
@@ -2810,8 +2815,10 @@ fn collect_text_pages(
     if let Some(s) = selection {
         s.pages().filter(|&p| p < page_count).for_each(&mut list);
     }
-    if searching && page_count > 0 {
-        (0..page_count).map(|k| (cur + k) % page_count).for_each(&mut list);
+    if let Some(searched) = searched
+        && page_count > 0
+    {
+        (0..page_count).map(|k| (cur + k) % page_count).filter(|p| !searched.contains(p)).for_each(&mut list);
     }
     text_pages
 }

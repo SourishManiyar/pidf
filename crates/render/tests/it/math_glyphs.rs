@@ -205,7 +205,7 @@ fn the_richer_record_sits_beside_the_text_layer() {
         let text = renderer.filtered_text(0, TextFilter::default()).unwrap();
         let mut mine: Vec<(String, [u32; 4])> =
             page.glyphs.iter().filter(|g| !g.unmapped).map(|g| (g.text.clone().unwrap(), g.rect.map(f32::to_bits))).collect();
-        let mut theirs: Vec<(String, [u32; 4])> = text.glyphs.iter().map(|g| (g.text.clone(), g.rect.map(f32::to_bits))).collect();
+        let mut theirs: Vec<(String, [u32; 4])> = text.glyphs.iter().map(|g| (text.glyph_text(g).to_owned(), g.rect.map(f32::to_bits))).collect();
         mine.sort();
         theirs.sort();
         assert_eq!(mine, theirs, "{name}");

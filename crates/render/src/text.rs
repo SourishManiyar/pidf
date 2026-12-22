@@ -58,11 +58,14 @@ fn quad_contains(quad: &[[f32; 2]; 4], x: f32, y: f32) -> bool {
     positive != negative
 }
 
-/// One glyph on the page.
-#[derive(Clone, Debug, PartialEq)]
+/// One glyph on the page, referencing a UTF-8 slice in [`PageText::text`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextGlyph {
-    /// The glyph's Unicode text: one character, or several for a ligature.
-    pub text: String,
+    /// Byte offset of the glyph's Unicode text in [`PageText::text`].
+    pub offset: u32,
+    /// Byte length of the glyph's Unicode text in [`PageText::text`]: a `u32`, so an `/ActualText`
+    /// cluster longer than 64 KiB is not cut.
+    pub len: u32,
     /// Box in page view space (points, y down): [x0, y0, x1, y1]. The bounding box of `quad`.
     pub rect: [f32; 4],
     /// The glyph's em box in page view space, as it is drawn (rotated, skewed or mirrored): the
@@ -71,6 +74,16 @@ pub struct TextGlyph {
     pub quad: [[f32; 2]; 4],
     /// Unit vector of the writing direction in page view space (`[1, 0]`: left to right).
     pub direction: [f32; 2],
+}
+
+/// Owned glyph record used only while extracting and laying out a page, before packing strings
+/// into [`PageText::text`].
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RawGlyph {
+    pub(super) text: String,
+    pub(super) rect: [f32; 4],
+    pub(super) quad: [[f32; 2]; 4],
+    pub(super) direction: [f32; 2],
 }
 
 /// `s` folded for case-insensitive search, one character for one character.
@@ -82,15 +95,17 @@ pub struct TextGlyph {
 /// four are treated as one letter; this only adds matches where an `ı` or `İ` is involved.
 /// Greek sigma's normal and word-final forms (`σ`/`ς`) both fold to `σ`, as does `Σ`.
 pub fn fold_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            'I' | 'i' | '\u{130}' | '\u{131}' => out.push('i'),
-            'Σ' | 'σ' | 'ς' => out.push('σ'),
-            _ => out.extend(c.to_lowercase()),
-        }
+    s.chars().flat_map(fold_char).collect()
+}
+
+/// `c` folded as [`fold_case`] folds it.
+fn fold_char(c: char) -> std::char::ToLowercase {
+    match c {
+        '\u{130}' | '\u{131}' => 'i',
+        'ς' => 'σ',
+        _ => c,
     }
-    out
+    .to_lowercase()
 }
 
 /// Byte ranges in `text` where `needle` occurs, with the find bar's rules ([`PageText::find_opts`]):
@@ -105,6 +120,9 @@ pub fn find_in_text(text: &str, needle: &str, case_sensitive: bool, whole_words:
 /// The text of one page, in content order, with line structure.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageText {
+    /// Contiguous UTF-8 arena holding every glyph's text, indexed by [`TextGlyph::offset`] and
+    /// [`TextGlyph::len`].
+    pub text: String,
     pub glyphs: Vec<TextGlyph>,
     /// For each glyph: its line index (lines are in reading order, top to bottom).
     pub line_of: Vec<u32>,
@@ -120,6 +138,44 @@ impl PageText {
         self.glyphs.is_empty()
     }
 
+    /// The Unicode text of `glyph`: one character, or several for a ligature or `/ActualText`.
+    #[inline]
+    pub fn glyph_text(&self, glyph: &TextGlyph) -> &str {
+        let start = glyph.offset as usize;
+        let Some(end) = start.checked_add(glyph.len as usize) else { return "" };
+        self.text.get(start..end).unwrap_or("")
+    }
+
+    /// Appends a glyph: its text to the page's arena, its boxes, line and word gap to the parallel
+    /// lists. The arena is addressed with `u32` offsets; a glyph whose text would take it past
+    /// that (4 GiB of text on one page, far beyond what extraction's content budget lets a page
+    /// draw) keeps its place and boxes with no text, and the page is marked [`Self::truncated`],
+    /// as for content cut at the interpreter's limits.
+    pub fn push_glyph(&mut self, text: &str, rect: [f32; 4], quad: [[f32; 2]; 4], direction: [f32; 2], line: u32, space_before: bool) {
+        let (offset, len) = match (u32::try_from(self.text.len()), u32::try_from(text.len())) {
+            (Ok(offset), Ok(len)) if offset.checked_add(len).is_some() => {
+                self.text.push_str(text);
+                (offset, len)
+            }
+            _ => {
+                self.truncated = true;
+                (0, 0)
+            }
+        };
+        self.glyphs.push(TextGlyph { offset, len, rect, quad, direction });
+        self.line_of.push(line);
+        self.space_before.push(space_before);
+    }
+
+    /// Approximate heap bytes owned by this page text (UTF-8 arena + parallel vector capacities).
+    pub fn heap_bytes(&self) -> usize {
+        self.text
+            .capacity()
+            .saturating_add(self.glyphs.capacity().saturating_mul(std::mem::size_of::<TextGlyph>()))
+            .saturating_add(self.line_of.capacity().saturating_mul(std::mem::size_of::<u32>()))
+            .saturating_add(self.space_before.capacity().saturating_mul(std::mem::size_of::<bool>()))
+    }
+
     /// Text of glyphs `range` with spaces and line breaks reconstructed.
     pub fn text_of(&self, range: std::ops::Range<usize>) -> String {
         let mut s = String::new();
@@ -133,7 +189,7 @@ impl PageText {
                     s.push(' ');
                 }
             }
-            s.push_str(&g.text);
+            s.push_str(self.glyph_text(g));
             prev_line = Some(self.line_of[i]);
         }
         s
@@ -175,7 +231,7 @@ impl PageText {
                 chars.push(' ');
                 owner.push(None);
             }
-            for c in g.text.chars() {
+            for c in self.glyph_text(g).chars() {
                 chars.push(if c.is_whitespace() { ' ' } else { c });
                 owner.push(Some(i));
             }
@@ -281,7 +337,7 @@ impl PageText {
     /// gaps, blank glyphs and line ends.
     pub fn word_at(&self, i: usize) -> Option<(usize, usize)> {
         self.glyphs.get(i)?;
-        let blank = |k: usize| self.glyphs.get(k).is_none_or(|g| g.text.trim().is_empty());
+        let blank = |k: usize| self.glyphs.get(k).is_none_or(|g| self.glyph_text(g).trim().is_empty());
         // Glyph `k` (≥ 1) follows glyph `k - 1` with no word gap or line break between them.
         let joined = |k: usize| !self.space_before.get(k).copied().unwrap_or(true) && self.line_of.get(k - 1) == self.line_of.get(k);
         let mut first = i;
@@ -424,7 +480,7 @@ impl PageText {
             self.glyphs_in([a.rect[0].min(h.rect[0]), top, a.rect[2].max(h.rect[2]), bottom])
         } else {
             // Rows run left to right from the upper end; other writing keeps reading order.
-            let ltr = |g: &TextGlyph| g.direction[0] > 0.0 && g.direction[1].abs() <= WORD_GAP && !g.text.chars().any(is_rtl);
+            let ltr = |g: &TextGlyph| g.direction[0] > 0.0 && g.direction[1].abs() <= WORD_GAP && !self.glyph_text(g).chars().any(is_rtl);
             if !ltr(upper) || !ltr(lower) {
                 return None;
             }
@@ -438,7 +494,7 @@ impl PageText {
             let right = if other_column { f32::INFINITY } else { a1.max(b1).max(pointer.unwrap_or(f32::NEG_INFINITY)) };
             let mut lines: BTreeMap<u32, (f32, f32)> = BTreeMap::new();
             for (g, &l) in self.glyphs.iter().zip(&self.line_of) {
-                if (top..=bottom).contains(&centre(g)) && !g.text.trim().is_empty() {
+                if (top..=bottom).contains(&centre(g)) && !self.glyph_text(g).trim().is_empty() {
                     let span = lines.entry(l).or_insert((f32::INFINITY, f32::NEG_INFINITY));
                     *span = (span.0.min(g.rect[0]), span.1.max(g.rect[2]));
                 }
@@ -509,7 +565,7 @@ impl PageText {
         let mut ink: Vec<(f32, f32, f32, f32)> = glyphs
             .iter()
             .filter_map(|&i| self.glyphs.get(i))
-            .filter(|g| !g.text.trim().is_empty())
+            .filter(|g| !self.glyph_text(g).trim().is_empty())
             .map(|g| ((g.rect[1] + g.rect[3]) / 2.0, g.rect[0], g.rect[2], g.rect[3] - g.rect[1]))
             .collect();
         ink.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -596,7 +652,7 @@ impl PageText {
     fn running_text_beside(&self, (g0, g1): (f32, f32), lo: f32, hi: f32, top: f32, bottom: f32) -> bool {
         let mut lines: BTreeMap<u32, [f32; 4]> = BTreeMap::new();
         for (g, &l) in self.glyphs.iter().zip(&self.line_of) {
-            if (top..=bottom).contains(&((g.rect[1] + g.rect[3]) / 2.0)) && !g.text.trim().is_empty() {
+            if (top..=bottom).contains(&((g.rect[1] + g.rect[3]) / 2.0)) && !self.glyph_text(g).trim().is_empty() {
                 lines.entry(l).and_modify(|r| union(r, &g.rect)).or_insert(g.rect);
             }
         }
@@ -650,7 +706,7 @@ impl PageText {
         let line = self.glyphs.get(first..=last)?;
         let span = |inked: bool| {
             line.iter()
-                .filter(|g| !inked || !g.text.trim().is_empty())
+                .filter(|g| !inked || !self.glyph_text(g).trim().is_empty())
                 .fold((f32::INFINITY, f32::NEG_INFINITY), |(x0, x1), g| (x0.min(g.rect[0]), x1.max(g.rect[2])))
         };
         Some(Some(span(true)).filter(|(x0, x1)| x0 <= x1).unwrap_or_else(|| span(false)))
@@ -713,7 +769,7 @@ impl PageText {
                 if prev.is_some() && gap {
                     s.push(' ');
                 }
-                s.push_str(&g.text);
+                s.push_str(self.glyph_text(g));
                 prev = Some(i);
             }
             s
@@ -736,7 +792,7 @@ impl PageText {
                 _ => rows.push((bb[1], bb[3], vec![k])),
             }
         }
-        let rtl = |members: &[usize]| members.iter().any(|&i| self.glyphs.get(i).is_some_and(|g| g.text.chars().any(is_rtl)));
+        let rtl = |members: &[usize]| members.iter().any(|&i| self.glyphs.get(i).is_some_and(|g| self.glyph_text(g).chars().any(is_rtl)));
         let mut out = Vec::with_capacity(rows.len());
         for (_, _, mut members) in rows {
             let right_to_left = members.iter().all(|&k| lines.get(k).is_some_and(|(m, _)| rtl(m)));

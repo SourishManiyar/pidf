@@ -108,15 +108,13 @@ fn web_uri(chars: &[char], range: std::ops::Range<usize>, uri: String) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pidf_render::TextGlyph;
 
     /// One line of text, a glyph per character, 6 points apart; `\n` starts the next line.
     fn page_text(s: &str) -> PageText {
-        let mut glyphs = Vec::new();
+        let mut text = PageText::default();
         let (mut line, mut x) = (0u32, 0.0f32);
-        let mut line_of = Vec::new();
-        let mut space_before = Vec::new();
         let mut gap = false;
+        let mut utf8 = [0u8; 4];
         for c in s.chars() {
             if c == '\n' {
                 (line, x, gap) = (line + 1, 0.0, false);
@@ -128,17 +126,10 @@ mod tests {
             }
             let y = 10.0 + line as f32 * 20.0;
             let rect = [x, y, x + 6.0, y + 12.0];
-            glyphs.push(TextGlyph {
-                text: c.to_string(),
-                rect,
-                quad: [[x, y + 12.0], [x + 6.0, y + 12.0], [x + 6.0, y], [x, y]],
-                direction: [1.0, 0.0],
-            });
-            line_of.push(line);
-            space_before.push(gap);
+            text.push_glyph(c.encode_utf8(&mut utf8), rect, [[x, y + 12.0], [x + 6.0, y + 12.0], [x + 6.0, y], [x, y]], [1.0, 0.0], line, gap);
             (x, gap) = (x + 6.0, false);
         }
-        PageText { glyphs, line_of, space_before, truncated: false }
+        text
     }
 
     fn uris(s: &str) -> Vec<String> {
@@ -303,14 +294,24 @@ mod tests {
     }
 
     /// `text` with glyph `i` and the one after it drawn as one glyph carrying both characters.
-    fn merged(mut text: PageText, i: usize) -> PageText {
-        let next = text.glyphs.remove(i + 1);
-        text.line_of.remove(i + 1);
-        text.space_before.remove(i + 1);
-        let g = &mut text.glyphs[i];
-        g.text.push_str(&next.text);
-        g.rect[2] = next.rect[2];
-        text
+    fn merged(text: PageText, i: usize) -> PageText {
+        let mut out = PageText::default();
+        let mut k = 0;
+        while k < text.glyphs.len() {
+            let g = text.glyphs[k];
+            if k == i {
+                let next = text.glyphs[k + 1];
+                let combined = format!("{}{}", text.glyph_text(&g), text.glyph_text(&next));
+                let mut rect = g.rect;
+                rect[2] = next.rect[2];
+                out.push_glyph(&combined, rect, g.quad, g.direction, text.line_of[k], text.space_before[k]);
+                k += 2;
+            } else {
+                out.push_glyph(text.glyph_text(&g), g.rect, g.quad, g.direction, text.line_of[k], text.space_before[k]);
+                k += 1;
+            }
+        }
+        out
     }
 
     #[test]
@@ -331,7 +332,7 @@ mod tests {
         let many = "a@example.org ".repeat(MAX_TEXT_LINKS_PER_PAGE + 5);
         assert_eq!(find_text_links(&page_text(&many)).len(), MAX_TEXT_LINKS_PER_PAGE);
         let mut big = page_text("https://example.com");
-        let filler = big.glyphs[0].clone();
+        let filler = big.glyphs[0];
         big.glyphs.resize(MAX_TEXT_LINK_GLYPHS + 1, filler);
         big.line_of.resize(MAX_TEXT_LINK_GLYPHS + 1, 0);
         big.space_before.resize(MAX_TEXT_LINK_GLYPHS + 1, false);

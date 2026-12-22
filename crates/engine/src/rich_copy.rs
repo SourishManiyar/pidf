@@ -76,10 +76,10 @@ impl crate::Document {
                 }
             }
             let style = found.and_then(|k| blocks.get(k)).map(|s| &s.style);
-            if !b.push(&g.text, style.unwrap_or(&ClipStyle::default())) {
+            if !b.push(text.glyph_text(g), style.unwrap_or(&ClipStyle::default())) {
                 break;
             }
-            prev = Some((line, found, g.rect, g.text.ends_with('-')));
+            prev = Some((line, found, g.rect, text.glyph_text(g).ends_with('-')));
         }
         Ok(finish(b, incomplete))
     }
@@ -382,7 +382,7 @@ mod tests {
         let bytes = Arc::new(pidf_cos::write_full(&cos, &Default::default()).unwrap());
         let mut s = Session::new();
         let id = s.open("locked.pdf", None, bytes, None).unwrap();
-        let text = pidf_render::PageText { glyphs: Vec::new(), line_of: Vec::new(), space_before: Vec::new(), truncated: false };
+        let text = pidf_render::PageText::default();
         let err = s.get(id).unwrap().rich_copy(0, &text, &[]).unwrap_err();
         assert!(matches!(err, crate::EditError::NotPermitted(_)), "{err:?}");
     }

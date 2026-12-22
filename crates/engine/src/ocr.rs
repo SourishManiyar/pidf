@@ -175,7 +175,7 @@ pub(crate) fn own_text(r: &mut PageRenderer, page: usize) -> Result<pidf_render:
 /// Whether `page` has text of its own ([`own_text`]). A stamp drawn as outlines on a scan still
 /// leaves the scan to read; its words are not read twice, since they count as already on the page.
 fn has_own_text(r: &mut PageRenderer, page: usize) -> bool {
-    own_text(r, page).is_ok_and(|t| t.glyphs.iter().any(|g| !g.text.trim().is_empty()))
+    own_text(r, page).is_ok_and(|t| t.glyphs.iter().any(|g| !t.glyph_text(g).trim().is_empty()))
 }
 
 /// How much of `word` the `text` boxes cover, from 0 to 1. Boxes are `[x0, y0, x1, y1]` in page
@@ -659,7 +659,7 @@ pub struct OcrJob {
 /// A page's "has text" probe for skip-text: at least one non-blank text run. A failed probe
 /// (the text layer could not be read) never enables a skip.
 fn page_has_text(text: Option<&Arc<pidf_render::PageText>>) -> bool {
-    text.is_some_and(|t| t.glyphs.iter().any(|g| !g.text.trim().is_empty()))
+    text.is_some_and(|t| t.glyphs.iter().any(|g| !t.glyph_text(g).trim().is_empty()))
 }
 
 /// The widest region rendered as a tile: the renderer's tiles are at most this many pixels a
@@ -807,7 +807,7 @@ impl OcrSteps {
         let existing: Vec<[f32; 4]> = r
             .render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() })
             .text
-            .map(|t| t.glyphs.iter().filter(|g| !g.text.trim().is_empty()).map(|g| g.rect).collect())
+            .map(|t| t.glyphs.iter().filter(|g| !t.glyph_text(g).trim().is_empty()).map(|g| g.rect).collect())
             .unwrap_or_default();
         if settings.skip_text_pages && !settings.force_ocr && !existing.is_empty() && has_own_text(r, page) {
             return Err(skip("the page already contains text"));
@@ -1402,7 +1402,7 @@ impl Session {
         let mut r = PageRenderer::new(doc.bytes.clone(), config);
         if let Ok(own) = own_text(&mut r, page) {
             let glyphs: Vec<usize> =
-                own.glyphs_in(region).into_iter().filter(|&i| own.glyphs.get(i).is_some_and(|g| !g.text.trim().is_empty())).collect();
+                own.glyphs_in(region).into_iter().filter(|&i| own.glyphs.get(i).is_some_and(|g| !own.glyph_text(g).trim().is_empty())).collect();
             if !glyphs.is_empty() {
                 return Ok(AreaJob::Text(own.column_text(&glyphs)));
             }
@@ -1431,7 +1431,7 @@ mod tests {
             own_text(&mut r, 0).unwrap()
         };
         let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-        for g in own.glyphs.iter().filter(|g| !g.text.trim().is_empty()) {
+        for g in own.glyphs.iter().filter(|g| !own.glyph_text(g).trim().is_empty()) {
             b = [b[0].min(g.rect[0]), b[1].min(g.rect[1]), b[2].max(g.rect[2]), b[3].max(g.rect[3])];
         }
         let png = export::Exporter::new(s.get(tid).unwrap()).png(0, 300.0).unwrap();
@@ -1609,10 +1609,14 @@ mod tests {
         assert!((0.0..=1.0).contains(&c), "{c}");
     }
     use crate::tests::fixture;
-    use pidf_render::TextGlyph;
 
-    fn glyph(text: &str) -> TextGlyph {
-        TextGlyph { text: text.into(), rect: [0.0, 0.0, 1.0, 1.0], quad: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], direction: [1.0, 0.0] }
+    /// A page of one-box glyphs with these texts.
+    fn glyphs(texts: &[&str]) -> pidf_render::PageText {
+        let mut page = pidf_render::PageText::default();
+        for t in texts {
+            page.push_glyph(t, [0.0, 0.0, 1.0, 1.0], [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [1.0, 0.0], 0, false);
+        }
+        page
     }
 
     /// The skip-text probe: at least one non-blank run; blank-only or missing text never
@@ -1622,9 +1626,9 @@ mod tests {
         let none: Option<Arc<pidf_render::PageText>> = None;
         assert!(!page_has_text(none.as_ref()), "a failed probe never enables a skip");
         assert!(!page_has_text(Some(Arc::new(pidf_render::PageText::default())).as_ref()));
-        let blank = pidf_render::PageText { glyphs: vec![glyph(" "), glyph("")], ..Default::default() };
+        let blank = glyphs(&[" ", ""]);
         assert!(!page_has_text(Some(Arc::new(blank)).as_ref()));
-        let has = pidf_render::PageText { glyphs: vec![glyph(" "), glyph("a")], ..Default::default() };
+        let has = glyphs(&[" ", "a"]);
         assert!(page_has_text(Some(Arc::new(has)).as_ref()));
     }
 

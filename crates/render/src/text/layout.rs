@@ -3,7 +3,7 @@ use super::order::{
     NONE, REDRAW_CANDIDATES, Run, SAME_LINE_GAP, Scratch, Seg, fingerprint, ink_of, is_script_on, mark_barcode_rows, measure_cluster_gaps,
     place_glyphs, redraws, restarts_run, reverse_rtl, same_line,
 };
-use super::{HashMap, PageText, TextGlyph};
+use super::{HashMap, PageText, RawGlyph};
 
 /// Glyphs in reading order, as indices into the page's glyphs, with their lines and word gaps.
 pub(super) struct Flow {
@@ -19,7 +19,7 @@ pub(super) struct Flow {
 /// Lay out the page's glyphs `ids`, giving each the box at the same position in `rects`.
 pub(super) fn arrange_flow(glyphs: &[Drawn], ids: Vec<usize>, rects: Vec<[f32; 4]>, quarter: Option<u8>) -> Flow {
     let top = ids.iter().filter_map(|&i| glyphs.get(i)).map(|g| g.2.rect[1]).fold(f32::INFINITY, f32::min);
-    let framed: Vec<TextGlyph> = ids.iter().zip(rects).filter_map(|(&i, rect)| glyphs.get(i).map(|g| TextGlyph { rect, ..g.2.clone() })).collect();
+    let framed: Vec<RawGlyph> = ids.iter().zip(rects).filter_map(|(&i, rect)| glyphs.get(i).map(|g| RawGlyph { rect, ..g.2.clone() })).collect();
     let (order, line_of, space_before) = arrange(&framed);
     let ids = order.into_iter().filter_map(|k| ids.get(k).copied()).collect();
     Flow { top, quarter, ids, line_of, space_before }
@@ -122,7 +122,7 @@ const MARK_REACH: f32 = 0.3;
 /// content stream draws it here. The mark then stays after `p` in reading order however far its
 /// own box sits along the line; sorting by x alone moved a Thai tone mark that starts a hair past
 /// its base's advance after the next letter (#6517).
-fn rides_on(p: &TextGlyph, m: &TextGlyph) -> bool {
+fn rides_on(p: &RawGlyph, m: &RawGlyph) -> bool {
     let reach = MARK_REACH * (m.rect[3] - m.rect[1]).max(0.1);
     is_mark(&m.text)
         && p.text.chars().any(|c| !c.is_whitespace())
@@ -138,12 +138,12 @@ const MARK_RISE: f32 = 1.0;
 
 /// Whether glyph `m`, drawn right after glyph `p` (a letter, or a mark riding on letter `a`), rides on that cluster:
 /// on `p` itself, or, for a mark stacked on another one, on its letter `a`.
-fn rides_on_cluster(glyphs: &[&TextGlyph], p: usize, a: usize, m: &TextGlyph) -> bool {
+fn rides_on_cluster(glyphs: &[&RawGlyph], p: usize, a: usize, m: &RawGlyph) -> bool {
     glyphs.get(p).is_some_and(|pg| rides_on(pg, m)) || (a != p && glyphs.get(a).is_some_and(|ag| rides_on(ag, m)))
 }
 
 /// Glyph `i` continues the run of glyph `i - 1`: when it is a combining mark on that glyph's cluster, it joins it.
-fn attach_mark(glyphs: &[&TextGlyph], anchor: &mut [usize], i: usize) {
+fn attach_mark(glyphs: &[&RawGlyph], anchor: &mut [usize], i: usize) {
     let Some(p) = i.checked_sub(1) else { return };
     let Some(&a) = anchor.get(p) else { return };
     if let Some(mg) = glyphs.get(i)
@@ -192,16 +192,28 @@ pub(super) fn union(a: &mut [f32; 4], b: &[f32; 4]) {
 ///    after a space (a label and its value, words drawn out of order or in another size). A block of
 ///    several lines does so only after a one-line block narrower than [`SAME_LINE_GAP`] heights (a
 ///    label): beside a wider one, or the last line of a column, it is the next column.
-pub fn layout(glyphs: Vec<TextGlyph>) -> PageText {
+pub fn layout(page: &PageText) -> PageText {
+    let raw: Vec<RawGlyph> =
+        page.glyphs.iter().map(|g| RawGlyph { text: page.glyph_text(g).to_owned(), rect: g.rect, quad: g.quad, direction: g.direction }).collect();
+    layout_raw(raw)
+}
+
+/// [`layout`] of the glyphs extraction collects.
+pub(super) fn layout_raw(glyphs: Vec<RawGlyph>) -> PageText {
     let (order, line_of, space_before) = arrange(&glyphs);
-    let mut slots: Vec<Option<TextGlyph>> = glyphs.into_iter().map(Some).collect();
+    let mut slots: Vec<Option<RawGlyph>> = glyphs.into_iter().map(Some).collect();
+    let mut out = PageText::default();
     // Each glyph is emitted exactly once.
-    let glyphs = order.iter().filter_map(|i| slots.get_mut(*i).and_then(Option::take)).collect();
-    PageText { glyphs, line_of, space_before, truncated: false }
+    for ((i, line), space) in order.into_iter().zip(line_of).zip(space_before) {
+        if let Some(g) = slots.get_mut(i).and_then(Option::take) {
+            out.push_glyph(&g.text, g.rect, g.quad, g.direction, line, space);
+        }
+    }
+    out
 }
 
 /// [`layout`] as the reading order of indices into `glyphs`, with each one's line and word gap.
-fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
+fn arrange(glyphs: &[RawGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
     // Drop "fake bold" duplicates: the same character redrawn at (almost) the same place. A redraw
     // also overlaps most of its own width: a narrow letter in condensed text (80 Tz and below) sits
     // closer than a fifth of its height to its double, as the second "l" of "Alle" (#1467), and
@@ -222,7 +234,7 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
         }
     }
     let kept: Vec<usize> = (0..glyphs.len()).filter(|i| keep[*i]).collect();
-    let glyphs: Vec<&TextGlyph> = kept.iter().map(|i| &glyphs[*i]).collect();
+    let glyphs: Vec<&RawGlyph> = kept.iter().map(|i| &glyphs[*i]).collect();
     let n = glyphs.len();
     if n == 0 {
         return Default::default();

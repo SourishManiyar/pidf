@@ -1331,26 +1331,27 @@ pub(crate) fn words_with(text: &pidf_render::PageText, map: impl Fn(f32, f32) ->
     let mut last_under = false;
     for (i, g) in text.glyphs.iter().enumerate() {
         let line = text.line_of.get(i).copied().unwrap_or(0);
-        if g.text.trim().is_empty() {
+        let glyph = text.glyph_text(g);
+        if glyph.trim().is_empty() {
             gap = true;
             continue;
         }
-        let under = g.text.chars().all(|c| c == '_');
+        let under = glyph.chars().all(|c| c == '_');
         #[cfg(test)]
-        UNDERSCORE_CHARS_READ.with(|n| n.set(n.get() + g.text.len()));
+        UNDERSCORE_CHARS_READ.with(|n| n.set(n.get() + glyph.len()));
         let breaks = words.is_empty() || gap || line != last_line || text.space_before.get(i).copied().unwrap_or(false) || last_under != under;
         gap = false;
         last_line = line;
         match words.last_mut() {
             Some((w, r)) if !breaks => {
-                w.push_str(&g.text);
+                w.push_str(glyph);
                 r[0] = r[0].min(g.rect[0]);
                 r[1] = r[1].min(g.rect[1]);
                 r[2] = r[2].max(g.rect[2]);
                 r[3] = r[3].max(g.rect[3]);
             }
             _ => {
-                words.push((g.text.clone(), g.rect));
+                words.push((glyph.to_owned(), g.rect));
                 last_under = under;
             }
         }
@@ -1523,16 +1524,11 @@ mod review_tests {
     #[test]
     fn a_long_underscore_run_is_read_in_one_pass() {
         let n = 10_000;
-        let glyph = |i: usize, t: &str| pidf_render::TextGlyph {
-            text: t.into(),
-            rect: [i as f32, 0.0, i as f32 + 1.0, 10.0],
-            quad: [[0.0; 2]; 4],
-            direction: [1.0, 0.0],
-        };
-        let mut glyphs: Vec<_> = (0..n).map(|i| glyph(i, "_")).collect();
-        glyphs.push(glyph(n, "x"));
         // Built by hand, not read from a page the renderer cut short, so the text is complete.
-        let text = pidf_render::PageText { line_of: vec![0; glyphs.len()], space_before: vec![false; glyphs.len()], glyphs, truncated: false };
+        let mut text = pidf_render::PageText::default();
+        for i in 0..=n {
+            text.push_glyph(if i < n { "_" } else { "x" }, [i as f32, 0.0, i as f32 + 1.0, 10.0], [[0.0; 2]; 4], [1.0, 0.0], 0, false);
+        }
         UNDERSCORE_CHARS_READ.with(|c| c.set(0));
         let words = words_with(&text, |x, y| [x, y]);
         assert_eq!(words.iter().map(|(w, _)| w.len()).collect::<Vec<_>>(), [n, 1]);

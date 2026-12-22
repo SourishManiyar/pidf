@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use pidf_engine::DocId;
-use pidf_render::{PageText, TextGlyph};
+use pidf_render::PageText;
 
 const BYTE_BUDGET: usize = 64 * 1024 * 1024;
 // Also bound bookkeeping for documents with thousands of empty pages.
@@ -118,12 +118,7 @@ impl TextCache {
 
 // Estimate owned allocations, including spare capacity; bookkeeping has its own page-count cap.
 fn retained_bytes(text: &PageText) -> usize {
-    let arrays = std::mem::size_of::<PageText>()
-        .saturating_add(2 * std::mem::size_of::<usize>())
-        .saturating_add(text.glyphs.capacity().saturating_mul(std::mem::size_of::<TextGlyph>()))
-        .saturating_add(text.line_of.capacity().saturating_mul(std::mem::size_of::<u32>()))
-        .saturating_add(text.space_before.capacity().saturating_mul(std::mem::size_of::<bool>()));
-    text.glyphs.iter().fold(arrays, |sum, glyph| sum.saturating_add(glyph.text.capacity()))
+    std::mem::size_of::<PageText>().saturating_add(2 * std::mem::size_of::<usize>()).saturating_add(text.heap_bytes())
 }
 
 #[cfg(test)]
@@ -133,14 +128,13 @@ mod tests {
     #[test]
     fn budget_counts_owned_capacity_and_lru_is_shared_across_documents() {
         let mut text = PageText::default();
+        text.text.reserve(1000);
         text.glyphs.reserve(32);
         text.line_of.reserve(48);
         text.space_before.reserve(64);
-        let mut word = String::with_capacity(1000);
-        word.push('a');
-        text.glyphs.push(TextGlyph { text: word, rect: [0.0; 4], quad: [[0.0; 2]; 4], direction: [1.0, 0.0] });
+        text.push_glyph("a", [0.0; 4], [[0.0; 2]; 4], [1.0, 0.0], 0, false);
         let cost = retained_bytes(&text);
-        assert!(cost >= 32 * std::mem::size_of::<TextGlyph>() + 48 * 4 + 64 + 1000);
+        assert!(cost >= 32 * std::mem::size_of::<pidf_render::TextGlyph>() + 48 * 4 + 64 + 1000);
         let text = Arc::new(text);
         let version = pidf_cos::Bytes::from(vec![1]);
         let mut cache = TextCache::new(cost * 2);

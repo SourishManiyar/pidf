@@ -26,6 +26,7 @@ mod stroke_zero_end_tangent;
 mod substitute_widths;
 mod symbol_dingbats_width;
 mod symbol_mt_builtin_encoding;
+mod text_digests;
 mod tiling_cell_placement;
 mod type3_text_clip;
 mod widgets_above_annotations;
