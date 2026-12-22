@@ -1,7 +1,8 @@
 //! Digests, public keys (verification everywhere) and private keys (signing).
 //!
 //! Verification uses RustCrypto. RSA private-key operations use `aws-lc-rs` on native targets
-//! (constant-time; ADR-0009: the `rsa` crate is never used for private keys there). ECDSA
+//! built with the `rsa-native` feature (constant-time; ADR-0009: the `rsa` crate is never used
+//! for private keys). Elsewhere they return [`SignError::Unsupported`]. ECDSA
 //! signing uses RustCrypto with deterministic nonces (RFC 6979).
 
 use zeroize::Zeroizing;
@@ -568,10 +569,25 @@ fn ecdsa_rs(sig: &[u8], field_len: usize, notes: &mut Vec<&'static str>) -> Opti
     })
 }
 
+/// Why `what` (an RSA private-key operation) can't be done in this build.
+#[cfg(not(all(feature = "rsa-native", not(target_arch = "wasm32"))))]
+fn no_native_rsa(what: &str) -> SignError {
+    if cfg!(target_arch = "wasm32") {
+        SignError::Unsupported(format!("{what} in the browser (use a P-256 key)"))
+    } else {
+        SignError::Unsupported(format!(
+            "{what} in this build of PiDF: it was built without pidf-sign's `rsa-native` feature, \
+             which release builds have (a P-256 key works)"
+        ))
+    }
+}
+
 enum Inner {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "rsa-native", not(target_arch = "wasm32")))]
     Rsa(aws_lc_rs::signature::RsaKeyPair),
-    #[cfg(target_arch = "wasm32")]
+    /// An RSA key this build can read but not sign with: in the browser, or built without the
+    /// `rsa-native` feature (see [`crate::RSA_NATIVE`]).
+    #[cfg(not(all(feature = "rsa-native", not(target_arch = "wasm32"))))]
     Rsa,
     P256(p256::ecdsa::SigningKey),
     P384(p384::ecdsa::SigningKey),
@@ -625,13 +641,13 @@ impl PrivateKey {
                     [_, n, e, ..] => (n.uint_bytes().to_vec(), e.uint_bytes().to_vec()),
                     _ => return Err(SignError::Malformed("RSAPrivateKey".into())),
                 };
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(all(feature = "rsa-native", not(target_arch = "wasm32")))]
                 let inner = Inner::Rsa(
                     aws_lc_rs::signature::RsaKeyPair::from_pkcs8(info)
                         .or_else(|_| aws_lc_rs::signature::RsaKeyPair::from_der(key.value))
                         .map_err(|e| SignError::Malformed(format!("RSA private key: {e}")))?,
                 );
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(not(all(feature = "rsa-native", not(target_arch = "wasm32"))))]
                 let inner = Inner::Rsa;
                 Ok(PrivateKey { inner, public: PublicKey::Rsa { n, e }, pkcs8: Zeroizing::new(info.to_vec()) })
             }
@@ -667,7 +683,7 @@ impl PrivateKey {
     }
 
     /// A new RSA key (Acrobat's default for a self-signed digital ID is 2048-bit RSA).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "rsa-native", not(target_arch = "wasm32")))]
     pub fn generate_rsa(bits: usize) -> Result<PrivateKey, SignError> {
         use aws_lc_rs::encoding::AsDer;
         use aws_lc_rs::rsa::KeySize;
@@ -682,10 +698,10 @@ impl PrivateKey {
         PrivateKey::from_pkcs8(der.as_ref())
     }
 
-    /// RSA keys are generated only on native targets (ADR-0009).
-    #[cfg(target_arch = "wasm32")]
+    /// RSA keys are generated only on native targets built with `rsa-native` (ADR-0009).
+    #[cfg(not(all(feature = "rsa-native", not(target_arch = "wasm32"))))]
     pub fn generate_rsa(_bits: usize) -> Result<PrivateKey, SignError> {
-        Err(SignError::Unsupported("creating RSA keys in the browser (use a P-256 key)".into()))
+        Err(no_native_rsa("creating RSA keys"))
     }
 
     /// A new P-256 key.
@@ -739,7 +755,7 @@ impl PrivateKey {
             return Err(SignError::Unsupported(format!("{} for new signatures", alg.name())));
         }
         match &self.inner {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "rsa-native", not(target_arch = "wasm32")))]
             Inner::Rsa(kp) => {
                 use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512};
                 let enc: &'static dyn aws_lc_rs::signature::RsaEncoding = match alg {
@@ -751,8 +767,8 @@ impl PrivateKey {
                 kp.sign(enc, &aws_lc_rs::rand::SystemRandom::new(), msg, &mut sig).map_err(|_| SignError::Crypto("RSA signing failed".into()))?;
                 Ok(sig)
             }
-            #[cfg(target_arch = "wasm32")]
-            Inner::Rsa => Err(SignError::Unsupported("RSA signing in the browser".into())),
+            #[cfg(not(all(feature = "rsa-native", not(target_arch = "wasm32"))))]
+            Inner::Rsa => Err(no_native_rsa("signing with an RSA key")),
             Inner::P256(k) => {
                 use p256::ecdsa::signature::hazmat::PrehashSigner;
                 let s: p256::ecdsa::Signature = k.sign_prehash(&alg.digest(&[msg])).map_err(|e| SignError::Crypto(e.to_string()))?;

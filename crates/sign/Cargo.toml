@@ -43,11 +43,25 @@ sha3 = "0.12.0"
 ripemd = "0.2.0"
 ed25519-dalek = "3.0.0"
 
+[features]
+# Signing with, and generating, RSA keys through aws-lc-rs (constant-time, ADR-0009). Off by
+# default so that development builds and `cargo test -p` of the crates above this one skip the
+# aws-lc C build; the shipped binaries (apps/pidf, apps/pidf-cli) turn it on through
+# pidf-engine's `sign-rsa-native`, and a test in each fails if they stop. Without it, reading RSA
+# keys and verifying RSA signatures still work; signing with an RSA key or making one returns
+# `SignError::Unsupported`. It does nothing in the browser, which never signs with RSA.
+rsa-native = ["dep:aws-lc-rs"]
+
 [dev-dependencies]
 pidf-testkit = { workspace = true }
+# This crate's own tests sign with the RSA test IDs (rsa-aes.p12, chain.p12), so they always
+# build with `rsa-native`; crates above it don't, and pidf-engine's tests check the error.
+pidf-sign = { path = ".", features = ["rsa-native"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# RSA private-key operations (ADR-0009), only with the `rsa-native` feature: aws-lc-sys
+# compiles about 69 MB of C with cmake, the largest native build in the workspace.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 getrandom = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]

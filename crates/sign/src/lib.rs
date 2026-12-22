@@ -1,7 +1,8 @@
 //! Digital signatures (execution plan M9; ISO 32000-2 §12.8; ETSI EN 319 142 PAdES).
 //!
 //! - [`der`], [`x509`], [`cms`], [`pkcs12`], [`keys`]: the cryptographic formats, on RustCrypto
-//!   primitives (RSA private-key operations use aws-lc-rs on native targets, ADR-0009).
+//!   primitives (RSA private-key operations use aws-lc-rs on native targets built with the
+//!   `rsa-native` feature, ADR-0009; see [`RSA_NATIVE`]).
 //! - [`pdf`]: signature fields in a document — listing and validating them, and signing
 //!   (PAdES B-B, `ETSI.CAdES.detached`) with an incremental save.
 
@@ -24,6 +25,11 @@ pub mod timestamp;
 #[cfg(target_os = "windows")]
 pub mod windows;
 pub mod x509;
+
+/// Whether this build signs with, and makes, RSA keys (pidf-sign's `rsa-native` feature on a
+/// native target). Without it those return [`SignError::Unsupported`]; reading RSA keys and
+/// verifying RSA signatures work either way. The shipped binaries check it is on.
+pub const RSA_NATIVE: bool = cfg!(all(feature = "rsa-native", not(target_arch = "wasm32")));
 
 pub use der::Time;
 pub use graphic::Graphic;

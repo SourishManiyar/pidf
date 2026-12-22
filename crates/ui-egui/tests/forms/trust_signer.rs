@@ -19,6 +19,7 @@ fn dir() -> std::path::PathBuf {
 }
 
 #[test]
+#[cfg_attr(not(feature = "sign-rsa-native"), ignore = "chain.p12 is an RSA ID: needs --features sign-rsa-native")]
 fn one_click_trust_stores_the_displayed_signer_not_the_embedded_root() {
     let dir = dir();
     let mut h = harness(dir);

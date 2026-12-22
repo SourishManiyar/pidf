@@ -9,7 +9,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pidf-ui-egui = { workspace = true }
+# `sign-rsa-native`: the shipped app signs with RSA keys through aws-lc (ADR-0009);
+# tests/rsa_native.rs fails if it is left out.
+pidf-ui-egui = { workspace = true, features = ["sign-rsa-native"] }
 # `build_info`: the version and compile-time build label for `--version` and the log.
 pidf-engine = { workspace = true }
 # `owner_only`: the --control file is restricted to its user on Windows (#3922).

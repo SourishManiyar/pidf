@@ -8,6 +8,12 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Native RSA signing (pidf-sign's `rsa-native`, aws-lc). Off by default so development builds
+# skip the aws-lc C build; apps/pidf and apps/pidf-cli turn it on, so the shipped app and CLI
+# always have it.
+sign-rsa-native = ["pidf-sign/rsa-native"]
+
 [dependencies]
 craft-docpath = { workspace = true }
 pidf-measure = { workspace = true }

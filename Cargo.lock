@@ -4916,6 +4916,7 @@ dependencies = [
  "pidf-cos",
  "pidf-fonts",
  "pidf-model",
+ "pidf-sign",
  "pidf-testkit",
  "rc2",
  "ripemd",

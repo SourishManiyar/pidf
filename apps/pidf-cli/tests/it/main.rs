@@ -15,6 +15,7 @@ mod options;
 mod owner_password;
 mod render;
 mod root_arguments;
+mod rsa_native;
 mod run_report;
 mod run_root;
 mod split;

@@ -9,6 +9,13 @@ rust-version = "1.95"
 [lints]
 workspace = true
 
+[features]
+# Native RSA signing (pidf-engine's `sign-rsa-native`, aws-lc). Off by default so development
+# builds skip the aws-lc C build; apps/pidf turns it on. Without it, creating an RSA digital ID
+# or signing with one shows pidf-sign's "built without `rsa-native`" error, and the tests that
+# sign with an RSA ID are ignored.
+sign-rsa-native = ["pidf-engine/sign-rsa-native"]
+
 [dependencies]
 edit-session = { workspace = true }
 craft-ui = { workspace = true }

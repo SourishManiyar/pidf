@@ -17,7 +17,14 @@ for s in signatures(&doc, &bytes, &trust) {                                // li
 - **Keys:** RSA, ECDSA P-256 and P-384. Verification uses RustCrypto everywhere. RSA
   private-key operations (signing, key generation) use `aws-lc-rs` on native targets and are
   refused in the browser (ADR-0009: the `rsa` crate's Marvin advisory, RUSTSEC-2023-0071, has
-  no fix, so `rsa` is only used to verify). ECDSA signs with deterministic nonces (RFC 6979).
+  no fix, so `rsa` is only used to verify). `aws-lc-rs` comes with the `rsa-native` feature,
+  off by default so development builds skip its C build: `apps/pidf` and `apps/pidf-cli` turn
+  it on (through `sign-rsa-native` on pidf-ui-egui and pidf-engine) and test that they do, and
+  this crate's own tests always have it. Without it, signing with or making an RSA key returns
+  `SignError::Unsupported` saying so (`pidf_sign::RSA_NATIVE` tells which build this is); reading RSA
+  IDs and verifying RSA signatures work either way. To try RSA signing from a crate's tests,
+  add `--features sign-rsa-native` (pidf-engine, pidf-ui-egui).
+  ECDSA signs with deterministic nonces (RFC 6979).
 - **Signing:** PAdES B-B (`ETSI.CAdES.detached`, signing-certificate-v2, SHA-256/384, no SHA-1).
   An existing unsigned field or a new one (visible with Acrobat's name-and-details appearance,
   or invisible); certification with DocMDP P=1/2/3. A visible signature can show a `Graphic`

@@ -15,7 +15,9 @@ workspace = true
 [dependencies]
 pidf-render = { workspace = true }
 serde_json = { workspace = true }
-pidf-engine = { workspace = true }
+# `sign-rsa-native`: the shipped CLI signs with RSA keys through aws-lc (ADR-0009);
+# tests/it/rsa_native.rs fails if it is left out.
+pidf-engine = { workspace = true, features = ["sign-rsa-native"] }
 pidf-audit = { workspace = true }
 pidf-cos = { workspace = true }
 pidf-preflight = { workspace = true }
