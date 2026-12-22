@@ -36,6 +36,16 @@ use std::rc::Rc;
 
 use pidf_ui_egui::PiDFApp;
 
+/// The app allocates through mimalloc rather than the system's allocator. With glibc's, opening a
+/// PDF left one thread holding about 82 MB it had freed, in a pool glibc never gave back: the app
+/// held 151 MB with 46 MB in use. mimalloc hands freed memory back to the system on its own.
+/// Measured on the same PDF, idle: 265-283 MB resident with glibc, 228 MB with mimalloc; edits on
+/// a 139 MB file took 11-44 ms instead of 45-48 ms, as freed buffers are reused, at the cost of
+/// higher, less even peaks while editing quickly. Built without transparent huge pages
+/// (`no_thp`, Cargo.toml). Declaring it is safe code; the crate keeps its `unsafe` to itself.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(target_os = "macos")]
 mod apple_events;
 mod compositor_gpu;

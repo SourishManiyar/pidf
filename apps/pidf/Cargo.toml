@@ -23,6 +23,11 @@ serde_json = { workspace = true }
 log = { workspace = true }
 # The log timestamp goes through chrono (no hand-rolled calendar code).
 chrono = { workspace = true }
+# The app's memory allocator (src/main.rs): it hands freed memory back to the system, where
+# glibc's kept about 80 MB a thread had freed after opening a file. MIT; compiles one C file.
+# `no_thp`: no transparent huge pages. With them, mimalloc held 209 MB of 2 MB pages it could
+# only give back whole, and the app was larger than with glibc.
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Finder double-click / Open With / Dock drops arrive as Apple events (#73); this small audited

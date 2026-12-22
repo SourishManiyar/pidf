@@ -749,3 +749,33 @@ fn start_up_and_the_panic_hook_never_use_eprintln() {
         offenders.join("\n")
     );
 }
+
+/// The app's allocator (mimalloc, `src/main.rs`) is built without transparent huge pages: a large
+/// buffer, every page of it touched, lies in no huge page. With them (the crate's default, which
+/// asks the kernel for them where it allows `madvise`), mimalloc held 2 MB pages it could only
+/// give back whole, and the app was larger than with glibc. Passes trivially where the kernel never
+/// grants huge pages.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_allocator_takes_no_huge_pages() {
+    let mut buffer = vec![0u8; 32 << 20];
+    for page in buffer.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    let at = buffer.as_ptr() as usize;
+    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
+    let mut inside = false;
+    let mut huge = None;
+    for line in smaps.lines() {
+        if let Some((range, _)) = line.split_once(' ')
+            && let Some((start, end)) = range.split_once('-')
+            && let (Ok(start), Ok(end)) = (usize::from_str_radix(start, 16), usize::from_str_radix(end, 16))
+        {
+            inside = (start..end).contains(&at);
+        } else if inside && let Some(kb) = line.strip_prefix("AnonHugePages:") {
+            huge = kb.split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
+        }
+    }
+    assert_eq!(huge, Some(0), "the buffer's mapping holds huge pages (kB)");
+    assert!(buffer.iter().step_by(4096).all(|b| *b == 1));
+}
