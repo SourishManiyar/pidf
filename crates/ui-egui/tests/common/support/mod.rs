@@ -32,6 +32,39 @@ pub fn step_until(h: &mut Harness<'static, PiDFApp>, mut ready: impl FnMut(&mut 
     }
 }
 
+/// The most frames [`wait_for_opens`] steps, sleeping a little between them: about 30 seconds.
+const OPEN_STEPS: usize = 3_000;
+
+/// Step frames until no document is being opened in the background (F-19: once the window is
+/// live, `open_bytes` and files named by path are prepared by the open worker, and their tab is
+/// added on a later frame), and fail the test, saying what is still waiting, if that takes more
+/// than [`OPEN_STEPS`] frames. Returns at once when nothing is opening, as before the first
+/// frame, where opens finish at once: a test that counted frames after a synchronous open still
+/// sees them. Once it has had to wait, it steps one more frame after the last open finishes and
+/// waits again if that frame started another (a startup file held back while one opened).
+pub fn wait_for_opens(h: &mut Harness<'static, PiDFApp>) {
+    if !h.state().opens_pending() {
+        return;
+    }
+    for _ in 0..OPEN_STEPS {
+        h.step();
+        if !h.state().opens_pending() {
+            h.step();
+            if !h.state().opens_pending() {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!(
+        "documents still opening after {OPEN_STEPS} frames: views={}, active={:?}, password prompt={:?}, toast={:?}",
+        h.state().views.len(),
+        h.state().active,
+        h.state().password_prompt.as_ref().map(|p| &p.name),
+        h.state().toast
+    );
+}
+
 /// Step frames until nothing is waiting to be rendered, and fail the test if that takes over 30
 /// seconds: what a test checks next is on the rendered page.
 pub fn settle(h: &mut Harness<'static, PiDFApp>) {

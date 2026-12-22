@@ -149,6 +149,7 @@ fn applying_redactions_replaces_the_recovery_snapshot_at_once() {
     let s = store("redact");
     let mut h = harness(s.clone());
     h.state_mut().open_bytes("a.pdf", None, fixture(1)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     assert!(h.state_mut().apply_edit(Edit::RotatePages { pages: vec![0], degrees: 90 }));
     h.state_mut().autosave_now();
     assert!(snapshot_holds(&s, b"Confidential"), "the autosave before the redaction holds the page's text");
@@ -290,9 +291,9 @@ fn a_cancelled_recovery_password_does_not_attach_to_the_next_unlocked_document()
     assert!(h.state().password_prompt.is_none());
     assert!(h.state().views.is_empty());
 
-    let app = h.state_mut();
-    app.open_bytes("B.pdf", Some("/docs/B.pdf".into()), encrypted(fixture(1), "pw-b")).unwrap();
-    app.submit_password(Some("pw-b".into()));
+    h.state_mut().open_bytes("B.pdf", Some("/docs/B.pdf".into()), encrypted(fixture(1), "pw-b")).unwrap();
+    crate::support::wait_for_opens(&mut h);
+    h.state_mut().submit_password(Some("pw-b".into()));
     support::wait_until(&mut h, "unlocked B", |app| app.views.len() == 1);
     let app = h.state();
     assert_eq!(app.views.len(), 1);

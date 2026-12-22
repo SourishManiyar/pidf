@@ -1494,6 +1494,7 @@ fn the_table_window_closes_when_its_document_is_left() {
     let mut h = harness();
     let blank = pidf_engine::Session::new().create_blank(300.0, 400.0, 1).unwrap().to_vec();
     h.state_mut().open_bytes("other.pdf", None, blank).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().active = Some(0);
     h.run_steps(4);
     let before = names(&h).len();

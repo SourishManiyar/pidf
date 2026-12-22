@@ -229,6 +229,7 @@ fn the_previews_render_thread_ends_with_the_preview_its_document_or_the_app() {
     wait_stopped(&watch, "closing its document");
 
     h.state_mut().open_bytes("refs.pdf", None, fixture()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().set_option("zoom", "100").unwrap();
     h.run_steps(6);
     let link = the_link(&h);

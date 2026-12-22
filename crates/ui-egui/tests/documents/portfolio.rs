@@ -212,6 +212,7 @@ fn a_deleted_attachment_doesnt_change_which_document_opens() {
 fn read_mode_gives_back_the_panel_the_file_list_replaced() {
     let mut h = opened(portfolio("/Collection << /View /D >>", &[("form.pdf", PAGE)]), true);
     h.state_mut().open_bytes("other.pdf", None, PAGE.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     select(&mut h, 0);
     assert_eq!(h.state().right, Some(RightPanel::Attachments));
@@ -238,6 +239,7 @@ fn an_initial_pdf_named_without_pdf_opens() {
 fn a_panel_picked_in_read_mode_stays_when_the_tab_changes() {
     let mut h = opened(portfolio("/Collection << /View /D >>", &[("form.pdf", PAGE)]), true);
     h.state_mut().open_bytes("other.pdf", None, PAGE.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     select(&mut h, 0);
     assert!(h.state_mut().execute("view.read_mode"));

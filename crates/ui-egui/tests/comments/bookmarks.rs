@@ -242,6 +242,7 @@ fn bookmark_search_is_per_document() {
     h.run_steps(3);
     h.get_by_label("No matches.");
     h.state_mut().open_bytes("second.pdf", None, PAGES.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     add(&mut h, "Second document");
     h.get_by_label("Second document");
@@ -269,6 +270,7 @@ trailer << /Root 1 0 R >>
 %%EOF";
     let mut h = harness();
     h.state_mut().open_bytes("tagged.pdf", None, TAGGED.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     h.get_by_label("Bookmark options").click();
     h.run_steps(2);
@@ -291,6 +293,7 @@ trailer << /Root 1 0 R >>
     assert!(h.state().bookmark_lists.is_empty(), "the editor closed");
     // The command does the same; on a document with nothing to find it says why.
     h.state_mut().open_bytes("plain.pdf", None, PAGES.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert!(h.state_mut().execute("bookmark.create_toc"));
     h.run_steps(1);
@@ -324,6 +327,7 @@ fn wait_for_toc(h: &mut Harness<'static, PiDFApp>) {
 /// anything until the returned sender sends or is dropped.
 fn start_held_toc(h: &mut Harness<'static, PiDFApp>) -> (pidf_engine::DocId, std::sync::mpsc::Sender<()>) {
     h.state_mut().open_bytes("tagged.pdf", None, TAGGED_TWO.to_vec()).unwrap();
+    crate::support::wait_for_opens(h);
     h.run_steps(3);
     let (release, hold) = std::sync::mpsc::channel();
     h.state_mut().toc_hold = Some(hold);
@@ -513,6 +517,7 @@ trailer << /Root 1 0 R >>
 fn new_bookmarks_from_text_styles_from_the_bookmark_options() {
     let mut h = harness();
     h.state_mut().open_bytes("styled.pdf", None, styled_pdf()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     let id = h.state().active.and_then(|i| h.state().views.get(i)).unwrap().id;
     let open = |h: &mut Harness<'static, PiDFApp>| {
@@ -554,6 +559,7 @@ fn new_bookmarks_from_text_styles_from_the_bookmark_options() {
     assert_eq!(h.state().right, Some(pidf_ui_egui::RightPanel::Bookmarks));
     // A document with no text: nothing to choose from.
     h.state_mut().open_bytes("pages.pdf", None, PAGES.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     open(&mut h);
     let message = h.get_by_label("This document has no text to make bookmarks from.").rect();
@@ -651,6 +657,7 @@ trailer << /Root 1 0 R >>
 %%EOF";
     let mut h = harness();
     h.state_mut().open_bytes("outlined.pdf", None, OUTLINED.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     let shown = |h: &Harness<'static, PiDFApp>, t: &str| h.query_by_label(t).is_some();
     assert!(shown(&h, "Closed parent") && shown(&h, "Open parent") && shown(&h, "Uncounted parent"));
@@ -744,6 +751,7 @@ fn cut_copy_and_paste_a_bookmark_subtree_within_and_between_documents() {
     // Into a one-page document: Results' page 3 is not there, so it keeps its place without a
     // destination rather than pointing at the wrong page, and the toast says so.
     h.state_mut().open_bytes("one.pdf", None, ONE_PAGE.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     h.get_by_label("Bookmark options").click();
     h.run_steps(2);
@@ -785,6 +793,7 @@ fn deep_outline_pdf(depth: usize) -> Vec<u8> {
 fn cutting_a_subtree_too_deep_to_copy_keeps_it() {
     let mut h = harness();
     h.state_mut().open_bytes("deep.pdf", None, deep_outline_pdf(40)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     let before = active_outline(&h);
     assert_eq!(before.first().map(|b| b.0.as_str()), Some("Top"));

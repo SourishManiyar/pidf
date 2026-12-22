@@ -625,6 +625,7 @@ fn thumbnails_under_way_finish_on_home_and_in_a_document_tab() {
     h.state_mut().open_combine_tab();
     h.run_steps(1);
     h.state_mut().open_bytes("doc.pdf", None, fixture(1)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(1);
     assert!(h.state().active.is_some());
     assert!(settle(&mut h, |app| app.combine_thumbnails_rendering() == 0 && app.combine_thumbnail_threads_exited()));
@@ -1891,6 +1892,7 @@ fn open_documents_already_in_the_list_are_not_added_again() {
     assert_eq!(names(&h), ["a.pdf", "b.pdf", "report.pdf"], "nothing is added twice");
     // Another report.pdf, opened while the first is listed: a different document all the same.
     h.state_mut().open_bytes("report.pdf", None, fixture(3)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().execute("page.combine");
     h.run_steps(3);
     add_all(&mut h);

@@ -108,6 +108,16 @@ impl PiDFApp {
         self.try_open(name, path, std::sync::Arc::new(bytes), None, activate)
     }
 
+    /// Whether documents are being opened in the background: prepared by the open worker, or
+    /// waiting for room in its queue. For tests and the control channel, which wait for an open
+    /// to finish before going on; always `false` on the web, where opens finish at once.
+    pub fn opens_pending(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return !self.pending_opens.is_empty() || !self.deferred_opens.is_empty();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Hand `request` to the background open worker (started on first use); the result arrives
     /// later as a pending open, under the returned token.
     #[cfg(not(target_arch = "wasm32"))]

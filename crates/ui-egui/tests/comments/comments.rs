@@ -5262,6 +5262,7 @@ fn edit_delete_from_a_native_menu_under_the_full_screen_prompt_leaves_the_commen
         }
         let deck = String::from_utf8(TEXT_FIXTURE.to_vec()).unwrap().replace("/Type /Catalog", "/Type /Catalog /PageMode /FullScreen").into_bytes();
         h.state_mut().open_bytes("deck.pdf", None, deck).expect("the deck opens");
+        crate::support::wait_for_opens(&mut h);
         h.run_steps(3);
         assert!(h.state().pending_full_screen.is_some(), "the full-screen prompt is open");
         let ctx = h.ctx.clone();

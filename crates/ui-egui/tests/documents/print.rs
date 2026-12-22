@@ -127,6 +127,7 @@ fn print_dialog_prints_the_selected_pages() {
     let mut h = harness();
     let bytes = h.state().session.create_blank(200.0, 300.0, 5).unwrap();
     h.state_mut().open_bytes("five.pdf", None, bytes.as_ref().clone()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     let tab = h.state().views.len() - 1;
     // Nothing picked: the whole document, and no "Selected pages" choice.
@@ -181,6 +182,7 @@ fn cut_stack_dialog_previews_saves_and_refuses_duplex() {
     // Ten source pages, generated using the headless engine.
     let bytes = h.state().session.create_blank(200.0, 300.0, 10).unwrap();
     h.state_mut().open_bytes("numbered.pdf", None, bytes.as_ref().clone()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().execute("print.dialog");
     h.run_steps(3);
     h.get_by_label("Multiple").click();
@@ -221,6 +223,7 @@ fn custom_pages_per_sheet_takes_columns_by_rows() {
     let mut h = harness();
     let bytes = h.state().session.create_blank(200.0, 300.0, 4).unwrap();
     h.state_mut().open_bytes("narrow.pdf", None, bytes.as_ref().clone()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().execute("print.dialog");
     h.run_steps(3);
     h.get_by_label("Multiple").click();

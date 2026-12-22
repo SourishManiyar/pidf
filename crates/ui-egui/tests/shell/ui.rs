@@ -154,6 +154,7 @@ fn closed_side_panes_stay_closed_after_a_restart_and_opening_a_pdf() {
     assert!(h.query_by_label_contains("Check the numbers").is_none());
     // Within a session too: another document opens with them closed.
     h.state_mut().open_bytes("again.pdf", None, FIXTURE.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert_eq!(h.state().right, None);
     assert!(!h.state().left_open);
@@ -173,6 +174,7 @@ fn closed_right_panel_stays_closed_for_a_document_asking_for_its_outline() {
     assert_eq!(h.state().right, Some(RightPanel::Comments));
     h.state_mut().choose_right_panel(None);
     h.state_mut().open_bytes("outline.pdf", None, pdf()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert_eq!(h.state().right, None, "the outline request reopened the closed right panel");
     let saved = h.state().persist();
@@ -231,6 +233,7 @@ fn read_mode_rail_buttons_open_their_panels() {
     h.state_mut().right_panel_closed = false;
     let pdf = String::from_utf8(FIXTURE.to_vec()).unwrap().replace("/Outlines 6 0 R", "/Outlines 6 0 R /PageMode /UseOutlines");
     h.state_mut().open_bytes("outline.pdf", None, pdf.into_bytes()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert_eq!(h.state().mode, Mode::Read);
     h.get_by_label("Alpha section");
@@ -330,6 +333,7 @@ fn a_document_asking_for_full_screen_is_asked_about_first() {
     // Asked again for the next such document; Full Screen enters it.
     let again = String::from_utf8(FIXTURE.to_vec()).unwrap().replace("/Outlines 6 0 R", "/Outlines 6 0 R /PageMode /FullScreen").into_bytes();
     h.state_mut().open_bytes("deck2.pdf", None, again).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     h.get_by_label("Full Screen").click();
     h.run_steps(3);
@@ -339,6 +343,7 @@ fn a_document_asking_for_full_screen_is_asked_about_first() {
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
     h.state_mut().open_bytes("plain.pdf", None, FIXTURE.to_vec()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert!(h.query_by_label("Open in Full Screen mode?").is_none() && !h.state().full_screen);
 }
@@ -462,6 +467,7 @@ fn pdfs_open_in_read_and_a_chosen_tool_brings_the_tools_back() {
     assert_eq!((h.state().mode, h.state().quick_tool), (Mode::Edit, QuickTool::EditText));
     // Another PDF opens in Read again, its tool panel kept for when the tools come back.
     h.state_mut().open_bytes("second.pdf", None, FIXTURE.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     assert_eq!((h.state().mode, h.state().quick_tool), (Mode::Read, QuickTool::Select));
     assert!(h.query_by_label("Select (V)").is_none());
@@ -476,6 +482,7 @@ fn opening_into_read_mode_puts_the_tool_down() {
     h.state_mut().set_option("quick", "hand").unwrap();
     assert_eq!(h.state().mode, Mode::AllTools);
     h.state_mut().open_bytes("again.pdf", None, FIXTURE.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert_eq!(h.state().mode, Mode::Read, "the new document opens in Read");
     assert_eq!(h.state().quick_tool, QuickTool::Select, "no tool stays active behind the hidden toolbar");
@@ -534,6 +541,7 @@ fn a_tab_with_an_arabic_file_name_keeps_its_logical_accessible_name() {
     // A name longer than the tab's 28-character limit is cut on a character boundary.
     let long = "واحد اثنين ثلاثة أربعة خمسة ستة سبعة ثمانية.pdf";
     h.state_mut().open_bytes(long, None, FIXTURE.to_vec()).expect("fixture opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     h.get_by_label(long);
 }
@@ -692,6 +700,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
     // sight at the end, so only the left arrow can go further.
     for i in 5..7 {
         h.state_mut().open_bytes(&name(i), None, FIXTURE.to_vec()).unwrap();
+        crate::support::wait_for_opens(&mut h);
     }
     h.run_steps(6);
     assert_eq!((enabled(&h, "Scroll tabs left"), enabled(&h, "Scroll tabs right")), (Some(true), Some(false)));
@@ -706,6 +715,7 @@ fn tabs_shrink_to_fit_then_arrows_step_through_them_and_open_stays_in_sight() {
     // Twenty: Open stays in sight left of the buttons on the right.
     for i in 0..13 {
         h.state_mut().open_bytes(&format!("more-{i:02}.pdf"), None, FIXTURE.to_vec()).unwrap();
+        crate::support::wait_for_opens(&mut h);
     }
     h.run_steps(4);
     let open = h.get_by_label("Open").rect();
@@ -1254,6 +1264,7 @@ fn a_file_combine_does_not_take_is_left_out_of_a_drop_and_named() {
 fn a_pdf_dropped_on_a_document_opens_while_the_combine_tab_waits_behind_it() {
     let mut h = combine_tab_with_one_file();
     h.state_mut().open_bytes("open.pdf", None, FIXTURE.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     assert!(!h.state().combine_showing() && h.state().combine_tab.open);
     let file: egui::DroppedFileHandle = std::sync::Arc::new(Dropped { path: "dropped.pdf".into(), bytes: FIXTURE.to_vec() });

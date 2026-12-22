@@ -416,6 +416,7 @@ fn field_centre(h: &Harness<'static, PiDFApp>) -> Pos2 {
 /// clicking the field.
 fn sign_the_empty_field(h: &mut Harness<'static, PiDFApp>) {
     h.state_mut().open_bytes("form.pdf", None, WITH_FIELD.to_vec()).unwrap();
+    crate::support::wait_for_opens(h);
     h.state_mut().active = Some(1);
     h.run_steps(6);
     let p = field_centre(h);
@@ -487,6 +488,7 @@ fn signing_an_xfa_box_runs_its_signing_scripts_in_the_app() {
     let mut h = harness(dir.clone());
     let bytes = pidf_xfa::fixtures::shell(&pidf_xfa::fixtures::signing_events_template());
     h.state_mut().open_bytes("events.pdf", None, bytes).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().active = Some(1);
     crate::support::settle(&mut h);
     let named = |h: &Harness<'static, PiDFApp>, n: &str| {
@@ -543,6 +545,7 @@ fn cancelling_signing_takes_back_the_presign_scripts_changes() {
     let mut h = harness(dir.clone());
     let bytes = pidf_xfa::fixtures::shell(&pidf_xfa::fixtures::signing_events_template());
     h.state_mut().open_bytes("events.pdf", None, bytes).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().active = Some(1);
     crate::support::settle(&mut h);
     let named = |h: &Harness<'static, PiDFApp>, n: &str| {

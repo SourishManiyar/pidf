@@ -347,6 +347,7 @@ fn group_drags_cancel_on_focus_loss_tab_switch_home_and_modal_dialogs() {
             0 => h.input_mut().focused = false,
             1 => {
                 h.state_mut().open_bytes("other.pdf", None, fixture(false)).unwrap();
+                crate::support::wait_for_opens(&mut h);
             }
             2 => h.state_mut().active = None,
             3 => h.state_mut().dialog = Some(pidf_ui_egui::Dialog::About),
@@ -579,6 +580,7 @@ fn objects_copy_cut_and_paste_with_the_keys_on_the_page_and_into_another_documen
 
     // Into another open document, where it was: exactly over its own copy of the same page.
     h.state_mut().open_bytes("other.pdf", None, fixture(false)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     let other = h.state().active.unwrap();
     assert_eq!(other, 1);

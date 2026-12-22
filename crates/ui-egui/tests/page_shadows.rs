@@ -137,6 +137,7 @@ fn organize_shadows_follow_the_preference() {
 fn checkbox_and_multiple_documents_do_not_edit_pdf_state() {
     let mut h = harness("light");
     h.state_mut().open_bytes("second.pdf", None, pdf()).unwrap();
+    wait_for_opens(&mut h);
     let ids: Vec<_> = h.state().views.iter().map(|v| v.id).collect();
     h.state_mut().session.apply(ids[0], pidf_engine::Edit::SetInfo { key: "Title".into(), value: "Keep existing edits".into() }).unwrap();
     assert!(h.state().session.get(ids[0]).unwrap().dirty);
@@ -188,6 +189,7 @@ fn checkbox_and_multiple_documents_do_not_edit_pdf_state() {
         assert_eq!(h.state_mut().session.save_bytes(*id).unwrap(), *bytes);
     }
     h.state_mut().open_bytes("new.pdf", None, pdf()).unwrap();
+    wait_for_opens(&mut h);
     h.run_steps(2);
     assert!(shadows(&h, false).is_empty());
 }
@@ -350,4 +352,18 @@ fn page_shadow_preference_round_trips_and_ignores_invalid_settings() {
     assert_eq!(enabled(&app), true);
     assert!(app.set_option("show_page_edge_shadows", "maybe").is_err());
     assert_eq!(enabled(&app), true);
+}
+
+/// Step frames until no document is being opened in the background (F-19: once the window is
+/// live, opens are prepared by the open worker and their tab comes on a later frame), failing
+/// after about 30 seconds. Returns at once when nothing is opening.
+fn wait_for_opens(h: &mut Harness<'static, PiDFApp>) {
+    for _ in 0..3_000 {
+        if !h.state().opens_pending() {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("documents still opening after 3000 frames: {} views", h.state().views.len());
 }

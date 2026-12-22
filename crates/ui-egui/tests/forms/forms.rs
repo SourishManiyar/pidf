@@ -875,6 +875,7 @@ fn close_all_saves_text_typed_in_a_tab_that_is_no_longer_active() {
     h.run_steps(2);
     // Another document becomes active while the first one's field still has its draft.
     h.state_mut().open_bytes("other.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     h.state_mut().close_all();
     assert!(h.state().close_request.is_some(), "the first document has an unsaved change");
@@ -1142,6 +1143,7 @@ fn a_save_shortcut_pressed_while_typing_saves_only_the_document_it_was_pressed_i
     assert!(!out.exists(), "⌘S while typing waits a frame for the field");
     // Before the deferred ⌘S runs, another document becomes active.
     h.state_mut().open_bytes("other.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert!(!out.exists(), "the other document is not saved by a shortcut pressed in the first");
     let _ = std::fs::remove_dir_all(&dir);

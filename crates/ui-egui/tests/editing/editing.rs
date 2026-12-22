@@ -1048,7 +1048,9 @@ fn opening_documents_without_a_path_still_open_twice() {
     let bytes = fixture(1);
     let mut h = session_harness(|_| {});
     h.state_mut().open_bytes("copy.pdf", None, bytes.clone()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().open_bytes("copy.pdf", None, bytes).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     assert_eq!(h.state().views.len(), 2, "bytes have no path to compare (attachments, conversions)");
 }
@@ -2341,6 +2343,7 @@ fn page_grid_size_is_remembered_for_every_document_and_restart() {
     h.run_steps(3);
     assert_eq!(grid_zoom(&h), 1.25);
     h.state_mut().open_bytes("other.pdf", None, fixture(2)).expect("second fixture opens");
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().set_option("organize", "on").unwrap();
     h.run_steps(4);
     let other = h.state().active.expect("the new document is active");
@@ -5209,9 +5212,11 @@ fn the_format_panel_takes_any_scale_and_character_spacing() {
     // Saved and reopened, the paragraph is as wide as the engine draws it with those values.
     let bytes = h.state().session.save_bytes(id).unwrap();
     h.state_mut().open_bytes("reference.pdf", None, fixture(1)).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     let style = pidf_engine::BlockStyle { scale: Some(250.0), char_spacing: Some(-2.0), ..Default::default() };
     assert!(h.state_mut().apply_edit(pidf_engine::Edit::EditTextBlock { page: 0, block: 0, text: "Page 1".into(), style }));
     h.state_mut().open_bytes("saved.pdf", None, bytes.as_ref().clone()).expect("the saved file opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     let (reference, saved) = (width(&h, 1), width(&h, 2));
     assert!(saved > plain * 1.5, "250 % widens it: {plain} → {saved}");
@@ -8561,6 +8566,7 @@ fn page_properties_does_not_apply_to_another_active_document() {
     h.get_by_label("Use Column Order").click();
     h.run_steps(2);
     h.state_mut().open_bytes("other.pdf", None, fixture(3)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     let other = h.state().views[1].id;
     assert_eq!(h.state().active_ids().map(|(_, id)| id), Some(other));

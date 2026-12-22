@@ -695,7 +695,9 @@ fn palette_ime_outside_click_closes_without_running_a_command() {
 fn ctrl_tab_steps_through_the_tabs_in_order_and_wraps_around() {
     let mut h = harness();
     h.state_mut().open_bytes("second.pdf", None, fixture(1)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().open_bytes("third.pdf", None, fixture(1)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
     let press = |h: &mut Harness<'static, PiDFApp>, modifiers: Modifiers| {

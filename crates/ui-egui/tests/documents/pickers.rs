@@ -595,6 +595,7 @@ fn a_startup_url_opens_in_front_when_the_user_has_not_started_working() {
     let mut h = harness(&[]);
     deliver_startup(&h, "startup.pdf", fixture(2));
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, Some(0));
     assert_eq!(pages(h.state(), 0), 2);
     assert!(h.state().startup_inbox.lock().unwrap().is_empty());
@@ -628,6 +629,7 @@ fn a_late_startup_url_preserves_the_current_edit_workspace_and_save_target() {
     h.state_mut().quick_tool = QuickTool::Hand;
     deliver_startup(&h, "late.pdf", late);
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
 
     assert_eq!(h.state().active_ids().unwrap().1, active, "Save still targets the user's document");
     assert_eq!(h.state().mode, Mode::Edit);
@@ -670,6 +672,7 @@ fn a_late_startup_url_preserves_home_even_after_all_other_tabs_are_closed() {
         assert_eq!(h.state().active, None);
         deliver_startup(&h, "late.pdf", fixture(1));
         h.run_steps(2);
+        crate::support::wait_for_opens(&mut h);
         assert_eq!(h.state().active, None, "Home stays selected (closed tabs: {close})");
         h.get_by_label_contains("Welcome to PiDF");
         h.get_by_label("late.pdf").click();
@@ -684,6 +687,7 @@ fn deliberate_browser_file_opens_still_activate_the_new_tab() {
     h.state().inbox.lock().unwrap().push(("picked.pdf".into(), fixture(2)));
     deliver_startup(&h, "late.pdf", fixture(1));
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, Some(1), "a deliberate Open wins even on the same frame");
     assert_eq!(pages(h.state(), 1), 2);
     assert_eq!(h.state().views.len(), 3);
@@ -696,6 +700,7 @@ fn opening_a_file_picker_supersedes_the_startup_url_even_if_the_picker_is_cancel
     h.state_mut().execute("file.open");
     deliver_startup(&h, "late.pdf", fixture(1));
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, None, "the startup file doesn't replace the user's newer Open action");
     assert_eq!(h.state().views.len(), 1, "it is still available as a background tab");
 }
@@ -705,6 +710,7 @@ fn a_broken_late_startup_file_reports_its_error_without_changing_the_active_docu
     let mut h = harness(&[3]);
     deliver_startup(&h, "broken.pdf", b"not a PDF".to_vec());
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, Some(0));
     assert_eq!(h.state().views.len(), 1);
     let toast = &h.state().toast.as_ref().unwrap().0;
@@ -727,8 +733,10 @@ fn a_startup_url_does_not_replace_another_documents_password_prompt() {
         let local_bytes = encrypted_fixture();
         let late_bytes = fixture(2);
         h.state_mut().open_bytes("local-encrypted.pdf", None, local_bytes.clone()).unwrap();
+        crate::support::wait_for_opens(&mut h);
         deliver_startup(&h, "late.pdf", late_bytes.clone());
         h.run_steps(2);
+        crate::support::wait_for_opens(&mut h);
         assert_eq!(h.state().password_prompt.as_ref().unwrap().name, "local-encrypted.pdf");
         assert!(h.state().views.is_empty());
         assert_eq!(h.state().startup_inbox.lock().unwrap().len(), 1, "startup bytes wait for the prompt");
@@ -766,6 +774,7 @@ fn unlocking_a_late_startup_url_keeps_it_in_the_background() {
     let late_bytes = encrypted_fixture();
     deliver_startup(&h, "late-encrypted.pdf", late_bytes.clone());
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, Some(0));
     assert_eq!(h.state().password_prompt.as_ref().unwrap().name, "late-encrypted.pdf");
     h.state_mut().submit_password(Some("wrong-password".into()));
@@ -881,6 +890,7 @@ fn the_permissions_password_can_be_typed_through_an_input_method() {
     let locked = s.save_bytes(id).unwrap().as_ref().clone();
     let mut h = harness(&[]);
     h.state_mut().open_bytes("locked.pdf", None, locked).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     assert!(h.state_mut().execute("protect.remove"));
     h.run_steps(2);
@@ -899,6 +909,7 @@ fn a_late_startup_url_preserves_the_combine_files_tab() {
     h.run_steps(2);
     deliver_startup(&h, "late.pdf", fixture(1));
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert!(h.state().combine_showing());
     assert_eq!(h.state().active, None);
     assert_eq!(h.state().views.len(), 1);
@@ -910,11 +921,13 @@ fn a_late_startup_url_waits_for_an_existing_dialog_to_close() {
     h.state_mut().dialog = Some(pidf_ui_egui::Dialog::Preferences);
     deliver_startup(&h, "late.pdf", fixture(1));
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().dialog, Some(pidf_ui_egui::Dialog::Preferences));
     assert_eq!(h.state().views.len(), 1);
     assert_eq!(h.state().startup_inbox.lock().unwrap().len(), 1);
     h.state_mut().dialog = None;
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, Some(0));
     assert_eq!(h.state().views.len(), 2);
     assert!(h.state().startup_inbox.lock().unwrap().is_empty());
@@ -925,6 +938,7 @@ fn a_late_startup_text_file_is_still_converted_without_stealing_focus() {
     let mut h = harness(&[3]);
     deliver_startup(&h, "late.txt", b"A downloaded text file".to_vec());
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, Some(0));
     assert_eq!(h.state().views.len(), 2);
     assert_eq!(pages(h.state(), 1), 1);
@@ -937,6 +951,7 @@ fn a_background_startup_forms_script_notice_waits_until_its_tab_is_selected() {
     let mut h = harness(&[3]);
     deliver_startup(&h, "late-form.pdf", pidf_xfa::fixtures::shell(&template));
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, Some(0));
     assert!(h.state().toast.is_none(), "the background form must not interrupt the current document");
     h.get_by_label("late-form.pdf").click();
@@ -959,6 +974,7 @@ fn a_background_forms_highlight_request_applies_at_once() {
     h.run_steps(1);
     deliver_startup(&h, "late-form.pdf", pidf_xfa::fixtures::shell(&pidf_xfa::fixtures::layout_ready_template()));
     h.run_steps(2);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().active, Some(0), "it opened behind the current document");
     assert!(h.state().views[1].highlight_fields, "the background form is highlighted");
     assert!(!h.state().views[0].highlight_fields, "the current document is left as it was");
@@ -1031,6 +1047,7 @@ fn attachment_save_preserves_bytes_metadata_and_selected_destination() {
     let original = attachment_fixture();
     let mut h = harness(&[]);
     h.state_mut().open_bytes("attachment.pdf", None, original.clone()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     let id = h.state().views[0].id;
     let raw_name = "invoice\u{202e}fdp.exe";
@@ -1070,6 +1087,7 @@ fn a_saved_attachment_carries_the_documents_zone() {
     let opened = [(Some(&mail), zone), (Some(&local), pidf_platform::zone::INTERNET_ZONE), (None, pidf_platform::zone::INTERNET_ZONE)];
     for (i, (path, expected)) in opened.into_iter().enumerate() {
         h.state_mut().open_bytes(&format!("doc{i}.pdf"), path.map(|p| p.to_string_lossy().into_owned()), attachment_fixture()).unwrap();
+        crate::support::wait_for_opens(&mut h);
         h.run_steps(2);
         let id = h.state().views.last().unwrap().id;
         let chosen = dir.0.join(format!("saved{i}.exe"));
@@ -1101,6 +1119,7 @@ fn files_written_from_an_attachment_tab_stay_inside_the_chosen_folder() {
         std::fs::create_dir_all(&out).unwrap();
         let mut h = harness(&[]);
         h.state_mut().open_bytes("outer.pdf", None, attachment_pdf(name, &fixture(2))).unwrap();
+        crate::support::wait_for_opens(&mut h);
         h.run_steps(2);
         let id = h.state().views[0].id;
         h.state_mut().attachment_action(id, 0, true);

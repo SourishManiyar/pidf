@@ -357,6 +357,7 @@ fn opening_a_file_that_is_open_focuses_its_tab() {
     let mut h = harness(&file.path);
     let id = h.state().views[0].id;
     h.state_mut().open_bytes("other.pdf", None, fixture(1)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     assert_eq!((h.state().views.len(), h.state().active), (2, Some(1)));
     let spelled = file.dir.join(".").join("thesis.pdf").to_string_lossy().into_owned();

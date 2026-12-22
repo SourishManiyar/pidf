@@ -343,7 +343,12 @@ fn opening_another_document_keeps_the_highlight_the_one_in_front_reads() {
     h.run_steps(2);
     let app = h.state_mut();
     let first = app.views[0].id;
+    // Opened here, as before the first frame (not on the open worker), so it is the document in
+    // front before the next frame runs.
+    app.run_inline = true;
     app.open_bytes("next.pdf", None, pidf_xfa::fixtures::shell(&pidf_xfa::fixtures::template(1))).unwrap();
+    app.run_inline = false;
+    assert_eq!(app.views.len(), 2);
     // Before the next frame, the first document's script reads its own setting.
     app.session.apply(first, pidf_engine::Edit::XfaEvent { som: "form[0].look[0]".into(), activity: "click".into() }).unwrap();
     let seen = app.session.get(first).unwrap().form.iter().find(|f| f.name == "seen").map(|f| f.value.clone()).unwrap_or_default();
@@ -358,6 +363,7 @@ fn a_form_that_turns_field_highlighting_on_gets_it() {
     h.run_steps(4);
     assert!(h.state().views[0].highlight_fields, "the form's fields are highlighted");
     h.state_mut().open_bytes("next.pdf", None, pidf_xfa::fixtures::shell(&pidf_xfa::fixtures::template(1))).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     assert!(h.state().views[1].highlight_fields, "the next document opens highlighted");
 }

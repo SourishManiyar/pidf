@@ -195,6 +195,7 @@ fn shared_properties_cannot_apply_to_a_different_active_document() {
     d.required.apply = true;
     d.required.value = true;
     h.state_mut().open_bytes("other.pdf", None, fixture()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     h.get_by_label("OK").click();
     h.run_steps(4);

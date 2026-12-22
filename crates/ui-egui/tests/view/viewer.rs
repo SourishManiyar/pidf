@@ -742,6 +742,7 @@ fn page_label_input_new_document_does_not_inherit_or_commit_the_previous_draft()
         source.apply(source_id, Edit::NumberPages { from, to, style, prefix: String::new(), first: 1 }).unwrap();
     }
     h.state_mut().open_bytes("new-labels.pdf", None, source.save_bytes(source_id).unwrap().as_ref().clone()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     // Enter arriving with the switch must not submit the previous editor into this document.
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
@@ -1376,6 +1377,7 @@ fn an_earlier_revision_opens_from_document_properties() {
         let bytes = s.session.save_bytes(id).unwrap();
         s.open_bytes("updated.pdf", None, bytes.to_vec()).unwrap();
     }
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     h.state_mut().dialog = Some(Dialog::Properties(pidf_ui_egui::PropsTab::Advanced));
     h.run_steps(2);

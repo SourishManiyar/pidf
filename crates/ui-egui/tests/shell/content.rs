@@ -1466,6 +1466,7 @@ fn undo_brings_a_deleted_line_of_added_text_back_with_its_alignment() {
 fn undo_after_a_round_trip_through_another_tab_takes_back_added_text_typing() {
     let mut h = harness();
     h.state_mut().open_bytes("copy.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     let text = pidf_engine::AddedText { rect: [40.0, 195.0, 240.0, 210.0], text: "Reviewed".into(), ..Default::default() };
     let open_in = |h: &mut Harness<'static, PiDFApp>, tab: usize| {
@@ -1503,6 +1504,7 @@ fn undo_after_a_round_trip_through_another_tab_takes_back_added_text_typing() {
 fn undo_in_the_frame_of_the_switch_back_takes_back_added_text_typing() {
     let mut h = harness();
     h.state_mut().open_bytes("copy.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     let rect = [40.0, 195.0, 240.0, 210.0];
     for (tab, text) in [(0, "Reviewed"), (1, "Approved")] {
@@ -1604,6 +1606,7 @@ fn redo_with_an_unchanged_box_open_redoes_the_document() {
 fn typing_in_one_tab_never_reaches_another_tabs_added_text() {
     let mut h = harness();
     h.state_mut().open_bytes("copy.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     let text = pidf_engine::AddedText { rect: [40.0, 195.0, 240.0, 210.0], text: "Reviewed".into(), ..Default::default() };
     let open_in = |h: &mut Harness<'static, PiDFApp>, tab: usize| {

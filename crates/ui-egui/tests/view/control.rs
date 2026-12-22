@@ -144,6 +144,7 @@ fn thumbnail_size_is_settable_and_inspectable_through_the_control_channel() {
 fn form_tab_numbers_can_be_shown_and_captured_through_the_control_channel() {
     let (mut h, c) = harness();
     h.state_mut().open_bytes("form.pdf", None, include_bytes!("../data/form.pdf").to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     ok(&mut h, &c, "ui.command", json!({"id": "form.prepare"}));
     let control = ok(&mut h, &c, "ui.inspect", json!({"query": "Show tab numbers"}));
@@ -399,8 +400,9 @@ fn attention_during(h: &mut Harness<'static, PiDFApp>, c: &ControlClient, method
 
 /// Open `name` with an unsaved change, in a tab of its own.
 fn open_unsaved(h: &mut Harness<'static, PiDFApp>, name: &str) {
+    h.state_mut().open_bytes(name, None, fixture(1)).unwrap();
+    crate::support::wait_for_opens(h);
     let app = h.state_mut();
-    app.open_bytes(name, None, fixture(1)).unwrap();
     app.active = Some(app.views.len() - 1);
     app.apply_edit(pidf_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
 }
@@ -862,6 +864,7 @@ fn autoscroll_is_scoped_to_the_active_view_and_cannot_start_under_a_dialog() {
     let (mut h, c) = harness();
     let p = start_autoscroll(&mut h, &c);
     h.state_mut().open_bytes("other.pdf", None, fixture(2)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     assert!(!h.state().views[0].auto_scrolling());
     h.state_mut().active = Some(0);
@@ -1561,9 +1564,11 @@ fn control_read_on_open_and_session_override() {
     assert!(call(&mut h, &c, "ui.set", json!({"key": "default-mode", "value": "edit"})).is_err());
     assert!(ok(&mut h, &c, "ui.state", json!({})).get("default_mode").is_none());
     h.state_mut().open_bytes("next.pdf", None, fixture(1)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["mode"], "Read");
     ok(&mut h, &c, "ui.set", json!({"key": "mode", "value": "edit"}));
     h.state_mut().open_bytes("another.pdf", None, fixture(1)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["mode"], "Edit");
 }
 
@@ -2159,6 +2164,7 @@ fn navigation_history_for_os(os: egui::os::OperatingSystem) {
     assert_eq!(h.state().views[0].current, 4);
     ok(&mut h, &c, "ui.command", json!({"id": "view.previous_view"}));
     h.state_mut().open_bytes("other.pdf", None, fixture(5)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     assert!(!enabled(ok(&mut h, &c, "ui.commands", json!({})), "view.previous_view"));
     ok(&mut h, &c, "ui.set", json!({"key": "page", "value": "2"}));
     ok(&mut h, &c, "ui.command", json!({"id": "view.previous_view"}));
@@ -2170,6 +2176,7 @@ fn navigation_history_for_os(os: egui::os::OperatingSystem) {
     assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().bytes, before);
     assert!(!h.state().session.get(h.state().views[0].id).unwrap().dirty);
     h.state_mut().open_bytes("reopened.pdf", None, before.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     assert!(h.state().views.last().unwrap().back.is_empty());
     assert!(h.state().views.last().unwrap().forward.is_empty());
 }

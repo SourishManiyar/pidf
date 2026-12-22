@@ -86,6 +86,7 @@ fn pages_sidebar_select_all_keeps_current_page_and_keyboard_scope() {
     h.get_by_label("Page 2").click();
     h.run_steps(2);
     h.state_mut().open_bytes("other.pdf", None, PAGES.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(5);
     sidebar_key(&mut h, Key::A, Modifiers::COMMAND);
     let active = h.state().active.unwrap();
@@ -279,6 +280,7 @@ fn page_gaps_comparison_control_preserves_both_states() {
         assert!(h.state().views.iter().all(|v| v.show_page_gaps == show), "comparison rejected page-gaps={value}");
     }
     h.state_mut().open_bytes("unrelated.pdf", None, PAGES.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().set_option("page-gaps", "off").unwrap();
     assert!(h.state().views[0].show_page_gaps && h.state().views[1].show_page_gaps);
     assert!(!h.state().views[2].show_page_gaps);
@@ -817,6 +819,7 @@ fn scroll_regression_returning_to_a_tab_does_not_resume_old_motion() {
         scroll_over(&mut h, 1);
     }
     h.state_mut().open_bytes("second.pdf", None, PAGES.to_vec()).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(2);
     h.state_mut().active = Some(0);
     h.run_steps(2);
@@ -1126,6 +1129,7 @@ fn default_page_display_is_used_for_new_documents() {
     let mut h = harness(&[]);
     h.state_mut().set_option("default-layout", "single").unwrap();
     h.state_mut().open_bytes("other.pdf", None, PAGES.to_vec()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().views[1].layout, PageLayout::Single);
     // So do documents the app creates itself (blank, combined, extracted, from images…).
     assert!(h.state_mut().execute("create.blank"));
@@ -1162,10 +1166,12 @@ fn default_zoom_is_used_for_new_documents() {
     assert_eq!(h.state().views[1].fit, Fit::Page);
     h.state_mut().set_option("default-zoom", "150%").unwrap();
     h.state_mut().open_bytes("other.pdf", None, PAGES.to_vec()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(fit_zoom(h.state(), 2), (Fit::None, 1.5));
     // A PDF that asks for a zoom gets it.
     let asks = String::from_utf8_lossy(PAGES).replace("/Pages 2 0 R >>", "/Pages 2 0 R /OpenAction [3 0 R /Fit] >>");
     h.state_mut().open_bytes("asks.pdf", None, asks.into_bytes()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().views[3].fit, Fit::Page);
     // Typos and zooms the view can't show are refused.
     for bad in ["huge", "fit-height", "5", "9000%"] {
@@ -1280,6 +1286,7 @@ fn preferences_turn_on_always_use_my_default_zoom_and_page_layout_updates_open_d
     use egui_kittest::kittest::Queryable;
     let mut h = harness(&[("always-default-view", "off"), ("continuous", "off"), ("zoom", "50")]);
     h.state_mut().open_bytes("second.pdf", None, PAGES.to_vec()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().views[1].set_continuous(false);
     h.state_mut().views[1].set_zoom(0.75);
     assert_eq!(h.state().views.len(), 2);
@@ -2261,6 +2268,7 @@ fn field_highlighting_is_on_by_default_and_remembered() {
     h.run_steps(4);
     assert!(!h.state().views[0].highlight_fields);
     h.state_mut().open_bytes("radios.pdf", None, RADIOS.to_vec()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(4);
     assert!(!h.state().views[1].highlight_fields, "the next document opens plain");
     let saved = h.state().persist();
@@ -2720,6 +2728,7 @@ fn switching_modes_keeps_the_current_page_at_fixed_zoom() {
     h.run_steps(8);
     assert_eq!(h.state().views[0].current, 5, "leaving Read should keep the current page");
     h.state_mut().open_bytes("other.pdf", None, other).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().set_option("zoom", "100").unwrap();
     h.run_steps(8);
     h.state_mut().views[1].go_to_page(9);
@@ -2853,6 +2862,7 @@ fn full_screen_survives_a_reload_and_keeps_a_new_documents_own_view() {
     h.run_steps(6);
     let two_columns = String::from_utf8_lossy(PAGES).replace("/Type /Catalog /Pages 2 0 R", "/Type /Catalog /Pages 2 0 R /PageLayout /TwoColumnLeft");
     h.state_mut().open_bytes("two.pdf", None, two_columns.into_bytes()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(6);
     let v = h.state().views.last().unwrap();
     assert!(v.presenting() && v.layout == PageLayout::TwoUp && !v.continuous(), "one spread at a time");
@@ -2994,6 +3004,7 @@ fn the_pages_panel_tools_are_off_without_page_editing_permission() {
         let bytes = app.session.save_bytes(app.views[0].id).unwrap();
         app.open_bytes("restricted.pdf", None, bytes.as_ref().clone()).unwrap();
     }
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(6);
     let i = h.state().active.unwrap();
     let id = h.state().views[i].id;
@@ -3195,6 +3206,7 @@ trailer << /Root 1 0 R >>
 %%EOF";
     let mut h = harness(&[]);
     h.state_mut().open_bytes("field.pdf", None, FIELD.to_vec()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(8);
     h.key_press_modifiers(Modifiers::COMMAND, Key::L);
     h.run_steps(6);
@@ -3542,6 +3554,7 @@ trailer << /Root 1 0 R >>
 fn full_screen_click_on_a_field_fills_it_and_turns_no_page() {
     let mut h = harness(&[]);
     h.state_mut().open_bytes("field.pdf", None, FIELD_PAGES.to_vec()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(8);
     h.key_press_modifiers(Modifiers::COMMAND, Key::L);
     h.run_steps(6);
@@ -3668,6 +3681,7 @@ trailer << /Root 1 0 R >>
 %%EOF";
     let mut h = harness_stepping(1.0 / 60.0, &[]);
     h.state_mut().open_bytes("note.pdf", None, NOTE.to_vec()).expect("opens");
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(8);
     h.key_press_modifiers(Modifiers::COMMAND, Key::L);
     h.run_steps(6);

@@ -294,6 +294,7 @@ fn windowed(files: &'static [&'static str]) -> Harness<'static, PiDFApp> {
     h.run_steps(2);
     for (i, catalog) in files.iter().enumerate() {
         h.state_mut().open_bytes(&format!("{i}.pdf"), None, fixture(catalog)).unwrap();
+        crate::support::wait_for_opens(&mut h);
     }
     h
 }
@@ -332,6 +333,7 @@ fn a_maximized_window_or_a_second_tab_is_left_alone() {
     h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().maximized = Some(true);
     h.run_steps(2);
     h.state_mut().open_bytes("0.pdf", None, fixture("/ViewerPreferences << /FitWindow true /CenterWindow true >>")).unwrap();
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(window_commands(&mut h, 12), (None, None), "maximized");
 
     let mut h = windowed(&["", "/ViewerPreferences << /FitWindow true /CenterWindow true >>"]);
@@ -341,6 +343,7 @@ fn a_maximized_window_or_a_second_tab_is_left_alone() {
     // the window alone too, though the document stays active.
     let mut h = windowed(&["/ViewerPreferences << /FitWindow true /CenterWindow true >>"]);
     h.state_mut().open_bytes("1.pdf", None, fixture("")).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.state_mut().active = Some(0);
     assert_eq!(window_commands(&mut h, 12), (None, None), "a tab opened behind it");
 }
@@ -358,6 +361,7 @@ fn the_user_is_told_which_key_brings_the_interface_back() {
     let mut h = windowed(&[]);
     h.state_mut().always_default_view = true;
     h.state_mut().open_bytes("0.pdf", None, fixture(HIDE_ALL)).unwrap();
+    crate::support::wait_for_opens(&mut h);
     h.run_steps(3);
     assert!(h.query_by_label_contains("Press F8").is_none());
 }
