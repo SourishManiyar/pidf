@@ -1061,6 +1061,212 @@ fn excerpts_are_kept_for_the_listed_matches_only() {
     assert!(!f.searched_pages.contains(&5) && f.excerpts.keys().all(|(p, _)| *p == 2));
 }
 
+/// A simulated event loop for a harness (F-07): a frame runs at a simulated time, and the next one
+/// after the shortest delay asked for since (by a frame, or by a render worker's notification),
+/// as eframe's loop does; asked for nothing, the app sleeps. Worker threads run in real time, so
+/// before deciding that nothing was asked for, it gives them up to `grace` to finish.
+struct EventLoop {
+    asked: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
+    t: f64,
+    /// Each frame's simulated time and the delay that brought it (zero: asked for at once, by a
+    /// frame or a notification; otherwise a timed repaint).
+    frames: Vec<(f64, std::time::Duration)>,
+}
+
+impl EventLoop {
+    fn new(h: &mut egui_kittest::Harness<'_, PiDFApp>) -> Self {
+        let asked: Arc<std::sync::Mutex<Option<std::time::Duration>>> = Arc::default();
+        let a = asked.clone();
+        h.ctx.set_request_repaint_callback(move |info| {
+            let mut asked = a.lock().unwrap();
+            *asked = Some(asked.map_or(info.delay, |d| d.min(info.delay)));
+        });
+        let mut ev = Self { asked, t: 0.0, frames: Vec::new() };
+        ev.frame(h, std::time::Duration::ZERO);
+        ev
+    }
+
+    fn frame(&mut self, h: &mut egui_kittest::Harness<'_, PiDFApp>, delay: std::time::Duration) {
+        h.input_mut().time = Some(self.t);
+        h.step();
+        self.frames.push((self.t, delay));
+    }
+
+    /// Runs frames until simulated time `until`, calling `each` after every frame; `false` when
+    /// the app asked for no more frames (idle) before then.
+    fn run(
+        &mut self,
+        h: &mut egui_kittest::Harness<'_, PiDFApp>,
+        until: f64,
+        mut each: impl FnMut(&mut egui_kittest::Harness<'_, PiDFApp>, f64),
+    ) -> bool {
+        loop {
+            let grace = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            let delay = loop {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                if let Some(d) = self.asked.lock().unwrap().take() {
+                    break Some(d);
+                }
+                if std::time::Instant::now() > grace {
+                    break None;
+                }
+            };
+            let Some(delay) = delay else { return false };
+            let next = self.t + delay.as_secs_f64().min(1e6);
+            if next > until {
+                *self.asked.lock().unwrap() = Some(std::time::Duration::from_secs_f64(next - until));
+                self.t = until;
+                return true;
+            }
+            self.t = next;
+            self.frame(h, delay);
+            each(h, self.t);
+        }
+    }
+
+    /// Timed frames (repaints asked for after a delay, not at once) in simulated time `from..to`,
+    /// with the shortest delay among them.
+    fn timed_between(&self, from: f64, to: f64) -> (usize, Option<std::time::Duration>) {
+        let timed = self.frames.iter().filter(|(t, d)| (from..to).contains(t) && !d.is_zero());
+        timed.fold((0, None), |(n, min), (_, d)| (n + 1, Some(min.map_or(*d, |m: std::time::Duration| m.min(*d)))))
+    }
+}
+
+fn render_harness(pages: usize) -> egui_kittest::Harness<'static, PiDFApp> {
+    let lines: Vec<String> = (0..pages).map(|i| format!("Page {i} of the render tests")).collect();
+    egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut app = PiDFApp::new();
+        app.open_bytes("render.pdf", None, text_pages_pdf(&refs)).unwrap();
+        app
+    })
+}
+
+/// F-07: pages waiting for renders draw a frame about once a second (not every 30 ms), and the
+/// "Still rendering" notice, drawn by the frame once a page has waited 6 s, is on time.
+#[test]
+fn waiting_pages_draw_a_frame_a_second_and_the_still_rendering_notice_is_on_time() {
+    let mut h = render_harness(3);
+    // Results are held back from the view, as while a dialog holds the rasters: the pages wait.
+    h.state_mut().views[0].hold_rasters = true;
+    let mut ev = EventLoop::new(&mut h);
+    assert!(ev.run(&mut h, 12.0, |_, _| {}), "waiting pages keep asking for frames");
+    let since = *h.state().views[0].waiting_since.get(&0).expect("page 1 waits");
+    let notice = ev.frames.iter().map(|(t, _)| *t).find(|t| t - since > 6.0).expect("a frame draws the notice");
+    assert!(notice <= since + 6.0 + super::cache::PENDING_REPAINT.as_secs_f64() + 0.01, "the notice came at {notice} s, waiting since {since} s");
+    let (waiting, shortest) = ev.timed_between(2.0, 12.0);
+    eprintln!(
+        "F-07 waiting: {waiting} timed frames in 10 s ({:.1}/s, shortest delay {shortest:?}); notice at {:.2} s after waiting began",
+        waiting as f64 / 10.0,
+        notice - since
+    );
+    assert!(waiting <= 11, "{waiting} timed frames in 10 s of waiting");
+}
+
+/// F-07: once every page has rendered, nothing asks for frames: the app goes idle, and the
+/// fallback stops with the waiting. Each finished render brings its frame without polling.
+#[test]
+fn rendering_done_leaves_the_app_idle() {
+    let mut h = render_harness(3);
+    let mut ev = EventLoop::new(&mut h);
+    let idle = !ev.run(&mut h, 30.0, |_, _| {});
+    let v = &h.state().views[0];
+    assert!(idle, "still asking for frames at 30 s; waiting: {}", v.render_pending());
+    assert!(!v.render_pending(), "idle with pages waiting: a render was lost");
+    assert!(v.page_screen_rect(0).is_some() && v.pages.contains_key(&0), "the first page is drawn");
+    eprintln!("F-07 rendering 3 pages: {} frames, idle from {:.2} s", ev.frames.len(), ev.t);
+}
+
+/// F-07: closing a document while its pages render neither crashes nor leaks: its pool's threads
+/// exit and the frames after it run.
+#[test]
+fn closing_a_document_mid_render_neither_crashes_nor_leaks() {
+    let mut h = render_harness(40);
+    h.step();
+    let watch = h.state().session.get(h.state().views[0].id).unwrap().renderer.watch();
+    h.state_mut().close_tab(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !watch.stopped() {
+        h.step();
+        assert!(std::time::Instant::now() < deadline, "the closed document's render threads exit");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run_steps(3);
+    assert!(h.state().views.is_empty());
+}
+
+/// F-07 soak: a minute and more of simulated frames of opening, scrolling, zooming, splitting and
+/// closing documents. After each step every page asked for arrives (the app goes idle with none
+/// waiting: no render is lost), and while pages wait, frames come at the fallback rate.
+#[test]
+fn render_wakeups_soak() {
+    let mut h = render_harness(30);
+    let mut ev = EventLoop::new(&mut h);
+    let mut steps = 0;
+    let settle = |h: &mut egui_kittest::Harness<'_, PiDFApp>, ev: &mut EventLoop, what: &str| {
+        let until = ev.t + 20.0;
+        assert!(!ev.run(h, until, |_, _| {}), "{what}: still asking for frames 20 s later");
+        for v in &h.state().views {
+            assert!(!v.render_pending(), "{what}: idle with pages waiting (a render was lost)");
+        }
+    };
+    while ev.t < 75.0 {
+        steps += 1;
+        settle(&mut h, &mut ev, "open");
+        // The reader acts half a second later each time: a frame for the input.
+        let act = |h: &mut egui_kittest::Harness<'_, PiDFApp>, ev: &mut EventLoop, f: &dyn Fn(&mut PiDFApp)| {
+            ev.t += 0.5;
+            f(h.state_mut());
+            ev.frame(h, std::time::Duration::ZERO);
+        };
+        act(&mut h, &mut ev, &|app| app.views[0].go_to_page(17));
+        settle(&mut h, &mut ev, "scroll");
+        act(&mut h, &mut ev, &|app| app.views[0].set_zoom(2.5));
+        settle(&mut h, &mut ev, "zoom");
+        act(&mut h, &mut ev, &|app| {
+            assert!(app.execute("view.split"));
+        });
+        settle(&mut h, &mut ev, "split");
+        act(&mut h, &mut ev, &|app| {
+            for v in &mut app.views {
+                v.go_to_page(3);
+                v.set_zoom(0.75);
+            }
+        });
+        settle(&mut h, &mut ev, "split scroll");
+        // Held results: the pages wait, and frames fall to the fallback rate.
+        act(&mut h, &mut ev, &|app| {
+            for v in &mut app.views {
+                v.hold_rasters = true;
+                v.set_zoom(1.5);
+            }
+        });
+        let from = ev.t;
+        assert!(ev.run(&mut h, from + 5.0, |_, _| {}));
+        // From a second on: the zoom's own settle frame (280 ms) is not rendering's.
+        let (held, shortest) = ev.timed_between(from + 1.0, from + 5.0);
+        assert!(held <= 5, "{held} timed frames in 4 s while pages waited");
+        assert!(shortest.is_some_and(|d| d >= super::cache::PENDING_REPAINT), "timed frames at {shortest:?} while pages waited");
+        act(&mut h, &mut ev, &|app| {
+            for v in &mut app.views {
+                v.hold_rasters = false;
+            }
+        });
+        settle(&mut h, &mut ev, "held");
+        act(&mut h, &mut ev, &|app| {
+            assert!(app.execute("view.split"));
+            while app.views.len() > 1 {
+                app.close_tab(app.views.len() - 1);
+            }
+            app.close_tab(0);
+            let lines: Vec<String> = (0..30).map(|i| format!("Page {i} of the render tests")).collect();
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            app.open_bytes("render.pdf", None, text_pages_pdf(&refs)).unwrap();
+        });
+    }
+    eprintln!("F-07 soak: {steps} rounds, {} frames in {:.1} simulated s", ev.frames.len(), ev.t);
+}
+
 /// Sets the search's text budget for the test and puts it back after.
 struct SearchBudget;
 
@@ -1107,6 +1313,8 @@ fn a_refined_search_past_the_text_budget_reads_again_only_the_pages_let_go() {
     h.run_steps(2);
     h.state_mut().views[0].find.as_mut().unwrap().query = "alpha".into();
     search_everything(&mut h, 30);
+    // The budget is kept at the start of each frame; the last layers came at the end of one.
+    h.run_steps(1);
     let bytes = |h: &egui_kittest::Harness<'_, PiDFApp>| {
         h.state().views[0].texts.values().map(|t| std::mem::size_of::<PageText>() + t.heap_bytes()).sum::<usize>()
     };

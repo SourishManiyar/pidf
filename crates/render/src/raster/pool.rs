@@ -261,7 +261,9 @@ impl PoolParser {
 /// waiting forever.
 pub struct RenderPool {
     pub(super) shared: Arc<Shared>,
-    wake: Mutex<Vec<SyncSender<()>>>,
+    /// One channel per worker; dropping them (with the pool) tells the workers to exit. Shared
+    /// only weakly with the queue's retry notification, so it never keeps a worker alive.
+    wake: Arc<Mutex<Vec<SyncSender<()>>>>,
     pub(super) results: ResultReceiver,
     pub(super) results_tx: Arc<WorkQueue>,
     bytes: Bytes,
@@ -297,11 +299,25 @@ impl RenderPool {
         {
             *lock(&shared.parser.state) = ParserState::Ready(Some(pdf));
         }
+        let wake: Arc<Mutex<Vec<SyncSender<()>>>> = Arc::default();
+        // Work a worker puts back wakes its peers at once (`WorkQueue::on_retry`): the UI no
+        // longer polls every 30 ms to do it.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let wake = Arc::downgrade(&wake);
+            shared.queue.set_on_retry(Arc::new(move || {
+                if let Some(wake) = wake.upgrade() {
+                    for w in lock(&wake).iter() {
+                        let _ = w.try_send(());
+                    }
+                }
+            }));
+        }
         let results_tx = shared.queue.clone();
         let results = ResultReceiver(shared.queue.clone());
         let mut pool = Self {
             shared,
-            wake: Mutex::new(Vec::new()),
+            wake,
             results,
             results_tx,
             bytes: bytes.clone(),
@@ -381,6 +397,16 @@ impl RenderPool {
     /// Snapshot the work counters collected by this pool.
     pub fn stats(&self) -> RenderStats {
         self.inline.as_ref().map_or_else(|| self.shared.stats.snapshot(), |renderer| renderer.borrow().stats())
+    }
+
+    /// Has `make`'s notification called whenever a result (or a watchdog error) becomes ready to
+    /// take with [`Self::try_recv`], so the owner need not poll for results (F-07). Made and
+    /// installed once per pool; later calls do nothing. It runs on a worker thread (for a watchdog
+    /// error, on the thread calling `try_recv`), with none of the pool's locks held, and never after the pool is dropped (a worker that already took it
+    /// may still call it once, as the pool drops). An inline pool renders inside `try_recv` and
+    /// never calls it.
+    pub fn ensure_on_ready(&self, make: impl FnOnce() -> Arc<dyn Fn() + Send + Sync>) {
+        self.shared.queue.ensure_on_ready(make);
     }
 
     /// Change the watchdog limit (tests and benchmarks).

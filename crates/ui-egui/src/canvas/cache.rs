@@ -604,6 +604,8 @@ impl DocView {
     /// going to it centres it by its glyphs). A page the search has read and let go is not asked
     /// for again for the same query (`plan_renders`). Failures are never evicted either: they
     /// cost nothing to remember, and evicting one would re-request and re-fail it every frame.
+    /// Runs as each frame begins, so a frame's arrivals (at most a frame's batch of results) can
+    /// pass the budget until the next one.
     fn retain_text_layers(&mut self) {
         let searching = self.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty());
         let budget = search_text_budget(self.page_sizes.len());
@@ -657,12 +659,9 @@ impl DocView {
             pool.set_queue(queue.clone());
             self.last_queue = queue;
         }
-        if !self.hold_rasters {
-            self.receive(ctx, pool);
-        }
-        if !self.last_queue.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
-        }
+        install_repaint_callback(ctx, pool);
+        let more = !self.hold_rasters && receive_batch(pool, |r| self.receive_result(ctx, r));
+        schedule_render_repaint(ctx, pool, !self.last_queue.is_empty(), more);
     }
 
     /// [`DocView::finish_render_frame`] for several views of one document on screen at once (split
@@ -701,19 +700,17 @@ impl DocView {
         if changed {
             pool.set_queue(union);
         }
+        install_repaint_callback(ctx, pool);
         // A result can go to both views, so one view holding its rasters holds them for both.
-        if !group.iter().any(|&i| views.get(i).is_some_and(|v| v.hold_rasters)) {
-            receive_batch(pool, |r| Self::receive_in_views(ctx, views, group, r));
-        }
-        if group.iter().any(|&i| views.get(i).is_some_and(|v| !v.last_queue.is_empty())) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
-        }
+        let more = !group.iter().any(|&i| views.get(i).is_some_and(|v| v.hold_rasters))
+            && receive_batch(pool, |r| Self::receive_in_views(ctx, views, group, r));
+        schedule_render_repaint(ctx, pool, group.iter().any(|&i| views.get(i).is_some_and(|v| !v.last_queue.is_empty())), more);
     }
 
     /// Pull a bounded batch of current results into textures. Demand is committed first, so
     /// offscreen results and obsolete scale/configuration tags never allocate a ColorImage.
     pub fn receive(&mut self, ctx: &egui::Context, pool: &RenderPool) {
-        receive_batch(pool, |r| self.receive_result(ctx, r));
+        let _more = receive_batch(pool, |r| self.receive_result(ctx, r));
     }
 
     /// Hand a result to each view in `group` (split view) that asked for it: a raster is
@@ -951,22 +948,56 @@ impl DocView {
 /// Take a bounded batch of finished renders from `pool` and hand each to `receive`, which
 /// returns the bytes it uploaded: at most a few results, one frame's upload allowance, and 4 ms
 /// a frame.
-fn receive_batch(pool: &RenderPool, mut receive: impl FnMut(pidf_render::RenderedPage) -> usize) {
+/// Takes at most a frame's worth of results from `pool`; whether it stopped at that limit rather
+/// than for want of results, so that more may be waiting.
+fn receive_batch(pool: &RenderPool, mut receive: impl FnMut(pidf_render::RenderedPage) -> usize) -> bool {
     let budget = if pool.is_inline() { 1 } else { RESULTS_PER_FRAME };
     let mut uploaded = 0usize;
     #[cfg(not(target_arch = "wasm32"))]
     let started = std::time::Instant::now();
     for _ in 0..budget {
-        let Some(r) = pool.try_recv() else { break };
+        let Some(r) = pool.try_recv() else { return false };
         uploaded = uploaded.saturating_add(receive(r));
         // One whole-page upload may exceed the frame allowance; it must still progress.
         if uploaded >= UPLOAD_BYTES_PER_FRAME {
-            break;
+            return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if started.elapsed() >= std::time::Duration::from_millis(4) {
-            break;
+            return true;
         }
+    }
+    true
+}
+
+/// How long a view waiting for renders goes without a frame at most (F-07). Finished renders
+/// wake the UI themselves ([`install_repaint_callback`]), so no frame is needed for them. But
+/// while pages wait, a frame now and then is: the watchdog that gives up on a stuck render runs
+/// only when the UI takes results (`RenderPool::try_recv`), and the "Still rendering" notice
+/// (after 6 s of waiting, `draw_page`) is drawn only by a frame. Without this, a page that took
+/// 20 s showed the notice only when it finished, and a stuck render was never given up on. At
+/// 1 s the notice comes at most a second late; the 30 ms polling it replaces ran about 33 frames
+/// a second for as long as any page waited.
+pub(crate) const PENDING_REPAINT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Has `pool` ask for a frame whenever a result is ready (once per pool). The notification holds
+/// only the egui context, never a view: after the document's view is closed, a late one asks for
+/// one frame, which finds no pool to take from.
+fn install_repaint_callback(ctx: &egui::Context, pool: &RenderPool) {
+    pool.ensure_on_ready(|| {
+        let ctx = ctx.clone();
+        Arc::new(move || ctx.request_repaint())
+    });
+}
+
+/// Asks for the frames rendering needs: at once when results may be left over (`more`) or the
+/// pool renders on this thread (inline, as on the web, one page a frame, so no notification ever
+/// comes); otherwise, while pages are `waiting`, [`PENDING_REPAINT`] after this one. Idle, none.
+fn schedule_render_repaint(ctx: &egui::Context, pool: &RenderPool, waiting: bool, more: bool) {
+    if more || (waiting && pool.is_inline()) {
+        ctx.request_repaint();
+    } else if waiting {
+        ctx.request_repaint_after(PENDING_REPAINT);
     }
 }
 

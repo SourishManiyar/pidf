@@ -30,6 +30,102 @@ fn receive_before_deadline(pool: &RenderPool) -> RenderedPage {
     }
 }
 
+/// Installs a counting `on_ready` notification on `pool` that also checks, as it runs, that none of
+/// the pool's locks is held: (calls, a lock was held).
+#[cfg(not(target_arch = "wasm32"))]
+fn count_ready(pool: &RenderPool) -> (Arc<std::sync::atomic::AtomicUsize>, Arc<AtomicBool>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let held = Arc::new(AtomicBool::new(false));
+    let shared = Arc::downgrade(&pool.shared);
+    let (c, h) = (calls.clone(), held.clone());
+    pool.ensure_on_ready(move || {
+        Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            if let Some(s) = shared.upgrade()
+                && !(s.queue.unlocked() && s.busy.try_lock().is_ok() && s.stop.try_lock().is_ok() && s.stuck.try_lock().is_ok())
+            {
+                h.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+    (calls, held)
+}
+
+/// Waits until `calls` reaches `n`.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_calls(calls: &std::sync::atomic::AtomicUsize, n: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while calls.load(Ordering::SeqCst) < n {
+        assert!(std::time::Instant::now() < deadline, "{} of {n} notifications", calls.load(Ordering::SeqCst));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// F-07: each finished render tells the pool's owner once that a result is ready, from the worker
+/// with none of the pool's locks held, so the owner need not poll; nothing finished tells it
+/// nothing; a second notification asked for is not installed over the first.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_finished_render_notifies_its_owner_once_without_holding_a_pool_lock() {
+    let pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 1, RenderConfig::default());
+    let (calls, held) = count_ready(&pool);
+    let made = AtomicBool::new(false);
+    pool.ensure_on_ready(|| {
+        made.store(true, Ordering::SeqCst);
+        Arc::new(|| {})
+    });
+    assert!(!made.load(Ordering::SeqCst), "installed once");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing finished, nothing told");
+    pool.set_queue(vec![RenderRequest { page: 0, scale: 1.0, ..Default::default() }]);
+    wait_calls(&calls, 1);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one render, one notification");
+    let page = pool.try_recv().expect("the result is there when the owner is told");
+    assert!(page.error.is_none(), "{:?}", page.error);
+    // Two more pages, two more notifications.
+    pool.set_queue(vec![RenderRequest { page: 0, scale: 1.0, ..Default::default() }, RenderRequest { page: 0, scale: 2.0, ..Default::default() }]);
+    wait_calls(&calls, 3);
+    assert!(pool.try_recv().is_some() && pool.try_recv().is_some());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(!held.load(Ordering::SeqCst), "a notification ran under a pool lock");
+}
+
+/// F-07: closing a document while its pages render (its pool dropped) neither crashes nor leaks:
+/// the late result is dropped without telling anyone, the notification and what it holds are let
+/// go, and the threads exit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pool_dropped_mid_render_tells_no_one_and_lets_its_notification_go() {
+    let pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 2, RenderConfig::default());
+    let watch = pool.watch();
+    let (calls, _) = count_ready(&pool);
+    let witness = Arc::new(());
+    {
+        let witness = witness.clone();
+        // `count_ready` installed the notification; this one is not installed, and is dropped.
+        pool.ensure_on_ready(move || Arc::new(move || drop(witness.clone())));
+    }
+    assert_eq!(Arc::strong_count(&witness), 1);
+    *lock(&pool.shared.slow_page) = Some((0, std::time::Duration::from_millis(300)));
+    pool.set_queue(vec![RenderRequest { page: 0, scale: 1.0, ..Default::default() }, RenderRequest { page: 1, scale: 1.0, ..Default::default() }]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pool.shared.render_started.load(Ordering::Relaxed) < 2 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let told = calls.load(Ordering::SeqCst);
+    drop(pool);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !watch.stopped() {
+        assert!(std::time::Instant::now() < deadline, "the threads exit");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), told, "a result after the close tells no one");
+    assert_eq!(Arc::strong_count(&calls), 1, "the notification is let go");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_parser_is_lazy_and_initializes_once_under_contention() {
