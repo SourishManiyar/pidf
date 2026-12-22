@@ -3,6 +3,23 @@
 thread_local! {
     static SECONDARY_SCAN_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static REFRESH_PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BREAK_PAGE_TREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the next edit on this thread leave a catalog without `/Pages`, as a broken edit would.
+pub(crate) fn break_page_tree_on_next_edit() {
+    BREAK_PAGE_TREE.with(|b| b.set(true));
+}
+
+/// Apply [`break_page_tree_on_next_edit`] to an edit's result, once.
+pub(crate) fn maybe_break_page_tree(next: &mut pidf_cos::Document) {
+    if BREAK_PAGE_TREE.with(|b| b.replace(false))
+        && let Some(root) = next.root()
+        && let Some(mut catalog) = next.get(root).as_dict().cloned()
+    {
+        catalog.remove(b"Pages");
+        next.set(root, pidf_cos::Object::Dict(catalog));
+    }
 }
 
 pub(crate) fn panic_on_refresh(count: usize) {

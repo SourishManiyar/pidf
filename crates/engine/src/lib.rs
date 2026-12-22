@@ -186,8 +186,8 @@ pub use sources::{CombineSource, Combined, combine_source_check, office_to_pdf, 
 use sources::{open_source, open_source_with};
 #[cfg(test)]
 use test_hooks::{
-    check_refresh_panic, panic_on_refresh, record_full_refresh, record_link_scan, record_marker_scan, reset_secondary_scan_counts,
-    secondary_scan_counts, take_full_refreshes,
+    break_page_tree_on_next_edit, check_refresh_panic, maybe_break_page_tree, panic_on_refresh, record_full_refresh, record_link_scan,
+    record_marker_scan, reset_secondary_scan_counts, secondary_scan_counts, take_full_refreshes,
 };
 use xfa_form::{
     XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, decode_data_file, image_content_type, is_xfa_data_file, note_warnings, strip_xfa, sync_xfa_state,

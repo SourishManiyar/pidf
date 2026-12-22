@@ -191,6 +191,8 @@ impl Session {
         cx.redaction_marks.clear();
         // `next` is a copy: if the edit fails or crashes, the document is unchanged.
         run_checked_edit(&mut next, &edit, &mut cx)?;
+        #[cfg(test)]
+        crate::maybe_break_page_tree(&mut next);
         // A field's enter or exit scripts that changed nothing leave no edit behind (no undo step,
         // nothing unsaved); what they showed or asked for still goes out. Only an event on its own:
         // a batch keeps the other edits it holds.
@@ -497,6 +499,13 @@ impl Session {
             Self::release_working(doc);
         }
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
+        // Comment, form-field (values and appearances) and metadata edits can't change `/Pages`:
+        // they write annotation, field and document-information objects, never the page tree.
+        // So the renderer isn't asked to parse the new file to count its pages, as it is after a
+        // content edit (`refresh_content`) and as a full re-inspection does after page edits
+        // (insert, delete, rotate, reorder: `Scope::Full`). What is left to check is cheap and
+        // still worth it: that the catalog and its `/Pages` read, from the document already open.
+        page_tree_resolves(&editor.cos)?;
         // Comment edits, and form edits (a script may change annotation properties), may change
         // annotation dictionaries, invalidating cached appearances.
         if matches!(scope, Scope::Comments | Scope::Form) {
@@ -735,6 +744,17 @@ impl Session {
         doc.bytes = bytes;
         Ok(())
     }
+}
+
+/// The cheap check of an edit that can't change the page tree ([`Session::refresh_scoped`]): the
+/// catalog is a dictionary and its `/Pages` one too, read from `cos` without parsing anything.
+fn page_tree_resolves(cos: &pidf_cos::Document) -> Result<(), EditError> {
+    let catalog = cos.root().map(|r| cos.get(r));
+    let pages = catalog.as_deref().and_then(pidf_cos::Object::as_dict).and_then(|c| c.get(b"Pages")).map(|p| cos.resolve(p));
+    if pages.as_deref().and_then(pidf_cos::Object::as_dict).is_none() {
+        return Err(EditError::Reopen("the edit left the document without a readable page tree".into()));
+    }
+    Ok(())
 }
 
 /// Hand on what an edit's XFA scripts showed or asked for (`out`), and when one of them ran away,

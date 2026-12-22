@@ -80,3 +80,50 @@ fn no_stale_page_after_rapid_successive_edits() {
     assert!(shown.rgba == fresh(&s, id, 0).rgba, "the page is the last edit's");
     assert_eq!(s.get(id).unwrap().info.annotations.len(), 3);
 }
+
+/// Step 2: edits that can't change `/Pages` (comments, field values, metadata) don't have the
+/// renderer parse the new file to check its pages; a content edit and a page edit still do.
+#[test]
+fn only_edits_that_can_change_the_page_tree_have_the_renderer_check_it() {
+    let mut s = Session::new();
+    let id = s.open("form.pdf", None, Arc::new(form_with_field("name")), None).unwrap();
+    let parses = |label: &str, s: &mut Session, edit: Edit| {
+        let before = pidf_render::parses_on_this_thread();
+        s.apply(id, edit).unwrap_or_else(|e| panic!("{label}: {e}"));
+        pidf_render::parses_on_this_thread() - before
+    };
+    assert_eq!(parses("comment", &mut s, square(0, 20.0)), 0);
+    assert_eq!(parses("field", &mut s, Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("typed".into()) }), 0);
+    assert_eq!(parses("metadata", &mut s, Edit::SetInfo { key: "Title".into(), value: "Report".into() }), 0);
+    let text = AddedText { rect: [20.0, 250.0, 180.0, 280.0], text: "Added".into(), ..Default::default() };
+    assert_eq!(parses("content", &mut s, Edit::AddText { page: 0, text }), 1, "a content edit has its pages checked");
+    assert!(parses("rotate", &mut s, Edit::RotatePages { pages: vec![0], degrees: 90 }) >= 1, "a page edit is inspected again");
+}
+
+/// Step 2: an edit that leaves no readable page tree is refused with an error, whichever check
+/// catches it, and the document is left as it was.
+#[test]
+fn an_edit_that_breaks_the_page_tree_is_refused() {
+    let mut s = Session::new();
+    let id = s.open("form.pdf", None, Arc::new(form_with_field("name")), None).unwrap();
+    let text = AddedText { rect: [20.0, 250.0, 180.0, 280.0], text: "Added".into(), ..Default::default() };
+    let edits = [
+        ("comment", square(0, 20.0)),
+        ("field", Edit::SetFieldValue { name: "name".into(), value: FieldValue::Text("typed".into()) }),
+        ("metadata", Edit::SetInfo { key: "Title".into(), value: "Report".into() }),
+        ("content", Edit::AddText { page: 0, text }),
+        ("rotate", Edit::RotatePages { pages: vec![0], degrees: 90 }),
+    ];
+    for (label, edit) in edits {
+        let saved = s.save_bytes(id).unwrap();
+        crate::break_page_tree_on_next_edit();
+        let err = s.apply(id, edit).expect_err(label);
+        assert!(matches!(err, EditError::Reopen(_)), "{label}: {err}");
+        let doc = s.get(id).unwrap();
+        assert!(!doc.dirty, "{label}: nothing changed");
+        assert!(doc.info.annotations.iter().all(|a| a.subtype != "Square"), "{label}");
+        assert_eq!(doc.info.pages.len(), 1, "{label}");
+        assert_eq!(s.save_bytes(id).unwrap(), saved, "{label}: the document is as it was");
+        assert!(!drawn(&s, id, 0).rgba.is_empty(), "{label}: the page still draws");
+    }
+}
