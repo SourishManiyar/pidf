@@ -4,7 +4,7 @@ use super::{
     Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
     XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, guard, info_fields,
     inspect_with_cos, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of,
-    sync_xfa_state, undrawn_notices, uses_scripts, write_incremental, xfa, xfa_sync_datasets,
+    sync_xfa_state, undrawn_notices, uses_scripts, working_and_display, write_incremental, xfa, xfa_sync_datasets,
 };
 use crate::{EditNotice, MarkKind, print_preview_layers};
 
@@ -511,12 +511,12 @@ impl Session {
         if matches!(scope, Scope::Comments | Scope::Form) {
             editor.appearances.clear();
         }
-        let bytes = if editor.cos.is_modified() {
-            Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
-        } else {
-            editor.cos.bytes().clone()
-        };
         if scope == Scope::Metadata {
+            let bytes = if editor.cos.is_modified() {
+                Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
+            } else {
+                editor.cos.bytes().clone()
+            };
             for (field, value) in info_fields(&mut doc.info, &editor.cos) {
                 *field = value;
             }
@@ -574,10 +574,15 @@ impl Session {
             // Handled above (content-only refresh); the arm keeps the match total.
             Scope::Content => return Self::refresh_content(doc, None),
         }
+        let crate::document::Refreshed { bytes, display, signatures } = working_and_display(
+            editor,
+            !doc.signatures.is_empty(),
+            |cos, bytes| signatures_of(cos, bytes, &doc.trust, &doc.sig_cache),
+            &doc.captions,
+        )?;
         doc.info.file_size = bytes.len();
         doc.form = form;
-        let mut signatures = if doc.signatures.is_empty() { Vec::new() } else { signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache) };
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        doc.display = display;
         doc.signatures = Arc::new(signatures);
         doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;
@@ -629,11 +634,12 @@ impl Session {
         Self::release_working(doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
-        let bytes = if editor.cos.is_modified() {
-            Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
-        } else {
-            editor.cos.bytes().clone()
-        };
+        let crate::document::Refreshed { bytes, display, signatures } = working_and_display(
+            editor,
+            !doc.signatures.is_empty(),
+            |cos, bytes| signatures_of(cos, bytes, &doc.trust, &doc.sig_cache),
+            &doc.captions,
+        )?;
         // The edit must still leave a file the viewer can open; anything else rolls back above.
         pidf_render::check_pages(bytes.clone(), doc.password.as_deref(), doc.info.pages.len()).map_err(|e| EditError::Reopen(e.to_string()))?;
         let (touches_added, touches_marks) = Self::content_refresh_lists(edit);
@@ -641,8 +647,7 @@ impl Session {
             doc.marker_scan = OnceLock::new();
         }
         doc.info.file_size = bytes.len();
-        let mut signatures = if doc.signatures.is_empty() { Vec::new() } else { signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache) };
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        doc.display = display;
         doc.signatures = Arc::new(signatures);
         doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
         doc.bytes = bytes;

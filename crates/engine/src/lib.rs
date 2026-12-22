@@ -168,7 +168,7 @@ use document::page_runs;
 pub use document::{Document, EditNotice, TextNotice, display_bytes_for, render_password_for};
 use document::{
     carry_verdict_marks, display_bytes, display_bytes_then, info_fields, recovered_render_password, same_pages, shown_under_redactions,
-    undrawn_notices,
+    undrawn_notices, working_and_display,
 };
 pub use edit::{BATCH_LABELS, EDIT_LABELS, Edit};
 pub use error::{EditError, SourceProblem};
@@ -186,8 +186,9 @@ pub use sources::{CombineSource, Combined, combine_source_check, office_to_pdf, 
 use sources::{open_source, open_source_with};
 #[cfg(test)]
 use test_hooks::{
-    break_page_tree_on_next_edit, check_refresh_panic, maybe_break_page_tree, panic_on_refresh, record_full_refresh, record_link_scan,
-    record_marker_scan, reset_secondary_scan_counts, secondary_scan_counts, take_full_refreshes,
+    break_page_tree_on_next_edit, check_refresh_panic, maybe_break_page_tree, panic_in_next_refresh_write, panic_on_refresh, record_full_refresh,
+    record_link_scan, record_marker_scan, record_refresh_write_off_thread, refresh_writes_off_thread, reset_secondary_scan_counts,
+    secondary_scan_counts, take_full_refreshes, take_refresh_write_panic,
 };
 use xfa_form::{
     XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, decode_data_file, image_content_type, is_xfa_data_file, note_warnings, strip_xfa, sync_xfa_state,

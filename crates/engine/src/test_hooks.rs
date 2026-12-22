@@ -6,6 +6,34 @@ thread_local! {
     static BREAK_PAGE_TREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    static REFRESH_WRITE_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Working files an edit's refresh wrote on a thread of its own, in this process.
+static REFRESH_WRITES_OFF_THREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Make the next refresh on this thread panic while it writes the working file (on whichever
+/// thread it writes it).
+pub(crate) fn panic_in_next_refresh_write() {
+    REFRESH_WRITE_PANIC.with(|b| b.set(true));
+}
+
+/// [`panic_in_next_refresh_write`], read once by the refresh on this thread.
+pub(crate) fn take_refresh_write_panic() -> bool {
+    REFRESH_WRITE_PANIC.with(|b| b.replace(false))
+}
+
+pub(crate) fn record_refresh_write_off_thread() {
+    REFRESH_WRITES_OFF_THREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many working files refreshes wrote on a thread of their own, in this process (other tests
+/// running at the same time add theirs: only an increase means something).
+pub(crate) fn refresh_writes_off_thread() -> usize {
+    REFRESH_WRITES_OFF_THREAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Make the next edit on this thread leave a catalog without `/Pages`, as a broken edit would.
 pub(crate) fn break_page_tree_on_next_edit() {
     BREAK_PAGE_TREE.with(|b| b.set(true));

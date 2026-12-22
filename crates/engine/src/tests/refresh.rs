@@ -127,3 +127,62 @@ fn an_edit_that_breaks_the_page_tree_is_refused() {
         assert!(!drawn(&s, id, 0).rgba.is_empty(), "{label}: the page still draws");
     }
 }
+
+#[test]
+fn cos_documents_can_be_written_on_another_thread() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<pidf_cos::Document>();
+}
+
+/// The working file and the display copy as one written after the other, from the editor's
+/// document as it is now.
+fn written_in_turn(s: &mut Session, id: DocId) -> (Vec<u8>, Vec<u8>) {
+    let doc = s.doc_mut(id).unwrap();
+    let editor = doc.editor.as_mut().unwrap();
+    let working = Arc::new(pidf_cos::write_incremental(&editor.cos, &pidf_cos::SaveOptions::default()).unwrap());
+    let display = display_bytes(Some(editor), &working, &mut [], &doc.captions);
+    (working.to_vec(), display.to_vec())
+}
+
+/// Step 3 (the part done): a comment edit's refresh writes the working file on a thread of its
+/// own while the display copy is written, and both come out as they would one after the other.
+#[test]
+fn an_edit_writes_the_working_file_beside_the_display_copy() {
+    // A square without an appearance of its own: PiDF draws it into a display copy.
+    let bytes = pdf_with_annots(&[b"<< /Type /Annot /Subtype /Square /Rect [20 20 80 80] /C [1 0 0] /Border [0 0 4] >>"]);
+    let mut s = Session::new();
+    let id = s.open("square.pdf", None, Arc::new(bytes), None).unwrap();
+    let off_thread = crate::refresh_writes_off_thread();
+    s.apply(id, Edit::SetAnnotationContents { page: 0, index: 0, text: "Edited".into() }).unwrap();
+    assert!(crate::refresh_writes_off_thread() > off_thread, "the working file was written on another thread");
+    let (working, display) = written_in_turn(&mut s, id);
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.bytes.as_slice(), working.as_slice(), "the same working file");
+    assert_eq!(doc.display.as_slice(), display.as_slice(), "the same display copy");
+    assert!(!Arc::ptr_eq(&doc.bytes, &doc.display) && doc.display.len() > doc.bytes.len(), "the square is drawn into a copy");
+    assert!(drawn(&s, id, 0).rgba == fresh(&s, id, 0).rgba);
+    let text = AddedText { rect: [20.0, 250.0, 180.0, 280.0], text: "Added".into(), ..Default::default() };
+    s.apply(id, Edit::AddText { page: 0, text }).unwrap();
+    let (working, display) = written_in_turn(&mut s, id);
+    let doc = s.get(id).unwrap();
+    assert_eq!((doc.bytes.as_slice(), doc.display.as_slice()), (working.as_slice(), display.as_slice()), "and after a content edit");
+    assert!(drawn(&s, id, 0).rgba == fresh(&s, id, 0).rgba);
+}
+
+/// Step 3: a write that fails on the other thread (a panic there) is the edit's error, as it is
+/// on this one, and the edit is rolled back: the document is as it was, and still drawn.
+#[test]
+fn a_failed_write_on_the_writer_thread_rolls_the_edit_back() {
+    let (mut s, id) = session_with(1);
+    s.apply(id, square(0, 20.0)).unwrap();
+    let (bytes, display) = (s.get(id).unwrap().bytes.clone(), s.get(id).unwrap().display.clone());
+    crate::panic_in_next_refresh_write();
+    let err = s.apply(id, square(0, 80.0)).expect_err("the write failed");
+    assert!(matches!(&err, EditError::Write(m) if m.contains("injected panic")), "{err}");
+    let doc = s.get(id).unwrap();
+    assert_eq!(doc.info.annotations.len(), 1, "the edit is rolled back");
+    assert_eq!((doc.bytes.as_slice(), doc.display.as_slice()), (bytes.as_slice(), display.as_slice()));
+    assert!(drawn(&s, id, 0).rgba == fresh(&s, id, 0).rgba);
+    s.undo(id).unwrap();
+    assert!(s.get(id).unwrap().info.annotations.is_empty(), "the edit before it is still the one to undo");
+}
