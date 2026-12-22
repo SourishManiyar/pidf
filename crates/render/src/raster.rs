@@ -387,7 +387,32 @@ pub fn device_pixels(pt: f32, scale: f32) -> u32 {
 /// and reported as `Err((message, panicked))`.
 type Output = (u32, u32, Pixels, Option<Arc<crate::text::PageText>>, Option<Arc<crate::text::math::MathPage>>);
 
+/// Images the renderer decoded in this process ([`image_decodes_total`]).
+static IMAGE_DECODES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many images the renderer decoded while drawing pages in this process, on any thread, pool
+/// workers included: the decoded-image cache's misses. For diagnostics and benchmarks (an edit
+/// that leaves an image alone shouldn't decode it again).
+pub fn image_decodes_total() -> u64 {
+    IMAGE_DECODES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`render_page_uncounted`], counting the images it decoded in [`image_decodes_total`].
 fn render_page<'a>(
+    pdf: &'a Pdf,
+    cache: &RenderCache<'a>,
+    settings: &InterpreterSettings,
+    config: &RenderConfig,
+    req: RenderRequest,
+) -> Result<Output, (String, bool)> {
+    let before = hayro::hayro_interpret::image_decodes_on_this_thread();
+    let out = render_page_uncounted(pdf, cache, settings, config, req);
+    let decoded = hayro::hayro_interpret::image_decodes_on_this_thread().saturating_sub(before);
+    IMAGE_DECODES_TOTAL.fetch_add(u64::try_from(decoded).unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
+fn render_page_uncounted<'a>(
     pdf: &'a Pdf,
     cache: &RenderCache<'a>,
     settings: &InterpreterSettings,
