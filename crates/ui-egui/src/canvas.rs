@@ -3453,7 +3453,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     // asks: one is still there, saving doesn't lock it anyway, and the document isn't signed.
     let lock_offer = !app.flatten_fill_sign_on_save
         && app.placed_signatures.contains(&app.views[index].id)
-        && doc.info.annotations.iter().any(|a| a.fill_sign)
+        && doc.info.annotations.has_fill_sign()
         && !doc.is_signed();
     let view = &mut app.views[index];
     // Opened without the owner password and something is restricted. The notice says so unless

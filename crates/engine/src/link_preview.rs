@@ -156,7 +156,7 @@ pub fn preview_area(page: &PageInfo, view: DestView) -> [f32; 4] {
 /// change), one whose target page doesn't exist, or no such link. The area is the band; see
 /// [`LinkPreview::fit`].
 pub fn link_preview(info: &DocInfo, page: usize, index: usize) -> Option<LinkPreview> {
-    let link = info.links.iter().find(|l| l.page == page && l.index == index)?;
+    let link = info.links.on_page(page).find(|l| l.index == index)?;
     let LinkTarget::Page(target, view) = link.target else { return None };
     dest_preview(info, target, view, link.dest_name.as_deref())
 }

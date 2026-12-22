@@ -5650,7 +5650,7 @@ fn comment_summary_leaves_group_members_out_and_keeps_their_replies() {
     s.apply(id, rect_comment(0, [40.0, 40.0, 90.0, 90.0])).unwrap();
     s.apply(id, Edit::ReplyToAnnotation { page: 0, index: 0, text: "MEMBER_TEXT".into(), author: "Bob".into() }).unwrap();
     s.apply(id, Edit::ReplyToAnnotation { page: 0, index: 1, text: "REPLY_TO_MEMBER".into(), author: "Carol".into() }).unwrap();
-    let mut all = s.get(id).unwrap().info.annotations.clone();
+    let mut all = s.get(id).unwrap().info.annotations.clone().into_vec();
     all.iter_mut().find(|a| a.contents.as_deref() == Some("MEMBER_TEXT")).unwrap().grouped = true;
     let text = comment_summary("doc.pdf", &all, SummarySort::Page);
     assert!(!text.contains("MEMBER_TEXT") && !text.contains("Bob"), "{text}");
@@ -11780,6 +11780,32 @@ fn text_blocks_shared_hands_out_the_editors_cached_slice() {
     assert!(Arc::ptr_eq(&first, &doc.editor.as_ref().unwrap().text_blocks(0).unwrap()), "the editor's cache is handed out as it is");
     assert_eq!(doc.text_blocks(0), first.to_vec(), "the copying accessor reads the same blocks");
     assert_eq!(doc.page_images_shared(0).to_vec(), doc.page_images(0));
+}
+
+/// F-17: the viewer's per-page links index follows an edit that adds or removes a link, and undo.
+#[test]
+fn the_links_index_follows_link_edits() {
+    let (mut s, id) = session_with(3);
+    let on_page = |s: &Session, page| s.get(id).unwrap().info.links.on_page(page).map(|l| l.rect).collect::<Vec<_>>();
+    assert!(on_page(&s, 2).is_empty());
+    let add = |page| Edit::AddLink {
+        page,
+        rect: [10.0, 10.0, 80.0, 30.0],
+        action: LinkAction::Uri("https://example.org".into()),
+        style: LinkStyle::default(),
+    };
+    s.apply(id, add(2)).unwrap();
+    s.apply(id, add(0)).unwrap();
+    assert_eq!(on_page(&s, 2).len(), 1, "the new link is found on its page");
+    assert_eq!(on_page(&s, 0).len(), 1);
+    assert!(on_page(&s, 1).is_empty());
+    assert!(s.get(id).unwrap().info.links.is_indexed());
+    let index = s.get(id).unwrap().info.links.on_page(2).next().unwrap().index;
+    s.apply(id, Edit::DeleteLink { page: 2, index }).unwrap();
+    assert!(on_page(&s, 2).is_empty(), "the deleted link leaves the index");
+    assert_eq!(on_page(&s, 0).len(), 1);
+    s.undo(id).unwrap();
+    assert_eq!(on_page(&s, 2).len(), 1, "undo brings it back");
 }
 
 /// #4199, #3797: the spaces typed into a paragraph are all there after saving and reopening.

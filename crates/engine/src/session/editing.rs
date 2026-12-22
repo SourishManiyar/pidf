@@ -547,7 +547,7 @@ impl Session {
         match scope {
             Scope::Metadata => return Ok(()),
             Scope::Comments => {
-                doc.info.annotations = comment_list(&editor.cos);
+                doc.info.annotations = comment_list(&editor.cos).into();
                 // Link indexes are positions in /Annots, so comment insertion/deletion can move them.
                 doc.links = OnceLock::new();
             }

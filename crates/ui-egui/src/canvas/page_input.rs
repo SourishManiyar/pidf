@@ -279,7 +279,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
         && !ptr.any_down
         && view.presentation.is_none()
         && let Some(index) = link_of(hover.as_ref().map(|h| h.owner))
-        && let Some(link) = info.links.iter().find(|l| l.page == i && l.index == index)
+        && let Some(link) = info.links.on_page(i).find(|l| l.index == index)
         && pidf_engine::link_preview::link_preview(info, i, index).is_some()
     {
         frame.hover_link = Some(super::link_peek::Pointed {
@@ -1094,7 +1094,7 @@ pub(super) fn page_overlays(ui: &mut egui::Ui, view: &mut DocView, frame: &mut P
         && !input.consumed
         && let PagePress::Mine(Owner::Link { index }) = input.press
         && input.released_over
-        && let Some(l) = info.links.iter().find(|l| l.page == i && l.index == index)
+        && let Some(l) = info.links.on_page(i).find(|l| l.index == index)
     {
         frame.out.clicked_link = Some(l.target.clone());
     }

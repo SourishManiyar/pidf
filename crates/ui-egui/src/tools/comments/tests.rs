@@ -95,7 +95,7 @@ fn an_upright_note_on_a_turned_page_is_in_view_where_it_is_drawn() {
     // Screen x is user y here: `/Rect` spans x 20..40, the upright note x 40..70.
     let viewport = Rect::from_min_max(pos2(50.0, 0.0), pos2(140.0, 200.0));
     for (no_rotate, in_view) in [(true, true), (false, false)] {
-        let info = DocInfo { pages: vec![page.clone()], annotations: vec![note(no_rotate)], ..Default::default() };
+        let info = DocInfo { pages: vec![page.clone()], annotations: vec![note(no_rotate)].into(), ..Default::default() };
         let cx = PageCx {
             page: 0,
             xf: &xf,
@@ -166,17 +166,17 @@ fn a_kept_comment_is_found_where_a_delete_moved_it() {
     let changed = vec![listed(0, 0, "something else", None), listed(0, 1, "B", Some((0, 0)))];
     assert_eq!(after_delete(&before, &changed, gone, (0, 2)), None);
 
-    let info = DocInfo { annotations: before.clone(), ..Default::default() };
+    let info = DocInfo { annotations: before.clone().into(), ..Default::default() };
     let mut view = CommentView::from_info(&info);
     view.selected = Some((0, 2));
     view.editing = Some((0, 3, "typed".into()));
-    view.annotation_deleted(&before, &DocInfo { annotations: after.clone(), ..Default::default() }, gone);
-    view.document_changed(&DocInfo { annotations: after.clone(), ..Default::default() });
+    view.annotation_deleted(&before, &DocInfo { annotations: after.clone().into(), ..Default::default() }, gone);
+    view.document_changed(&DocInfo { annotations: after.clone().into(), ..Default::default() });
     assert_eq!((view.selected, view.editing), (Some((0, 0)), Some((0, 1, "typed".into()))), "both follow");
     let mut view = CommentView::from_info(&info);
     view.editing = Some((0, 4, "typed".into()));
     view.editor_focus = Some(EditorFocus::Take);
-    view.annotation_deleted(&before, &DocInfo { annotations: after.clone(), ..Default::default() }, gone);
+    view.annotation_deleted(&before, &DocInfo { annotations: after.clone().into(), ..Default::default() }, gone);
     assert_eq!((view.editing, view.editor_focus), (None, None), "the editor closes with the reply it was open on");
 }
 
@@ -440,7 +440,8 @@ fn context_menu_colour_submenu_keeps_its_picker_open_and_a_swatch_closes_the_men
             text_box: None,
             popup: None,
             no_rotate: false,
-        }],
+        }]
+        .into(),
         ..Default::default()
     };
     let mut view = DocView::new(pidf_engine::DocId(1), &info, crate::canvas::ViewDefaults::default());
@@ -649,7 +650,7 @@ fn markup_comment_markers_stay_inside_turned_and_zoomed_pages() {
                 top.index = 1;
                 // Inspection order can differ from /Annots order. Picking the marker
                 // must select the same topmost comment as hovering its marked text.
-                let hit_info = DocInfo { annotations: vec![top, a.clone()], ..info.clone() };
+                let hit_info = DocInfo { annotations: vec![top, a.clone()].into(), ..info.clone() };
                 let hit_cx = PageCx { info: &hit_info, ..cx };
                 assert_eq!(hit_cx.comment_at(marker.center()).map(|a| a.index), Some(1));
                 a.contents = None;
@@ -690,7 +691,7 @@ fn stale_comment_state_is_cleared_and_delete_never_hits_non_comment_slots() {
     // Page 0 has a Widget at index 0 (not in `info.annotations`), and Text comments at 1 and 2.
     let info = DocInfo {
         pages: vec![PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 }],
-        annotations: vec![annot(1, "c1"), annot(2, "c2")],
+        annotations: vec![annot(1, "c1"), annot(2, "c2")].into(),
         ..Default::default()
     };
     let mut view = DocView::new(pidf_engine::DocId(1), &info, crate::canvas::ViewDefaults::default());
@@ -710,7 +711,7 @@ fn stale_comment_state_is_cleared_and_delete_never_hits_non_comment_slots() {
 
     // Deleting comment 1 shifts comment 2 down to index 1: stale state at (0, 2) and shifted (0, 1) must clear.
     let mut shifted = info.clone();
-    shifted.annotations = vec![annot(1, "c2")];
+    shifted.annotations = vec![annot(1, "c2")].into();
     view.comments.selected = Some((0, 1));
     view.comments.open_editor(0, 1, "for c1, not c2".into());
     view.comments.composer = Some(Composer { page: 0, at: [10.0, 10.0], kind: ComposerKind::Edit(1), text: "for c1".into(), focus: false });
@@ -776,7 +777,7 @@ fn an_unnamed_shift_clears_state_for_the_old_index() {
             PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 },
             PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 },
         ],
-        annotations: vec![annot(1), annot(2)],
+        annotations: vec![annot(1), annot(2)].into(),
         ..Default::default()
     };
     let mut view = DocView::new(pidf_engine::DocId(1), &info, crate::canvas::ViewDefaults::default());
@@ -785,7 +786,7 @@ fn an_unnamed_shift_clears_state_for_the_old_index() {
     view.comments.composer = Some(Composer { page: 0, at: [10.0, 10.0], kind: ComposerKind::Edit(1), text: "the first note".into(), focus: false });
     view.comments.gesture = Some(Gesture::Move { page: 0, index: 1, from: pos2(0.0, 0.0) });
     let mut shifted = info.clone();
-    shifted.annotations = vec![annot(1)];
+    shifted.annotations = vec![annot(1)].into();
     view.document_changed(&shifted);
     assert_eq!(view.comments.selected, None);
     assert_eq!(view.comments.editing, None);
@@ -837,7 +838,7 @@ fn the_hover_outline_goes_round_what_a_press_would_take() {
     let page = PageInfo { width: 200.0, height: 200.0, label: String::new(), crop: [0.0, 0.0, 200.0, 200.0], rotation: 0 };
     let xf = PageXform { rect: Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0)), rot: 0, pw: 200.0, ph: 200.0 };
     let highlight = Annotation { rect: [50.0, 50.0, 150.0, 150.0], ..annotation("Highlight", None, false) };
-    let info = DocInfo { pages: vec![page], annotations: vec![highlight], ..Default::default() };
+    let info = DocInfo { pages: vec![page], annotations: vec![highlight].into(), ..Default::default() };
     let prefs = CommentPrefs::default();
     // The pointer is over the highlight.
     let ptr = PagePointer { pos: Some(pos2(100.0, 100.0)), ..PagePointer::default() };
@@ -870,7 +871,7 @@ fn comment_marker_wins_over_an_overlapping_body_for_pick_and_hover() {
     let xf = PageXform { rect: Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0)), rot: 0, pw: 200.0, ph: 200.0 };
     let markup = Annotation { rect: [50.0, 50.0, 80.0, 65.0], index: 0, ..annotation("Highlight", Some("Anchor"), false) };
     let body = Annotation { rect: [0.0, 0.0, 200.0, 200.0], index: 1, ..annotation("Square", Some("Body"), false) };
-    let info = DocInfo { pages: vec![page], annotations: vec![body, markup], ..Default::default() };
+    let info = DocInfo { pages: vec![page], annotations: vec![body, markup].into(), ..Default::default() };
     let prefs = CommentPrefs::default();
     let ptr = PagePointer::default();
     let cx = PageCx {

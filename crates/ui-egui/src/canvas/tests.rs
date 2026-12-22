@@ -2328,6 +2328,49 @@ fn edit_caches_are_capped_and_cleared_on_a_new_generation() {
     assert_eq!(generations, vec![doc.edit_generation()], "the old generation's pages are dropped");
 }
 
+/// F-17: a frame finds the links under the pointer through the per-page index: with the pointer
+/// resting on a link of a document with hundreds of them, no frame reads the whole link list.
+#[test]
+fn frames_find_links_without_reading_every_link() {
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PiDFApp::new();
+        let bytes = app.session.create_blank(300.0, 400.0, 40).unwrap();
+        app.open_bytes("links.pdf", None, bytes.as_ref().clone()).unwrap();
+        let links = (0..40)
+            .flat_map(|page| {
+                (0..10).map(move |i| {
+                    let y = 300.0 - 25.0 * f64::from(i);
+                    (page, vec![[20.0, y, 280.0, y + 20.0]], format!("https://example.org/{page}/{i}"))
+                })
+            })
+            .collect();
+        assert!(app.apply_edit(Edit::AddLinks { links, style: pidf_engine::LinkStyle::default() }));
+        app.quick_tool = crate::QuickTool::Select;
+        app
+    });
+    let mut on_screen = None;
+    for _ in 0..600 {
+        h.run_steps(2);
+        on_screen = h.state().views[0].page_screen_rect(0);
+        if on_screen.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let r = on_screen.expect("the first page is on screen");
+    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().info.links.len(), 400);
+    // The first link, [20 300 280 320] in user space, on a 400 pt tall page.
+    let at = egui::pos2(r.left() + r.width() * 0.5, r.top() + r.height() * (90.0 / 400.0));
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(3);
+    let before = pidf_render::link_list_reads();
+    for _ in 0..10 {
+        h.event(egui::Event::PointerMoved(at));
+        h.run_steps(1);
+    }
+    assert_eq!(pidf_render::link_list_reads() - before, 0, "frames read only the hovered page's links");
+}
+
 /// Edit text & images keeps its boxes while page input is blocked (the window unfocused, a
 /// dialog or the palette open): the page's paragraphs are still measured for the latest edit
 /// and drawn, instead of vanishing until the pointer comes back.

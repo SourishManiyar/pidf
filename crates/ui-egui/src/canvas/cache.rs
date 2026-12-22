@@ -316,7 +316,7 @@ impl DocView {
         let (_, links) = self.text_links.get(&page)?;
         let page_info = info.pages.get(page)?;
         let (index, hit) = links.iter().enumerate().find(|(_, l)| l.contains(x, y))?;
-        let covered = info.links.iter().any(|l| l.page == page && hit.covered_by(page_info, l.rect));
+        let covered = info.links.on_page(page).any(|l| hit.covered_by(page_info, l.rect));
         (!covered).then_some((index, hit))
     }
 

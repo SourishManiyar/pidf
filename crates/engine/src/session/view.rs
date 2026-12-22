@@ -184,7 +184,7 @@ impl Session {
         for (page, info) in doc.info.pages.iter().enumerate().skip(from).take(MAX_TEXT_LINK_PAGES_PER_SCAN) {
             let res = r.render(pidf_render::RenderRequest { page, kind: pidf_render::RequestKind::Text, scale: 1.0, ..Default::default() });
             if let Some(text) = res.text {
-                let annotations: Vec<_> = doc.info.links.iter().filter(|l| l.page == page).collect();
+                let annotations: Vec<_> = doc.info.links.on_page(page).collect();
                 for link in crate::text_links::find_text_links(&text) {
                     if !annotations.iter().any(|l| link.covered_by(info, l.rect)) {
                         scan.links.push((page, link));

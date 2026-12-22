@@ -279,9 +279,11 @@ impl<'a> Inspector<'a> {
             }
             info.annotations.push(annotation);
         }
-        info.annotations.sort_by(|a, b| a.page.cmp(&b.page).then(b.rect[3].total_cmp(&a.rect[3])));
-        link_replies(&mut info.annotations);
-        fill_group_text(&mut info.annotations);
+        info.annotations.edit(|annotations| {
+            annotations.sort_by(|a, b| a.page.cmp(&b.page).then(b.rect[3].total_cmp(&a.rect[3])));
+            link_replies(annotations);
+            fill_group_text(annotations);
+        });
     }
 
     /// A callout's arrow point and knee (`/CL`, four or six numbers, without the end that meets

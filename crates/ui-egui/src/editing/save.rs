@@ -122,7 +122,7 @@ impl PiDFApp {
         // ask once whether to lock it into the page (#2149). Only while a Fill & Sign mark is still
         // there (undo may have taken it away), and never on a digitally signed document: locking
         // changes page content in an update, which validators report as a change after signing.
-        let still_marked = self.session.get(id).is_some_and(|d| d.info.annotations.iter().any(|a| a.fill_sign));
+        let still_marked = self.session.get(id).is_some_and(|d| d.info.annotations.has_fill_sign());
         let signed = self.session.get(id).is_some_and(|d| d.is_signed());
         let answered = self.lock_answered.take() == Some(id);
         if self.ask_to_lock_signatures

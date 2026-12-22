@@ -27,6 +27,7 @@ use crate::structure::{LazyStructure, ObjectId, Structure, as_bool, as_dict, as_
 
 mod annotations;
 mod core;
+mod indexed;
 mod model;
 mod navigation;
 mod resources;
@@ -37,6 +38,7 @@ use core::Inspector;
 pub use core::{check_pages, inspect, inspect_fonts, inspect_for_rendering, inspect_with_cos, pretty_date};
 #[cfg(test)]
 use core::{inspect_structure, spend};
+pub use indexed::{Annotations, Links, LinksOnPage, link_list_reads};
 pub use model::{
     Annotation, Attachment, AttachmentSource, DestView, Field, FieldKind, FontInfo, Layer, LayerItem, LayerOp, LayerRow, Link, LinkTarget,
     MAX_DEST_NAME_BYTES, MAX_GROUP_DEPTH, OutlineItem, PageInfo, PageTransition, Popup, Portfolio, PortfolioView, RemoteDestination, ReviewStates,
@@ -73,9 +75,12 @@ pub struct DocInfo {
     pub outline: Vec<OutlineItem>,
     /// The outline has bookmarks that `outline` leaves out (see `OUTLINE_WINDOW`, `OUTLINE_DEPTH`).
     pub outline_more: bool,
-    pub annotations: Vec<Annotation>,
+    /// The comments and other annotations; [`Annotations::has_fill_sign`] says whether any is a
+    /// Fill & Sign mark without reading them.
+    pub annotations: Annotations,
     pub fields: Vec<Field>,
-    pub links: Vec<Link>,
+    /// The link annotations; [`Links::on_page`] finds a page's through their index.
+    pub links: Links,
     /// The catalog's `/URI /Base` (ISO 32000-2 Table 211), the base for relative URI actions, when
     /// it is a string of at most [`crate::MAX_URI_BASE_BYTES`].
     pub uri_base: Option<String>,
