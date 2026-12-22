@@ -1667,12 +1667,12 @@ fn temporary_reader_keeps_file_views_and_evicts_data_of_its_own() {
     let mut reader = doc.object_reader();
     let read = reader.get(ObjRef::new(3, 0));
     let Object::Stream(s) = &*read else { panic!("stream") };
-    assert!(s.raw.shares(&reader.document.data), "no copy of the file's bytes");
+    assert!(s.raw.shares(reader.document.data.buf()), "no copy of the file's bytes");
     assert!(reader.document.cache.lock().unwrap().contains_key(&3), "a view costs nothing to keep");
     // Data of its own (decrypted streams, strings) counts: past the budget the cache is
     // cleared after the next read, including a failed one.
     let owned = Object::Stream(crate::Stream::from_raw(Dict::new(), vec![b'y'; ObjectReader::STREAM_BYTES + 1]));
-    let size = held_bytes(&owned, &reader.document.data, 0);
+    let size = held_bytes(&owned, reader.document.data.buf(), 0);
     reader.document.cache.lock().unwrap().insert(3, Ok(Arc::new(owned)), size, Default::default());
     assert_eq!(*reader.get(ObjRef::new(99, 0)), Object::Null);
     assert!(reader.document.cache.lock().unwrap().is_empty(), "owned data over budget is evicted");
@@ -1756,14 +1756,14 @@ fn editor_cache_counts_deeply_nested_strings() {
     source.update_dict(source.root().unwrap(), |d| d.set(b"Extension".to_vec(), Object::Array(objects))).unwrap();
     let bytes = Arc::new(crate::write_full(&source, &crate::SaveOptions::default()).unwrap());
     let doc = Document::open(bytes).unwrap();
-    let held = held_bytes(&nested, &doc.data, 0);
+    let held = held_bytes(&nested, doc.data.buf(), 0);
     assert!((1 << 20..(1 << 20) + 4096).contains(&held), "the string and a little tree: {held}");
     let root = doc.get(doc.root().unwrap());
     for reference in root.as_dict().unwrap().get(b"Extension").unwrap().as_array().unwrap() {
         let Object::Ref(reference) = reference else { panic!("indirect object") };
         drop(doc.get(*reference));
         let cache = doc.cache.lock().unwrap();
-        let owned = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, &doc.data, 0)));
+        let owned = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, doc.data.buf(), 0)));
         let strings = cache.values().filter(|o| o.as_array().is_some()).count();
         assert!(strings << 20 <= Document::EDITOR_CACHE_BYTES + (1 << 20), "{strings} MiB strings cached, {owned} bytes counted");
     }
@@ -2607,7 +2607,7 @@ fn the_editor_cache_charges_a_dictionary_for_the_values_it_holds() {
     let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
     let doc = Document::open(Arc::new(build(&bodies, "/Root 1 0 R"))).unwrap();
     let one = doc.get(crate::ObjRef::new(2, 0));
-    let held = held_bytes(&one, &doc.data, 0);
+    let held = held_bytes(&one, doc.data.buf(), 0);
     assert!(held > 2000 * std::mem::size_of::<Object>(), "the parsed tree counts: {held} bytes");
     for i in 0..count {
         drop(doc.get(crate::ObjRef::new(i as u32 + 2, 0)));
@@ -2615,7 +2615,7 @@ fn the_editor_cache_charges_a_dictionary_for_the_values_it_holds() {
     let cache = doc.cache.lock().unwrap();
     assert!(cache.owned() <= Document::EDITOR_CACHE_BYTES, "{} bytes held", cache.owned());
     assert!(cache.len() < count, "the byte budget evicted some, below the count cap: {} kept", cache.len());
-    let sum = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, &doc.data, 0)));
+    let sum = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, doc.data.buf(), 0)));
     assert_eq!(cache.owned(), sum, "the kept total is the cache's own");
 }
 

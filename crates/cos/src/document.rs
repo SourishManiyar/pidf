@@ -33,9 +33,47 @@ use state::{SECTION_READS, objstm_member};
 use xref::XrefIndex;
 pub use xref::{Revision, XrefEntry};
 
+/// The bytes a document reads: a whole buffer, or the first `len` bytes of a buffer shared with
+/// others (an earlier revision of a file, read inside the file's own bytes:
+/// [`Document::open_prefix_with_same_credentials`]). As a slice it is only those `len` bytes, so
+/// every read of the document (cross-reference data, objects, streams, recovery scans) ends at
+/// them: an earlier revision never sees the bytes a later one appended. [`Self::buf`] is the
+/// whole buffer, for sharing it (stream data, identity), never for reading.
+#[derive(Clone)]
+pub(crate) struct Source {
+    buf: Arc<Vec<u8>>,
+    len: usize,
+}
+
+impl Source {
+    pub(crate) fn whole(buf: Arc<Vec<u8>>) -> Self {
+        let len = buf.len();
+        Self { buf, len }
+    }
+
+    /// The first `len` bytes of `buf`; `None` past its end.
+    pub(crate) fn prefix(buf: Arc<Vec<u8>>, len: usize) -> Option<Self> {
+        (len <= buf.len()).then_some(Self { buf, len })
+    }
+
+    /// The whole buffer these bytes are (a prefix of): to share, never to read.
+    pub(crate) fn buf(&self) -> &Arc<Vec<u8>> {
+        &self.buf
+    }
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // `whole` and `prefix` only make in-bounds lengths; an empty slice keeps this panic-free.
+        self.buf.get(..self.len).unwrap_or_default()
+    }
+}
+
 #[derive(Clone)]
 pub struct Document {
-    data: Arc<Vec<u8>>,
+    data: Source,
     /// Where `endstream` occurs in `data`; see [`EndstreamIndex`].
     endstreams: Arc<EndstreamIndex>,
     source_identity: Arc<()>,
@@ -94,5 +132,7 @@ impl std::fmt::Debug for Document {
     }
 }
 
+#[cfg(test)]
+mod prefix_tests;
 #[cfg(test)]
 mod tests;

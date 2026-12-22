@@ -1,7 +1,7 @@
 use super::reader::find;
 use super::state::{Credentials, Slot};
 use super::xref::XrefIndex;
-use super::{Arc, BTreeMap, CosError, Dict, Document, HashSet, ObjRef, Object};
+use super::{Arc, BTreeMap, CosError, Dict, Document, HashSet, ObjRef, Object, Source};
 
 /// More objects than `/Encrypt` and `/ID` refer to in any file, so that one which refers to the page
 /// tree, say, doesn't have a whole document read to open it.
@@ -20,7 +20,7 @@ impl Document {
     /// original bytes, so saving always writes a full file.
     pub fn new_empty() -> Self {
         let mut doc = Document {
-            data: Arc::new(Vec::new()),
+            data: Source::whole(Arc::new(Vec::new())),
             endstreams: Arc::default(),
             source_identity: Arc::new(()),
             entries: Arc::new(XrefIndex::empty()),
@@ -79,7 +79,7 @@ impl Document {
     /// document is read-only: objects in a larger object stream read as missing, so the
     /// writers refuse to save it ([`CosError::ReadOnlyLimit`]).
     pub fn open_with_stream_limit(data: Arc<Vec<u8>>, password: Option<&str>, stream_limit: usize) -> Result<Self, CosError> {
-        Self::open_as(data, Credentials::Password(password), stream_limit)
+        Self::open_as(Source::whole(data), Credentials::Password(password), stream_limit)
     }
 
     /// This document, read within a tighter decompression bound for object streams, as
@@ -110,7 +110,24 @@ impl Document {
             Some(handler) => Credentials::Handler { handler, id0: self.first_id() },
             None => Credentials::Password(None),
         };
-        Self::open_as(data, credentials, self.stream_limit)
+        Self::open_as(Source::whole(data), credentials, self.stream_limit)
+    }
+
+    /// [`Self::open_with_same_credentials`] of the first `len` bytes of `buf` (the revision a
+    /// signature covers, inside the file's own bytes), without copying them. Every read stays
+    /// within those bytes: an offset, cross-reference section, object or stream of the revision
+    /// that points past `len` reads as it would in a copy of them that ends there, never as the
+    /// bytes a later revision appended. `bytes()` of the result is `buf` (shared), `source()`
+    /// the `len` bytes. Fails with `Syntax` when `len` is past the end of `buf`.
+    pub fn open_prefix_with_same_credentials(&self, buf: Arc<Vec<u8>>, len: usize) -> Result<Self, CosError> {
+        let available = buf.len();
+        let source = Source::prefix(buf, len)
+            .ok_or_else(|| CosError::Syntax { offset: available, detail: format!("a revision of {len} bytes is past the end of the file") })?;
+        let credentials = match &self.security {
+            Some(handler) => Credentials::Handler { handler, id0: self.first_id() },
+            None => Credentials::Password(None),
+        };
+        Self::open_as(source, credentials, self.stream_limit)
     }
 
     /// How many documents have been opened (parsed from bytes) on this thread, for tests and
@@ -126,7 +143,7 @@ impl Document {
         OPENS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn open_as(data: Arc<Vec<u8>>, credentials: Credentials<'_>, stream_limit: usize) -> Result<Self, CosError> {
+    fn open_as(data: Source, credentials: Credentials<'_>, stream_limit: usize) -> Result<Self, CosError> {
         // Not counted on a thread that is exiting: the count is only ever read on a live one.
         let _ = OPENS.try_with(|n| n.set(n.get().saturating_add(1)));
         OPENS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

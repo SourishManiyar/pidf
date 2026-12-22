@@ -15,8 +15,21 @@ use super::{
 const JBIG2_GLOBALS_HELD: usize = 2 * MAX_JBIG2_GLOBALS;
 
 impl Document {
+    /// The buffer the document was read from. For a document opened as a prefix of a shared
+    /// buffer ([`Self::open_prefix_with_same_credentials`]) that is the whole buffer, of which it
+    /// reads only [`Self::source`]: for identity (`Arc::ptr_eq`) and sharing, not to read.
     pub fn bytes(&self) -> &Arc<Vec<u8>> {
+        self.data.buf()
+    }
+
+    /// The bytes the document reads: all of [`Self::bytes`], or for a prefix, its first part.
+    pub fn source(&self) -> &[u8] {
         &self.data
+    }
+
+    /// [`Self::source`], shared (cheap to clone).
+    pub(crate) fn shared_source(&self) -> crate::document::Source {
+        self.data.clone()
     }
 
     /// Identity of the original bytes, xref and authenticated decode context. Edits and
@@ -600,7 +613,7 @@ impl Document {
         if overlay_reads() == edits_read && !matches!(loaded, Err(CosError::Poisoned)) {
             // The editing cache is bounded like the scan reader's: re-parsing a file-backed view
             // is cheap, and returned objects outlive eviction.
-            self.cache.lock().map_err(|_| CosError::Poisoned)?.insert(num, loaded.clone(), loaded_bytes(&loaded, &self.data), reads);
+            self.cache.lock().map_err(|_| CosError::Poisoned)?.insert(num, loaded.clone(), loaded_bytes(&loaded, self.data.buf()), reads);
             self.evict_editor_cache_if_over_budget(num)?;
         }
         loaded
@@ -863,7 +876,7 @@ impl Document {
     /// alive for as long as this edit exists: give it a buffer of its own (just its bytes).
     fn adopt(&self, obj: Object) -> Object {
         match obj {
-            Object::Stream(mut s) if s.raw.borrows_other_than(&self.data) => {
+            Object::Stream(mut s) if s.raw.borrows_other_than(self.data.buf()) => {
                 s.raw = s.raw.detached();
                 Object::Stream(s)
             }

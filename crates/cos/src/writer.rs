@@ -269,7 +269,9 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
     }
     let mut doc = doc.clone();
     stamp_mod_date(&mut doc, opts);
-    let original = doc.bytes().clone();
+    // What the document reads, shared, not copied (a prefix of a shared buffer reads only its
+    // first part, and only that is written).
+    let original = doc.shared_source();
     // The revision is written on its own and joined to the original at the end, so the result is
     // allocated once at its exact size: growing a buffer that holds a large original past a
     // guessed capacity would copy the whole file again and keep up to as much again unused.
@@ -562,7 +564,7 @@ fn full_save_trailer(doc: &Document, trailer_in: &Dict, map: &HashMap<ObjRef, u3
         }
     }
     if doc.output_security().0.is_none() {
-        ensure_id(&mut trailer, opts, doc.bytes());
+        ensure_id(&mut trailer, opts, doc.source());
     }
     if doc.new_id_required() {
         regenerate_id(&mut trailer, opts, out, doc.output_security().0.is_some());

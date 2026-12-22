@@ -54,6 +54,9 @@ mod fields_tests;
 #[cfg(test)]
 #[path = "pdf/revision_classification_tests.rs"]
 mod revision_classification_tests;
+#[cfg(test)]
+#[path = "pdf_revision_sharing_tests.rs"]
+mod revision_sharing_tests;
 
 /// One signature field.
 #[derive(Clone, Debug)]

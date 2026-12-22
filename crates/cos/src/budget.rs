@@ -79,7 +79,7 @@ impl ImageBudget {
                 _ => None,
             })
             .fold(0u64, u64::saturating_add);
-        let bytes = length(doc.bytes().len()).saturating_add(edited);
+        let bytes = length(doc.source().len()).saturating_add(edited);
         Self::with_work(IMAGE_WORK.saturating_add(bytes.saturating_mul(IMAGE_WORK_PER_BYTE)))
     }
 
