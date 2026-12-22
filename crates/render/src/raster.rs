@@ -751,6 +751,10 @@ impl PageRenderer {
     pub fn with_parsed(bytes: Arc<Vec<u8>>, config: RenderConfig, parsed: Option<&ParsedPdf>) -> Self {
         let (pdf, parser_builds) = match parsed.and_then(|p| p.of(&bytes, config.password.as_deref())) {
             Some(pdf) => (Some(pdf), 0),
+            // No bytes is no document: nothing to parse, and every request answers "could not be
+            // parsed", as a failed parse does. This is the placeholder a document's pool becomes
+            // while an edit is refreshed (`release_working`), so each edit parsed it once for nothing.
+            None if bytes.is_empty() => (None, 0),
             None => (parse(&bytes, config.password.as_deref()).map(Arc::new), 1),
         };
         let settings = config.settings();
