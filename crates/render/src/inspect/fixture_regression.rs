@@ -8,6 +8,14 @@
 //! comments, form fields, attachments, fonts, named destinations, document information and the
 //! rest of [`DocInfo`]. A change there is a change users see: check it, then record the new
 //! values with `PIDF_BLESS=1 cargo test -p pidf-render --lib fixture_regression`.
+//!
+//! The fonts a document doesn't embed are shown with the face standing in for them, and that
+//! face depends on the optional craft-fonts build input (AGENTS.md §1.4): with it, a Japanese
+//! font is drawn in a craft face; without it, nothing is drawn for it. So there are two records,
+//! `fixture_regression.txt` for a build without craft-fonts and `fixture_regression.craft.txt`
+//! for one with them (CI and releases), and the test checks the one for its own build. Bless
+//! both: once as above, and once with `CRAFT_FONTS_DIR` set to a craft-fonts checkout at the
+//! commit `.github/workflows/ci.yml` pins (`craft-fonts-ref`).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -16,8 +24,17 @@ use std::sync::Arc;
 use super::tests::{ATTACHMENTS, CUSTOM_INFO, DESTS, LAYERS, ORPHAN_FIELDS, TRANSITIONS};
 use super::{DocInfo, NamedDestinations, inspect, named_destinations};
 
-/// The values recorded, one block per fixture.
+/// The values recorded, one block per fixture, for a build without craft-fonts.
 const EXPECTED: &str = include_str!("fixture_regression.txt");
+
+/// The same for a build with craft-fonts, where fonts the document doesn't embed can have a craft
+/// face standing in.
+const EXPECTED_CRAFT: &str = include_str!("fixture_regression.craft.txt");
+
+/// The record for this build, and the file it is kept in.
+fn expected() -> (&'static str, &'static str) {
+    if pidf_fonts::CRAFT_FONTS.is_empty() { (EXPECTED, "fixture_regression.txt") } else { (EXPECTED_CRAFT, "fixture_regression.craft.txt") }
+}
 
 /// One document to inspect, and the password it opens with.
 pub(super) struct Fixture {
@@ -105,20 +122,21 @@ fn record(fixtures: &[Fixture]) -> String {
 #[test]
 fn inspection_of_damaged_files_shows_what_it_showed() {
     let now = record(&fixtures());
+    let (recorded, file) = expected();
     if std::env::var_os("PIDF_BLESS").is_some() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/inspect/fixture_regression.txt");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/inspect").join(file);
         std::fs::write(&path, &now).expect("records the values");
         return;
     }
-    let (expected, now): (Vec<&str>, Vec<&str>) = (EXPECTED.lines().collect(), now.lines().collect());
+    let (expected, now): (Vec<&str>, Vec<&str>) = (recorded.lines().collect(), now.lines().collect());
     let mut fixture = "";
     for (want, got) in expected.iter().zip(&now) {
         if let Some(name) = want.strip_prefix("== ") {
             fixture = name;
         }
-        assert_eq!(got, want, "{fixture}: inspection shows something else (PIDF_BLESS=1 records it, once checked)");
+        assert_eq!(got, want, "{fixture}: inspection shows something else than {file} (PIDF_BLESS=1 records it, once checked)");
     }
-    assert_eq!(now.len(), expected.len(), "fixtures were added or removed (PIDF_BLESS=1 records them, once checked)");
+    assert_eq!(now.len(), expected.len(), "fixtures were added or removed from {file} (PIDF_BLESS=1 records them, once checked)");
 }
 
 // ── fixtures ─────────────────────────────────────────────────────────────────────────────────
