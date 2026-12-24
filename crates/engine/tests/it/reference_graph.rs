@@ -15,7 +15,7 @@ fn graph(path: &str) -> (DocInfo, ReferenceGraph) {
     let bytes = Arc::new(std::fs::read(&path).expect("the test paper is committed"));
     let info = inspect(bytes.clone(), None).expect("inspects");
     let source = ExportSource {
-        bytes,
+        bytes: bytes.into(),
         config: RenderConfig::default(),
         pages: info.pages.len(),
         sizes: info.pages.iter().map(|p| (p.width, p.height)).collect(),
@@ -136,7 +136,7 @@ fn a_rotated_paper_gives_a_defined_graph() {
     let bytes = Arc::new(bytes);
     let info = inspect(bytes.clone(), None).expect("inspects");
     let source = ExportSource {
-        bytes,
+        bytes: bytes.into(),
         config: RenderConfig::default(),
         pages: info.pages.len(),
         sizes: info.pages.iter().map(|p| (p.width, p.height)).collect(),

@@ -9,7 +9,7 @@ what Acrobat Pro implements. This is PiDF's equivalent of a "geometry" or "codec
 the parts of the format users never see named but always feel. Feature-level detail is in
 `parity/acrobat-features.toml`; the gaps are ranked in [gaps.md](gaps.md).
 
-Legend: **own** (our code), **borrowed** (the vendored `hayro` bootstrap or `lopdf`), **partial**,
+Legend: **own** (our code), **borrowed** (the vendored `hayro` bootstrap), **partial**,
 **none**. "Evidence" names tests or checklist ids.
 
 **PDF specification and standards ≈ 60% ready** (estimated): syntax, encryption, annotations,

@@ -4,17 +4,14 @@
 use egui::text::LayoutJob;
 use egui::{Color32, TextFormat};
 
-use crate::canvas::DocView;
+use crate::canvas::{DocView, Excerpt, PANEL_RESULTS};
 use crate::theme::{self, Tokens};
 use crate::widgets;
-
-/// Glyphs of context shown on each side of a match.
-const CONTEXT: usize = 36;
 
 /// Draw the Search panel with its query, options, progress and clickable result excerpts.
 pub(crate) fn panel(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, pages: usize) {
     crate::widgets::begin_dialog(ui);
-    let searched = view.texts.len() + view.text_failed.len();
+    let searched = view.pages_searched();
     let Some(find) = view.find.as_mut() else { return };
     find.in_panel = true;
     let l = ui.label(egui::RichText::new(tl!("What word or phrase would you like to search for?")).color(t.text_muted));
@@ -58,24 +55,26 @@ pub(crate) fn panel(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, pages: us
     ui.add_space(4.0);
     let mut go = None;
     let mut last_page = None;
-    for (i, (p, range)) in find.matches.iter().enumerate().take(2000) {
+    for (i, (p, range)) in find.matches.iter().enumerate().take(PANEL_RESULTS) {
         if last_page != Some(*p) {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Page {label}"), &[("label", &(p + 1).to_string())])).small().color(t.text_faint));
             last_page = Some(*p);
         }
-        let Some(text) = view.texts.get(p) else { continue };
-        let n = text.glyphs.len();
-        let before = text.text_of(range.start.saturating_sub(CONTEXT)..range.start.min(n));
-        let hit = text.text_of(range.start.min(n)..range.end.min(n));
-        let after = text.text_of(range.end.min(n)..(range.end + CONTEXT).min(n));
-        let flat = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Read when the page was searched, so it stays when the page's text has been let go.
+        let excerpt = match find.excerpts.get(&(*p, range.start)) {
+            Some(e) => e.clone(),
+            None => match view.texts.get(p) {
+                Some(text) => Excerpt::of(text, range),
+                None => Excerpt { hit: find.case_query.clone(), ..Default::default() },
+            },
+        };
         let mut job = LayoutJob::default();
         let font = crate::theme::regular(12.5);
         let plain = TextFormat { font_id: font.clone(), color: t.text_muted, ..Default::default() };
-        job.append(&format!("…{} ", flat(before)), 0.0, plain.clone());
+        job.append(&format!("…{} ", excerpt.before), 0.0, plain.clone());
         job.append(
-            &flat(hit),
+            &excerpt.hit,
             0.0,
             TextFormat {
                 font_id: theme::semibold(12.5),
@@ -84,7 +83,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, pages: us
                 ..Default::default()
             },
         );
-        job.append(&format!(" {}…", flat(after)), 0.0, plain);
+        job.append(&format!(" {}…", excerpt.after), 0.0, plain);
         job.wrap.max_width = ui.available_width();
         let selected = find.current == Some(i);
         let resp = ui.add(egui::Button::selectable(selected, job).wrap()).on_hover_text(tl!("Go to this result"));

@@ -218,7 +218,7 @@ impl LinkPeek {
     /// this document.
     pub(crate) fn open(doc: &pidf_engine::Document, page: usize, index: usize, trigger: Trigger) -> Option<Self> {
         let preview = link_preview(&doc.info, page, index)?;
-        let link = doc.info.links.iter().find(|l| l.page == page && l.index == index)?;
+        let link = doc.info.links.on_page(page).find(|l| l.index == index)?;
         let LinkTarget::Page(_, dest) = link.target else { return None };
         let target_page = doc.info.pages.get(preview.page)?.clone();
         Some(Self {
@@ -277,7 +277,7 @@ impl LinkPeek {
         index: usize,
         trigger: Trigger,
     ) -> Option<Self> {
-        let link = doc.info.links.iter().find(|l| l.page == page && l.index == index)?;
+        let link = doc.info.links.on_page(page).find(|l| l.index == index)?;
         if !link.dest_name.as_deref().is_some_and(|n| ref_name(n).kind == RefKind::Citation) {
             return None;
         }

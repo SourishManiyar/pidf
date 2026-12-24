@@ -30,6 +30,102 @@ fn receive_before_deadline(pool: &RenderPool) -> RenderedPage {
     }
 }
 
+/// Installs a counting `on_ready` notification on `pool` that also checks, as it runs, that none of
+/// the pool's locks is held: (calls, a lock was held).
+#[cfg(not(target_arch = "wasm32"))]
+fn count_ready(pool: &RenderPool) -> (Arc<std::sync::atomic::AtomicUsize>, Arc<AtomicBool>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let held = Arc::new(AtomicBool::new(false));
+    let shared = Arc::downgrade(&pool.shared);
+    let (c, h) = (calls.clone(), held.clone());
+    pool.ensure_on_ready(move || {
+        Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            if let Some(s) = shared.upgrade()
+                && !(s.queue.unlocked() && s.busy.try_lock().is_ok() && s.stop.try_lock().is_ok() && s.stuck.try_lock().is_ok())
+            {
+                h.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+    (calls, held)
+}
+
+/// Waits until `calls` reaches `n`.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_calls(calls: &std::sync::atomic::AtomicUsize, n: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while calls.load(Ordering::SeqCst) < n {
+        assert!(std::time::Instant::now() < deadline, "{} of {n} notifications", calls.load(Ordering::SeqCst));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// F-07: each finished render tells the pool's owner once that a result is ready, from the worker
+/// with none of the pool's locks held, so the owner need not poll; nothing finished tells it
+/// nothing; a second notification asked for is not installed over the first.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_finished_render_notifies_its_owner_once_without_holding_a_pool_lock() {
+    let pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 1, RenderConfig::default());
+    let (calls, held) = count_ready(&pool);
+    let made = AtomicBool::new(false);
+    pool.ensure_on_ready(|| {
+        made.store(true, Ordering::SeqCst);
+        Arc::new(|| {})
+    });
+    assert!(!made.load(Ordering::SeqCst), "installed once");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing finished, nothing told");
+    pool.set_queue(vec![RenderRequest { page: 0, scale: 1.0, ..Default::default() }]);
+    wait_calls(&calls, 1);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one render, one notification");
+    let page = pool.try_recv().expect("the result is there when the owner is told");
+    assert!(page.error.is_none(), "{:?}", page.error);
+    // Two more pages, two more notifications.
+    pool.set_queue(vec![RenderRequest { page: 0, scale: 1.0, ..Default::default() }, RenderRequest { page: 0, scale: 2.0, ..Default::default() }]);
+    wait_calls(&calls, 3);
+    assert!(pool.try_recv().is_some() && pool.try_recv().is_some());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(!held.load(Ordering::SeqCst), "a notification ran under a pool lock");
+}
+
+/// F-07: closing a document while its pages render (its pool dropped) neither crashes nor leaks:
+/// the late result is dropped without telling anyone, the notification and what it holds are let
+/// go, and the threads exit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_pool_dropped_mid_render_tells_no_one_and_lets_its_notification_go() {
+    let pool = RenderPool::new(Arc::new(ONE_PAGE_TWICE.to_vec()), 2, RenderConfig::default());
+    let watch = pool.watch();
+    let (calls, _) = count_ready(&pool);
+    let witness = Arc::new(());
+    {
+        let witness = witness.clone();
+        // `count_ready` installed the notification; this one is not installed, and is dropped.
+        pool.ensure_on_ready(move || Arc::new(move || drop(witness.clone())));
+    }
+    assert_eq!(Arc::strong_count(&witness), 1);
+    *lock(&pool.shared.slow_page) = Some((0, std::time::Duration::from_millis(300)));
+    pool.set_queue(vec![RenderRequest { page: 0, scale: 1.0, ..Default::default() }, RenderRequest { page: 1, scale: 1.0, ..Default::default() }]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pool.shared.render_started.load(Ordering::Relaxed) < 2 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let told = calls.load(Ordering::SeqCst);
+    drop(pool);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !watch.stopped() {
+        assert!(std::time::Instant::now() < deadline, "the threads exit");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), told, "a result after the close tells no one");
+    assert_eq!(Arc::strong_count(&calls), 1, "the notification is let go");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_parser_is_lazy_and_initializes_once_under_contention() {
@@ -444,7 +540,7 @@ fn idle_and_skipped_workers_release_source_without_parsing() {
         // A dropped pool disconnects this channel. Running synchronously makes this check
         // deterministic even when a worker starts after the pool has already been replaced.
         drop(wake_tx);
-        worker(0, bytes, RenderConfig::default(), shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        worker(0, bytes.into(), RenderConfig::default(), shared.clone(), wake_rx, out, Arc::new(std::sync::atomic::AtomicBool::new(false)));
         assert_eq!(shared.parses.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(source.upgrade().is_none(), "retired workers release their source bytes");
         if skipped {
@@ -2202,7 +2298,7 @@ fn a_symbolic_truetype_font_without_an_encoding_reads_its_glyph_names() {
         pdf.extend(format!("trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).into_bytes());
         let mut r = PageRenderer::new(Arc::new(pdf), RenderConfig::default());
         let page = r.filtered_text(0, crate::text::TextFilter::default()).expect("the page has text");
-        page.glyphs.iter().map(|g| g.text.as_str()).collect()
+        page.glyphs.iter().map(|g| page.glyph_text(g)).collect()
     };
     assert_eq!(text_of(""), format!("Solid stateW{uni_char}?<=A"));
     // An encoding says what the codes are, so they read through it.
@@ -9574,7 +9670,7 @@ fn decoded_images_with_identical_dictionaries_keep_their_own_pixels() {
     assert_eq!(rgb_at(&out.rgba, w, 35, 35), [0, 0, 255], "the second image drew the first one's pixels");
     assert_eq!(rgb_at(&out.rgba, w, 100, 35), [255, 0, 0]);
     // One cache across a preview and then a final render, as a render worker keeps it.
-    let pdf = parse(&Arc::new(pdf), None).expect("parses");
+    let pdf = parse(&Arc::new(pdf).into(), None).expect("parses");
     let cache = RenderCache::new();
     let settings = InterpreterSettings::default();
     let preview = render_page(&pdf, &cache, &settings, &RenderConfig::default(), req(true)).expect("preview renders");
@@ -9601,6 +9697,103 @@ fn decoded_images_under_a_transfer_function_are_not_shared() {
     let w = out.width as usize;
     assert_eq!(rgb_at(&out.rgba, w, 35, 35), [0, 255, 255], "the transfer function was not applied to a cached image");
     assert_eq!(rgb_at(&out.rgba, w, 100, 35), [255, 0, 0]);
+}
+
+/// The colour and alpha of every raster image `pdf`'s first page draws, as the interpreter hands
+/// them to the device, kept alive together.
+fn raster_images_handed(pdf: Vec<u8>) -> Vec<(hayro::hayro_interpret::ImageData, Option<hayro::hayro_interpret::LumaData>)> {
+    use hayro::hayro_interpret::font::Glyph;
+    use hayro::hayro_interpret::hayro_syntax::Pdf;
+    use hayro::hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, ImageData, InterpreterCache, LumaData, Paint, PathDrawMode, SoftMask,
+        TransformExt, interpret_page,
+    };
+    use kurbo::{Affine, BezPath, Rect};
+
+    #[derive(Default)]
+    struct Handed(Vec<(ImageData, Option<LumaData>)>);
+    impl<'a> Device<'a> for Handed {
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
+        fn draw_glyph(&mut self, _: &Glyph<'a>, _: Affine, _: Affine, _: &Paint<'a>, _: &GlyphDrawMode) {}
+        fn draw_image(&mut self, image: Image<'a, '_>, _: Affine) {
+            if let Image::Raster(r) = image {
+                r.with_rgba(|data, alpha| self.0.push((data, alpha)), None);
+            }
+        }
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+    let parsed = Pdf::new(Arc::new(pdf)).expect("parses");
+    let page = &parsed.pages()[0];
+    let cache = InterpreterCache::new();
+    let initial = page.initial_transform(true).to_kurbo();
+    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, 130.0, 70.0), &cache, page.xref(), InterpreterSettings::default());
+    let mut device = Handed::default();
+    interpret_page(page, &mut ctx, &mut device);
+    device.0
+}
+
+fn pixels_of(image: &hayro::hayro_interpret::ImageData) -> &[u8] {
+    match image {
+        hayro::hayro_interpret::ImageData::Rgb(rgb) => &rgb.data,
+        hayro::hayro_interpret::ImageData::Luma(luma) => &luma.data,
+    }
+}
+
+/// A decoded image drawn again comes from the cache as the same pixels, not a copy of them
+/// (vendored hayro-interpret patch 109): two draws of one image, both still held, hand the device
+/// one buffer, and so do two draws of its soft mask.
+#[test]
+fn a_cached_decoded_image_is_shared_not_copied() {
+    let pdf = image_cache_pdf(
+        "q 20 0 0 20 10 10 cm /A Do Q q 20 0 0 20 60 10 cm /A Do Q",
+        "<< /XObject << /A 5 0 R >> >>",
+        &[
+            (
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Length 6 >>",
+                b"\xff\x00\x00\x00\x00\xff",
+            ),
+            ("<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 2 >>", b"\x80\xff"),
+        ],
+    );
+    let handed = raster_images_handed(pdf);
+    let [(first, first_alpha), (second, second_alpha)] = &handed[..] else { panic!("the image is drawn twice, not {} times", handed.len()) };
+    assert_eq!(pixels_of(first), [255, 0, 0, 0, 0, 255]);
+    assert_eq!(pixels_of(first).as_ptr(), pixels_of(second).as_ptr(), "the second draw shares the first one's pixels");
+    let (Some(first_alpha), Some(second_alpha)) = (first_alpha, second_alpha) else { panic!("both draws have their soft mask") };
+    assert_eq!(&first_alpha.data[..], [128, 255]);
+    assert_eq!(first_alpha.data.as_ptr(), second_alpha.data.as_ptr(), "and its mask's");
+}
+
+/// An image premultiplied with a `/Matte` colour (ISO 32000-2 §11.6.5.3) is handed over with the
+/// matte taken out, before its pixels are shared (vendored hayro-interpret patch 109): a sample
+/// at half coverage over a black matte comes back at twice its value, one fully covered as it is.
+#[test]
+fn a_matted_image_is_unpremultiplied_before_it_is_shared() {
+    let pdf = image_cache_pdf(
+        "q 20 0 0 20 10 10 cm /A Do Q q 20 0 0 20 60 10 cm /A Do Q",
+        "<< /XObject << /A 5 0 R >> >>",
+        &[
+            (
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 6 0 R /Length 6 >>",
+                b"\x40\x40\x40\xc8\x64\x00",
+            ),
+            (
+                "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Matte [0 0 0] /Length 2 >>",
+                b"\x80\xff",
+            ),
+        ],
+    );
+    let handed = raster_images_handed(pdf);
+    assert_eq!(handed.len(), 2);
+    for (image, alpha) in &handed {
+        assert_eq!(pixels_of(image), [127, 127, 127, 200, 100, 0], "64 at 128/255 coverage is 127 unpremultiplied");
+        assert_eq!(alpha.as_ref().map(|a| &a.data[..]), Some(&[128_u8, 255][..]));
+    }
 }
 
 /// A 4x4 one-component 8-bit JPX codestream with one decomposition level and an empty packet
@@ -9905,7 +10098,7 @@ fn soft_masks_handed_keyed(width: u32, height: u32, mask: &[u8], sizes: &[(u32, 
             let [a, b, c, d, ..] = transform.as_coeffs();
             let target = ((a.hypot(b) * f64::from(image.width())).ceil() as u32, (c.hypot(d) * f64::from(image.height())).ceil() as u32);
             if let Image::Raster(r) = image {
-                r.with_rgba(|_, alpha| self.0.extend(alpha.map(|a| (a.width, a.height, a.data))), Some(target));
+                r.with_rgba(|_, alpha| self.0.extend(alpha.map(|a| (a.width, a.height, a.data.to_vec()))), Some(target));
             }
         }
         fn pop_clip_path(&mut self) {}
@@ -9996,6 +10189,9 @@ mod type3_proc_cache;
 // hayro-interpret patch 91).
 mod failed_image_decodes;
 
+// A working file inside the buffer of its display copy reads as itself (stage 4).
+mod prefix_bytes;
+
 // A page past its rasterizer coverage leaves the rest out and says so (vendored vello_cpu patch 1).
 mod coverage_budget;
 
@@ -10016,6 +10212,14 @@ mod type3_proc_widths;
 // A symbolic TrueType font in the standard Macintosh glyph order reads its codes as Mac OS Roman
 // (vendored hayro-interpret patch 101).
 mod symbolic_truetype_mac_roman_text;
+
+// A pass over a document parses each font and decodes each image its pages share once (perf
+// audit B1; vendored hayro patch 34, hayro-interpret patch 107).
+mod shared_render_cache;
+
+// A hidden tab's pool lets go of its caches and keeps its threads and parse (step 5a).
+#[cfg(not(target_arch = "wasm32"))]
+mod released_caches;
 
 /// Render `pdf`'s first page at 72 dpi with no time limit beyond the test's own.
 fn render_first_page(pdf: Vec<u8>) -> RenderedPage {
@@ -10255,7 +10459,8 @@ fn japanese_substitute_spaces_keep_pdf_widths_and_unicode() {
         let mut renderer = PageRenderer::new(Arc::new(pdf), RenderConfig::default());
         let text = renderer.render(RenderRequest { page: 0, kind: RequestKind::Text, ..Default::default() });
         assert!(text.error.is_none(), "{:?}", text.error);
-        let glyphs: String = text.text.unwrap().glyphs.iter().map(|glyph| glyph.text.as_str()).collect();
+        let page = text.text.unwrap();
+        let glyphs: String = page.glyphs.iter().map(|glyph| page.glyph_text(glyph)).collect();
         assert_eq!(glyphs, "日\u{2002}\u{2002}本", "glyph substitution must not rewrite Unicode");
     }
 }
@@ -10310,7 +10515,8 @@ fn a_soft_hyphen_a_substitute_lacks_draws_its_hyphen() {
         let mut renderer = PageRenderer::new(Arc::new(soft), RenderConfig::default());
         let text = renderer.render(RenderRequest { page: 0, kind: RequestKind::Text, ..Default::default() });
         assert!(text.error.is_none(), "{:?}", text.error);
-        let glyphs: String = text.text.unwrap().glyphs.iter().map(|glyph| glyph.text.as_str()).collect();
+        let page = text.text.unwrap();
+        let glyphs: String = page.glyphs.iter().map(|glyph| page.glyph_text(glyph)).collect();
         assert_eq!(glyphs, "\u{ad}", "{base_font}: drawing the hyphen must not rewrite Unicode");
     }
 }
@@ -12096,6 +12302,143 @@ fn a_page_reported_without_kept_paints_has_an_empty_picture_pass() {
         let mut mask = vec![0u8; 200 * 200 * 4];
         render_into(page, &cache, &settings, &hide, &mut mask);
         assert_eq!(mask.iter().any(|b| *b != 0), kept, "{content} (comment: {annotation}): the pass draws exactly when reported");
+    }
+}
+
+/// F-05 fixtures: (what, PDF, scale) for the clipped picture pass to match the full-page one on.
+fn picture_pass_cases() -> Vec<(&'static str, Vec<u8>, f32)> {
+    let text = "BT /F1 9 Tf 10 80 Td (Text and lines) Tj ET 0 0 0 RG 2 w 10 10 m 90 60 l S 0.2 0.3 0.8 rg 50 20 30 20 re f";
+    let rotated = |pdf: Vec<u8>, degrees: u32| {
+        String::from_utf8(pdf).expect("ASCII").replacen("/Type /Page /Parent", &format!("/Type /Page /Rotate {degrees} /Parent"), 1).into_bytes()
+    };
+    let one = format!("{text} q 20 0 0 10 60 20 cm /Im Do Q");
+    let apart = format!("{text} q 8 0 0 8 3 4 cm /Im Do Q q 12 0 0 6 82 88 cm /Im Do Q q 0 5 -5 0 50 45 cm /Im Do Q");
+    let edges = format!("{text} q 40 0 0 30 -15 80 cm /Im Do Q q 30 0 0 30 85 -10 cm /Im Do Q q 20 0 0 200 40 -50 cm /Im Do Q");
+    let mitred = "0.1 0.6 0.2 RG 10 w 10 M 20 20 m 50 90 l 80 20 l S 0 0 0 rg 5 5 10 10 re f";
+    vec![
+        ("one picture", dark_fixture(100, 100, &one, false), 2.0),
+        ("one picture, fractional scale", dark_fixture(100, 100, &one, false), 1.37),
+        ("pictures far apart", dark_fixture(100, 100, &apart, false), 2.0),
+        ("pictures over the edges", dark_fixture(100, 100, &edges, false), 2.0),
+        ("a rotated page", rotated(dark_fixture(120, 80, &apart, false), 90), 2.0),
+        ("a page turned 270", rotated(dark_fixture(120, 80, &edges, false), 270), 1.5),
+        ("a shading", dark_fixture(100, 100, &format!("{text} q 10 10 20 20 re W n /Sh sh Q"), false), 2.0),
+        ("a comment", dark_fixture(100, 100, text, true), 2.0),
+        ("mitred coloured strokes", dark_fixture(100, 100, mitred, false), 2.0),
+    ]
+}
+
+/// Renders `req` of `pdf` in the dark mode (`colors`), with the picture pass over the whole page
+/// when `full_page` (the pass before F-05), and the passes and pixels the picture pass took.
+fn dark_render(pdf: &[u8], colors: ReadingColors, req: RenderRequest, full_page: bool) -> (RenderedPage, usize, usize) {
+    super::FULL_PAGE_PICTURE_PASS.with(|f| f.set(full_page));
+    let (passes, pixels) = (MASK_PASSES.with(std::cell::Cell::get), super::MASK_PIXELS.with(std::cell::Cell::get));
+    let page = PageRenderer::new(Arc::new(pdf.to_vec()), RenderConfig { reading_colors: colors, ..Default::default() }).render(req);
+    super::FULL_PAGE_PICTURE_PASS.with(|f| f.set(false));
+    assert!(page.error.is_none(), "{:?}", page.error);
+    (page, MASK_PASSES.with(std::cell::Cell::get) - passes, super::MASK_PIXELS.with(std::cell::Cell::get) - pixels)
+}
+
+/// F-05: the dark mode's picture pass, clipped to the box the first pass found pictures in, gives
+/// the very bytes the full-page pass gave, on a page with one picture, pictures far apart,
+/// pictures over the page's edges, turned pages, a shading, a comment and kept strokes, at whole
+/// and fractional scales, whole and in tiles; and it is still one pass.
+#[test]
+fn the_clipped_picture_pass_gives_the_full_page_passes_bytes() {
+    let only_black = ReadingColors::parse_dark("dark", None, None, Some(true), None, Some(1.7)).unwrap();
+    for (what, pdf, scale) in picture_pass_cases() {
+        for colors in [ReadingColors::dark(170), ReadingColors::dark(60), only_black] {
+            let whole = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale, tag: 0, preview: false };
+            let tile = RenderRequest { tile: Some(super::Tile { x: 37, y: 21, w: 90, h: 70 }), ..whole };
+            for req in [whole, tile] {
+                let (clipped, passes, pixels) = dark_render(&pdf, colors, req, false);
+                let (full, full_passes, full_pixels) = dark_render(&pdf, colors, req, true);
+                assert_eq!((clipped.width, clipped.height), (full.width, full.height), "{what}");
+                let differing = clipped.rgba.iter().zip(full.rgba.iter()).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "{what} ({:?}, tile {:?}): bytes differ", colors.params.and_then(|p| p.gamma), req.tile);
+                // A tile may hold no picture; a page always does.
+                assert_eq!(passes, full_passes, "{what}");
+                assert!(passes <= 1, "{what}: one picture pass at most");
+                assert!(pixels <= full_pixels, "{what}: {pixels} > {full_pixels}");
+            }
+        }
+    }
+}
+
+/// F-05 (settles B5 "reading mode renders image pages twice"): a page of text with a picture
+/// renders the page once; the picture pass renders only from the render's corner to the far
+/// corner of the picture, not a second page. Counted: a 200 × 200 pixel page with a 40 × 20
+/// pixel picture near its top left renders 62 × 62 pixels in the picture pass instead of
+/// 200 × 200; near its bottom right, 162 × 162.
+#[test]
+fn an_image_page_in_the_dark_mode_renders_the_page_once() {
+    let req = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 2.0, tag: 0, preview: false };
+    let page_pixels = 200 * 200;
+    for (place, at, most) in [("top left", "10 70", 62 * 62), ("bottom right", "60 20", 162 * 162)] {
+        let pdf = dark_fixture(100, 100, &format!("BT /F1 9 Tf 10 50 Td (Text) Tj ET q 20 0 0 10 {at} cm /Im Do Q"), false);
+        let (_, passes, pixels) = dark_render(&pdf, ReadingColors::dark(170), req, false);
+        let (_, full_passes, full_pixels) = dark_render(&pdf, ReadingColors::dark(170), req, true);
+        assert_eq!((passes, full_passes), (1, 1), "{place}");
+        assert_eq!(full_pixels, page_pixels, "{place}: before, a second page-sized render");
+        assert_eq!(pixels, most, "{place}: the picture pass rendered {pixels} pixels");
+    }
+}
+
+/// What the first pass reports bounds the picture pass: the full-page `hide_paints` pass draws
+/// nothing outside `kept_bounds`, so clipping it there drops nothing.
+#[test]
+fn the_picture_pass_draws_nothing_outside_the_reported_bounds() {
+    let config = RenderConfig::default();
+    let settings = config.settings();
+    let only_black = ReadingColors::parse_dark("dark", None, None, Some(true), None, Some(1.7)).unwrap();
+    for ((what, pdf, scale), colors) in picture_pass_cases().into_iter().flat_map(|c| [(c.clone(), ReadingColors::dark(170)), (c, only_black)]) {
+        let pdf = Pdf::new(pdf).expect("parses");
+        let pages = pdf.pages();
+        let page = pages.first().expect("one page");
+        let cache = RenderCache::new();
+        let replacement = hayro::ColorReplacement::from(colors.params.expect("dark mode"));
+        let probe = RenderSettings { x_scale: scale, y_scale: scale, color_replacement: Some(replacement), ..Default::default() };
+        let (w, h) = hayro::render_size(page, &probe);
+        let rs = RenderSettings { width: Some(w), height: Some(h), ..probe };
+        let mut first = vec![0u8; usize::from(w) * usize::from(h) * 4];
+        let report = render_into_reporting(page, &cache, &settings, &rs, &mut first);
+        let [bx, by, bw, bh] = report.kept_bounds.unwrap_or_default();
+        assert_eq!(report.kept_bounds.is_some(), report.kept_paints, "{what}");
+        let hide =
+            RenderSettings { bg_color: TRANSPARENT, color_replacement: Some(hayro::ColorReplacement { hide_paints: true, ..replacement }), ..rs };
+        let mut mask = vec![0u8; first.len()];
+        render_into(page, &cache, &settings, &hide, &mut mask);
+        let inside =
+            |x: usize, y: usize| (usize::from(bx)..usize::from(bx + bw)).contains(&x) && (usize::from(by)..usize::from(by + bh)).contains(&y);
+        let outside =
+            mask.as_chunks::<4>().0.iter().enumerate().filter(|(i, px)| px[3] != 0 && !inside(i % usize::from(w), i / usize::from(w))).count();
+        assert_eq!(outside, 0, "{what}: the pass drew outside {:?}", report.kept_bounds);
+    }
+}
+
+/// The gamma over a mask of only a box is the gamma over a page-sized mask transparent outside
+/// it; a box or mask that doesn't fit leaves the page alone.
+#[test]
+fn the_gamma_in_a_box_matches_a_page_sized_mask() {
+    let params = ReadingColors::dark(170).params.expect("dark mode");
+    let (w, h) = (7usize, 5usize);
+    let page: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 % 256) as u8).collect();
+    let [bx, by, bw, bh] = [2usize, 1, 3, 3];
+    let small: Vec<u8> = (0..bw * bh * 4).map(|i| (i * 91 % 256) as u8).collect();
+    let mut full = vec![0u8; page.len()];
+    for r in 0..bh {
+        let at = ((by + r) * w + bx) * 4;
+        full[at..at + bw * 4].copy_from_slice(&small[r * bw * 4..(r + 1) * bw * 4]);
+    }
+    let mut expected = page.clone();
+    crate::reading::dark_gamma(&mut expected, Some(&full), &params);
+    let mut got = page.clone();
+    crate::reading::dark_gamma_in_box(&mut got, w, &small, [bx, by, bw, bh], &params);
+    assert_eq!(got, expected);
+    for bad in [[5, 1, 3, 3], [2, 3, 3, 3], [2, 1, 3, 2], [usize::MAX, 0, 2, 1]] {
+        let mut untouched = page.clone();
+        crate::reading::dark_gamma_in_box(&mut untouched, w, &small, bad, &params);
+        assert_eq!(untouched, page, "{bad:?}");
     }
 }
 

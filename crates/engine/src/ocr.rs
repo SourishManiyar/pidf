@@ -175,7 +175,7 @@ pub(crate) fn own_text(r: &mut PageRenderer, page: usize) -> Result<pidf_render:
 /// Whether `page` has text of its own ([`own_text`]). A stamp drawn as outlines on a scan still
 /// leaves the scan to read; its words are not read twice, since they count as already on the page.
 fn has_own_text(r: &mut PageRenderer, page: usize) -> bool {
-    own_text(r, page).is_ok_and(|t| t.glyphs.iter().any(|g| !g.text.trim().is_empty()))
+    own_text(r, page).is_ok_and(|t| t.glyphs.iter().any(|g| !t.glyph_text(g).trim().is_empty()))
 }
 
 /// How much of `word` the `text` boxes cover, from 0 to 1. Boxes are `[x0, y0, x1, y1]` in page
@@ -638,13 +638,13 @@ pub struct OcrGuard {
     pub(crate) pages: usize,
     pub(crate) revisions: usize,
     /// The document's working bytes when the job started; any edit rewrites them, so a shared
-    /// `Arc` pointer means "untouched".
-    pub(crate) bytes: Arc<Vec<u8>>,
+    /// buffer means "untouched".
+    pub(crate) bytes: pidf_cos::Bytes,
 }
 
 /// Everything recognition needs from a document, detached from the session.
 pub struct OcrJob {
-    bytes: Arc<Vec<u8>>,
+    bytes: pidf_cos::Bytes,
     password: Option<String>,
     infos: Vec<PageInfo>,
     /// Per page: the render scale (pixels per point) that shows its images at their own
@@ -659,7 +659,7 @@ pub struct OcrJob {
 /// A page's "has text" probe for skip-text: at least one non-blank text run. A failed probe
 /// (the text layer could not be read) never enables a skip.
 fn page_has_text(text: Option<&Arc<pidf_render::PageText>>) -> bool {
-    text.is_some_and(|t| t.glyphs.iter().any(|g| !g.text.trim().is_empty()))
+    text.is_some_and(|t| t.glyphs.iter().any(|g| !t.glyph_text(g).trim().is_empty()))
 }
 
 /// The widest region rendered as a tile: the renderer's tiles are at most this many pixels a
@@ -807,7 +807,7 @@ impl OcrSteps {
         let existing: Vec<[f32; 4]> = r
             .render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() })
             .text
-            .map(|t| t.glyphs.iter().filter(|g| !g.text.trim().is_empty()).map(|g| g.rect).collect())
+            .map(|t| t.glyphs.iter().filter(|g| !t.glyph_text(g).trim().is_empty()).map(|g| g.rect).collect())
             .unwrap_or_default();
         if settings.skip_text_pages && !settings.force_ocr && !existing.is_empty() && has_own_text(r, page) {
             return Err(skip("the page already contains text"));
@@ -1059,7 +1059,7 @@ impl Session {
         let Some(doc) = self.get(guard.doc) else {
             return Some("the document is no longer open".into());
         };
-        if !Arc::ptr_eq(&doc.bytes, &guard.bytes) {
+        if !doc.bytes.same(&guard.bytes) {
             return Some("the document changed since recognition started".into());
         }
         let now = doc.info.pages.len();
@@ -1341,8 +1341,9 @@ pub enum AreaJob {
     /// (rows top to bottom, as a column selection copies it). Nothing is recognised.
     Text(String),
     /// The area holds no text of the page's own: recognise it with this job (one page, its
-    /// [`OcrSettings::region`] set). [`OcrJob::run`] it anywhere, then [`area_reading`].
-    Read(OcrJob),
+    /// [`OcrSettings::region`] set). [`OcrJob::run`] it anywhere, then [`area_reading`]. Boxed:
+    /// a job is far larger than a line of text.
+    Read(Box<OcrJob>),
 }
 
 /// What was read in an area: the text, how many words, and the lowest confidence band among
@@ -1401,7 +1402,7 @@ impl Session {
         let mut r = PageRenderer::new(doc.bytes.clone(), config);
         if let Ok(own) = own_text(&mut r, page) {
             let glyphs: Vec<usize> =
-                own.glyphs_in(region).into_iter().filter(|&i| own.glyphs.get(i).is_some_and(|g| !g.text.trim().is_empty())).collect();
+                own.glyphs_in(region).into_iter().filter(|&i| own.glyphs.get(i).is_some_and(|g| !own.glyph_text(g).trim().is_empty())).collect();
             if !glyphs.is_empty() {
                 return Ok(AreaJob::Text(own.column_text(&glyphs)));
             }
@@ -1410,7 +1411,7 @@ impl Session {
             .ocr_job(id, &[page], OcrSettings { skip_text_pages: false, force_ocr: true, region: None, ..settings })
             .ok_or("the document could not be read")?;
         job.settings.region = Some(job.region_pixels(page, region).ok_or("the area is not a rectangle")?);
-        Ok(AreaJob::Read(job))
+        Ok(AreaJob::Read(Box::new(job)))
     }
 }
 
@@ -1430,7 +1431,7 @@ mod tests {
             own_text(&mut r, 0).unwrap()
         };
         let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-        for g in own.glyphs.iter().filter(|g| !g.text.trim().is_empty()) {
+        for g in own.glyphs.iter().filter(|g| !own.glyph_text(g).trim().is_empty()) {
             b = [b[0].min(g.rect[0]), b[1].min(g.rect[1]), b[2].max(g.rect[2]), b[3].max(g.rect[3])];
         }
         let png = export::Exporter::new(s.get(tid).unwrap()).png(0, 300.0).unwrap();
@@ -1608,10 +1609,14 @@ mod tests {
         assert!((0.0..=1.0).contains(&c), "{c}");
     }
     use crate::tests::fixture;
-    use pidf_render::TextGlyph;
 
-    fn glyph(text: &str) -> TextGlyph {
-        TextGlyph { text: text.into(), rect: [0.0, 0.0, 1.0, 1.0], quad: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], direction: [1.0, 0.0] }
+    /// A page of one-box glyphs with these texts.
+    fn glyphs(texts: &[&str]) -> pidf_render::PageText {
+        let mut page = pidf_render::PageText::default();
+        for t in texts {
+            page.push_glyph(t, [0.0, 0.0, 1.0, 1.0], [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [1.0, 0.0], 0, false);
+        }
+        page
     }
 
     /// The skip-text probe: at least one non-blank run; blank-only or missing text never
@@ -1621,9 +1626,9 @@ mod tests {
         let none: Option<Arc<pidf_render::PageText>> = None;
         assert!(!page_has_text(none.as_ref()), "a failed probe never enables a skip");
         assert!(!page_has_text(Some(Arc::new(pidf_render::PageText::default())).as_ref()));
-        let blank = pidf_render::PageText { glyphs: vec![glyph(" "), glyph("")], ..Default::default() };
+        let blank = glyphs(&[" ", ""]);
         assert!(!page_has_text(Some(Arc::new(blank)).as_ref()));
-        let has = pidf_render::PageText { glyphs: vec![glyph(" "), glyph("a")], ..Default::default() };
+        let has = glyphs(&[" ", "a"]);
         assert!(page_has_text(Some(Arc::new(has)).as_ref()));
     }
 
@@ -1895,12 +1900,12 @@ mod tests {
 
         // Applying the now-stale result is refused with its named reason and writes nothing.
         let after_edit = s.get(id).unwrap().bytes.clone();
-        assert!(!Arc::ptr_eq(&after_edit, &guard.bytes), "the edit rewrote the working bytes");
+        assert!(!after_edit.same(&guard.bytes), "the edit rewrote the working bytes");
         let revisions = s.get(id).unwrap().revision_ends().len();
         let why = s.apply_ocr_checked(id, &found, &guard).unwrap_err();
         assert_eq!(why, "the document changed since recognition started", "{why}");
         assert_eq!(s.get(id).unwrap().revision_ends().len(), revisions, "the refusal wrote no revision");
-        assert!(Arc::ptr_eq(&s.get(id).unwrap().bytes, &after_edit), "the refused apply wrote nothing");
+        assert!(s.get(id).unwrap().bytes.same(&after_edit), "the refused apply wrote nothing");
         assert!(crate::tests::page_texts(&s, id)[0].trim().is_empty(), "no text layer landed");
 
         // A fresh recognition over the current document applies: same flow, valid now.
@@ -2210,7 +2215,7 @@ mod tests {
         let before = s.get(id).unwrap().bytes.clone();
         let bytes = s.editable_ocr_bytes(id, &found).unwrap();
         // The open document was never touched.
-        assert!(Arc::ptr_eq(&s.get(id).unwrap().bytes, &before), "the source bytes are the same allocation");
+        assert!(s.get(id).unwrap().bytes.same(&before), "the source bytes are the same allocation");
         let mut out = Session::new();
         let oid = out.open("ocr.pdf", None, bytes, None).unwrap();
         let otext = crate::tests::page_texts(&out, oid)[0].clone().to_lowercase();

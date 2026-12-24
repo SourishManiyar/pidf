@@ -14,6 +14,7 @@ mod license_check;
 mod macos_integration;
 mod netcheck;
 mod parity;
+mod pdfdoc;
 mod refs_oracle;
 mod screenshots;
 mod tex_oracle;

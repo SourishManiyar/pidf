@@ -474,16 +474,10 @@ fn history_search_view() -> DocView {
     let mut v = view(5, PageLayout::Single, true);
     v.texts.insert(
         3,
-        pidf_render::PageText {
-            glyphs: vec![pidf_render::TextGlyph {
-                text: "match".into(),
-                rect: [20.0, 260.0, 60.0, 280.0],
-                quad: [[20.0, 260.0], [60.0, 260.0], [60.0, 280.0], [20.0, 280.0]],
-                direction: [1.0, 0.0],
-            }],
-            line_of: vec![0],
-            space_before: vec![false],
-            truncated: false,
+        {
+            let mut t = pidf_render::PageText::default();
+            t.push_glyph("match", [20.0, 260.0, 60.0, 280.0], [[20.0, 260.0], [60.0, 260.0], [60.0, 280.0], [20.0, 280.0]], [1.0, 0.0], 0, false);
+            t
         }
         .into(),
     );
@@ -606,15 +600,7 @@ fn automatic_search_updates_do_not_record_history_or_discard_forward() {
 
 /// One glyph per character on one line, for the search-order tests below.
 fn find_test_text(s: &str) -> PageText {
-    PageText {
-        glyphs: s
-            .chars()
-            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
-            .collect(),
-        line_of: s.chars().map(|_| 0).collect(),
-        space_before: s.chars().map(|_| false).collect(),
-        truncated: false,
-    }
+    line_text(s)
 }
 
 /// A text-layer result for `page`, for the search tests below.
@@ -1055,6 +1041,310 @@ fn text_layers_evict_far_pages_but_keep_visible_and_matches() {
     assert!(v.text_failed.contains(&0) && v.text_failed.contains(&99), "failures are bytes-free: never evict");
 }
 
+/// The Search panel's excerpts are kept for the matches it lists and no more: a page searched
+/// later, ahead of others, pushes their matches past the listed ones and their excerpts go.
+#[test]
+fn excerpts_are_kept_for_the_listed_matches_only() {
+    let mut f = Find { case_query: "a".into(), ..Default::default() };
+    let text = find_test_text(&"a ".repeat(1500));
+    for page in [5, 2] {
+        f.set_page_matches(page, text.find_opts("a", false, false));
+        f.searched(page, &text);
+    }
+    assert_eq!(f.matches.len(), 3000);
+    assert_eq!(f.excerpts.len(), super::find::PANEL_RESULTS, "only the listed ones");
+    assert!(f.excerpts.keys().all(|(p, _)| *p == 2 || *p == 5));
+    let last_listed = &f.matches[super::find::PANEL_RESULTS - 1];
+    assert!(f.excerpts.contains_key(&(last_listed.0, last_listed.1.start)));
+    assert_eq!(f.excerpts.get(&(2, 0)).map(|e| (e.before.as_str(), e.hit.as_str())), Some(("", "a")));
+    f.forget_page(5);
+    assert!(!f.searched_pages.contains(&5) && f.excerpts.keys().all(|(p, _)| *p == 2));
+}
+
+/// A simulated event loop for a harness (F-07): a frame runs at a simulated time, and the next one
+/// after the shortest delay asked for since (by a frame, or by a render worker's notification),
+/// as eframe's loop does; asked for nothing, the app sleeps. Worker threads run in real time, so
+/// before deciding that nothing was asked for, it gives them up to `grace` to finish.
+struct EventLoop {
+    asked: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
+    t: f64,
+    /// Each frame's simulated time and the delay that brought it (zero: asked for at once, by a
+    /// frame or a notification; otherwise a timed repaint).
+    frames: Vec<(f64, std::time::Duration)>,
+}
+
+impl EventLoop {
+    fn new(h: &mut egui_kittest::Harness<'_, PiDFApp>) -> Self {
+        let asked: Arc<std::sync::Mutex<Option<std::time::Duration>>> = Arc::default();
+        let a = asked.clone();
+        h.ctx.set_request_repaint_callback(move |info| {
+            let mut asked = a.lock().unwrap();
+            *asked = Some(asked.map_or(info.delay, |d| d.min(info.delay)));
+        });
+        let mut ev = Self { asked, t: 0.0, frames: Vec::new() };
+        ev.frame(h, std::time::Duration::ZERO);
+        ev
+    }
+
+    fn frame(&mut self, h: &mut egui_kittest::Harness<'_, PiDFApp>, delay: std::time::Duration) {
+        h.input_mut().time = Some(self.t);
+        h.step();
+        self.frames.push((self.t, delay));
+    }
+
+    /// Runs frames until simulated time `until`, calling `each` after every frame; `false` when
+    /// the app asked for no more frames (idle) before then.
+    fn run(
+        &mut self,
+        h: &mut egui_kittest::Harness<'_, PiDFApp>,
+        until: f64,
+        mut each: impl FnMut(&mut egui_kittest::Harness<'_, PiDFApp>, f64),
+    ) -> bool {
+        loop {
+            let grace = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            let delay = loop {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                if let Some(d) = self.asked.lock().unwrap().take() {
+                    break Some(d);
+                }
+                if std::time::Instant::now() > grace {
+                    break None;
+                }
+            };
+            let Some(delay) = delay else { return false };
+            let next = self.t + delay.as_secs_f64().min(1e6);
+            if next > until {
+                *self.asked.lock().unwrap() = Some(std::time::Duration::from_secs_f64(next - until));
+                self.t = until;
+                return true;
+            }
+            self.t = next;
+            self.frame(h, delay);
+            each(h, self.t);
+        }
+    }
+
+    /// Timed frames (repaints asked for after a delay, not at once) in simulated time `from..to`,
+    /// with the shortest delay among them.
+    fn timed_between(&self, from: f64, to: f64) -> (usize, Option<std::time::Duration>) {
+        let timed = self.frames.iter().filter(|(t, d)| (from..to).contains(t) && !d.is_zero());
+        timed.fold((0, None), |(n, min), (_, d)| (n + 1, Some(min.map_or(*d, |m: std::time::Duration| m.min(*d)))))
+    }
+}
+
+fn render_harness(pages: usize) -> egui_kittest::Harness<'static, PiDFApp> {
+    let lines: Vec<String> = (0..pages).map(|i| format!("Page {i} of the render tests")).collect();
+    egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(move |_cc| {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut app = PiDFApp::new();
+        app.open_bytes("render.pdf", None, text_pages_pdf(&refs)).unwrap();
+        app
+    })
+}
+
+/// F-07: pages waiting for renders draw a frame about once a second (not every 30 ms), and the
+/// "Still rendering" notice, drawn by the frame once a page has waited 6 s, is on time.
+#[test]
+fn waiting_pages_draw_a_frame_a_second_and_the_still_rendering_notice_is_on_time() {
+    let mut h = render_harness(3);
+    // Results are held back from the view, as while a dialog holds the rasters: the pages wait.
+    h.state_mut().views[0].hold_rasters = true;
+    let mut ev = EventLoop::new(&mut h);
+    assert!(ev.run(&mut h, 12.0, |_, _| {}), "waiting pages keep asking for frames");
+    let since = *h.state().views[0].waiting_since.get(&0).expect("page 1 waits");
+    let notice = ev.frames.iter().map(|(t, _)| *t).find(|t| t - since > 6.0).expect("a frame draws the notice");
+    assert!(notice <= since + 6.0 + super::cache::PENDING_REPAINT.as_secs_f64() + 0.01, "the notice came at {notice} s, waiting since {since} s");
+    let (waiting, shortest) = ev.timed_between(2.0, 12.0);
+    eprintln!(
+        "F-07 waiting: {waiting} timed frames in 10 s ({:.1}/s, shortest delay {shortest:?}); notice at {:.2} s after waiting began",
+        waiting as f64 / 10.0,
+        notice - since
+    );
+    assert!(waiting <= 11, "{waiting} timed frames in 10 s of waiting");
+}
+
+/// F-07: once every page has rendered, nothing asks for frames: the app goes idle, and the
+/// fallback stops with the waiting. Each finished render brings its frame without polling.
+#[test]
+fn rendering_done_leaves_the_app_idle() {
+    let mut h = render_harness(3);
+    let mut ev = EventLoop::new(&mut h);
+    let idle = !ev.run(&mut h, 30.0, |_, _| {});
+    let v = &h.state().views[0];
+    assert!(idle, "still asking for frames at 30 s; waiting: {}", v.render_pending());
+    assert!(!v.render_pending(), "idle with pages waiting: a render was lost");
+    assert!(v.page_screen_rect(0).is_some() && v.pages.contains_key(&0), "the first page is drawn");
+    eprintln!("F-07 rendering 3 pages: {} frames, idle from {:.2} s", ev.frames.len(), ev.t);
+}
+
+/// F-07: closing a document while its pages render neither crashes nor leaks: its pool's threads
+/// exit and the frames after it run.
+#[test]
+fn closing_a_document_mid_render_neither_crashes_nor_leaks() {
+    let mut h = render_harness(40);
+    h.step();
+    let watch = h.state().session.get(h.state().views[0].id).unwrap().renderer.watch();
+    h.state_mut().close_tab(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !watch.stopped() {
+        h.step();
+        assert!(std::time::Instant::now() < deadline, "the closed document's render threads exit");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run_steps(3);
+    assert!(h.state().views.is_empty());
+}
+
+/// F-07 soak: a minute and more of simulated frames of opening, scrolling, zooming, splitting and
+/// closing documents. After each step every page asked for arrives (the app goes idle with none
+/// waiting: no render is lost), and while pages wait, frames come at the fallback rate.
+#[test]
+fn render_wakeups_soak() {
+    let mut h = render_harness(30);
+    let mut ev = EventLoop::new(&mut h);
+    let mut steps = 0;
+    let settle = |h: &mut egui_kittest::Harness<'_, PiDFApp>, ev: &mut EventLoop, what: &str| {
+        let until = ev.t + 20.0;
+        assert!(!ev.run(h, until, |_, _| {}), "{what}: still asking for frames 20 s later");
+        for v in &h.state().views {
+            assert!(!v.render_pending(), "{what}: idle with pages waiting (a render was lost)");
+        }
+    };
+    while ev.t < 75.0 {
+        steps += 1;
+        settle(&mut h, &mut ev, "open");
+        // The reader acts half a second later each time: a frame for the input.
+        let act = |h: &mut egui_kittest::Harness<'_, PiDFApp>, ev: &mut EventLoop, f: &dyn Fn(&mut PiDFApp)| {
+            ev.t += 0.5;
+            f(h.state_mut());
+            ev.frame(h, std::time::Duration::ZERO);
+        };
+        act(&mut h, &mut ev, &|app| app.views[0].go_to_page(17));
+        settle(&mut h, &mut ev, "scroll");
+        act(&mut h, &mut ev, &|app| app.views[0].set_zoom(2.5));
+        settle(&mut h, &mut ev, "zoom");
+        act(&mut h, &mut ev, &|app| {
+            assert!(app.execute("view.split"));
+        });
+        settle(&mut h, &mut ev, "split");
+        act(&mut h, &mut ev, &|app| {
+            for v in &mut app.views {
+                v.go_to_page(3);
+                v.set_zoom(0.75);
+            }
+        });
+        settle(&mut h, &mut ev, "split scroll");
+        // Held results: the pages wait, and frames fall to the fallback rate.
+        act(&mut h, &mut ev, &|app| {
+            for v in &mut app.views {
+                v.hold_rasters = true;
+                v.set_zoom(1.5);
+            }
+        });
+        let from = ev.t;
+        assert!(ev.run(&mut h, from + 5.0, |_, _| {}));
+        // From a second on: the zoom's own settle frame (280 ms) is not rendering's.
+        let (held, shortest) = ev.timed_between(from + 1.0, from + 5.0);
+        assert!(held <= 5, "{held} timed frames in 4 s while pages waited");
+        assert!(shortest.is_some_and(|d| d >= super::cache::PENDING_REPAINT), "timed frames at {shortest:?} while pages waited");
+        act(&mut h, &mut ev, &|app| {
+            for v in &mut app.views {
+                v.hold_rasters = false;
+            }
+        });
+        settle(&mut h, &mut ev, "held");
+        act(&mut h, &mut ev, &|app| {
+            assert!(app.execute("view.split"));
+            while app.views.len() > 1 {
+                app.close_tab(app.views.len() - 1);
+            }
+            app.close_tab(0);
+            let lines: Vec<String> = (0..30).map(|i| format!("Page {i} of the render tests")).collect();
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            app.open_bytes("render.pdf", None, text_pages_pdf(&refs)).unwrap();
+        });
+    }
+    eprintln!("F-07 soak: {steps} rounds, {} frames in {:.1} simulated s", ev.frames.len(), ev.t);
+}
+
+/// Sets the search's text budget for the test and puts it back after.
+struct SearchBudget;
+
+impl SearchBudget {
+    fn set(bytes: usize) -> Self {
+        super::cache::SEARCH_TEXT_BUDGET.with(|b| b.set(Some(bytes)));
+        SearchBudget
+    }
+}
+
+impl Drop for SearchBudget {
+    fn drop(&mut self) {
+        super::cache::SEARCH_TEXT_BUDGET.with(|b| b.set(None));
+    }
+}
+
+/// Steps `h` until the Search panel's search has read every one of `pages` pages.
+fn search_everything(h: &mut egui_kittest::Harness<'_, PiDFApp>, pages: usize) {
+    for _ in 0..3000 {
+        h.run_steps(2);
+        if h.state().views[0].pages_searched() == pages {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("searched {} of {pages} pages", h.state().views[0].pages_searched());
+}
+
+/// F-04b: past the search's text budget, the pages farthest away are let go, and a refined query
+/// searches the pages still held at once and reads again only those let go, each once; the
+/// Search panel still lists every match with its context, its page's text kept or not.
+#[test]
+fn a_refined_search_past_the_text_budget_reads_again_only_the_pages_let_go() {
+    let _budget = SearchBudget::set(20_000);
+    let lines: Vec<String> = (0..30).map(|i| format!("Alpha page {i} beta gamma delta epsilon")).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PiDFApp::new();
+        app.open_bytes("thirty.pdf", None, text_pages_pdf(&refs)).unwrap();
+        app
+    });
+    h.run_steps(2);
+    assert!(h.state_mut().execute("edit.advanced_search"));
+    h.run_steps(2);
+    h.state_mut().views[0].find.as_mut().unwrap().query = "alpha".into();
+    search_everything(&mut h, 30);
+    // The budget is kept at the start of each frame; the last layers came at the end of one.
+    h.run_steps(1);
+    let bytes = |h: &egui_kittest::Harness<'_, PiDFApp>| {
+        h.state().views[0].texts.values().map(|t| std::mem::size_of::<PageText>() + t.heap_bytes()).sum::<usize>()
+    };
+    let held: HashSet<usize> = h.state().views[0].texts.keys().copied().collect();
+    assert!(held.len() < 30, "the budget let pages go: {} held", held.len());
+    assert!(bytes(&h) <= 20_000, "{} bytes held", bytes(&h));
+    assert_eq!(h.state().views[0].find.as_ref().unwrap().matches.len(), 30);
+    let reads = |h: &egui_kittest::Harness<'_, PiDFApp>| h.state().session.get(h.state().views[0].id).unwrap().renderer.stats().text_interpretations;
+    let before = reads(&h);
+    h.state_mut().views[0].find.as_mut().unwrap().query = "alpha page".into();
+    search_everything(&mut h, 30);
+    for _ in 0..20 {
+        h.run_steps(1);
+    }
+    assert_eq!(reads(&h) - before, (30 - held.len()) as u64, "only the pages let go are read again, once each");
+    let find = h.state().views[0].find.as_ref().unwrap();
+    assert_eq!(find.matches.len(), 30);
+    // Every listed match keeps its excerpt, on pages let go too.
+    let gone: Vec<usize> = (0..30).filter(|p| !h.state().views[0].texts.contains_key(p)).collect();
+    assert!(!gone.is_empty());
+    for (p, range) in &find.matches {
+        let e = find.excerpts.get(&(*p, range.start)).unwrap_or_else(|| panic!("page {p}: no excerpt"));
+        assert_eq!((e.hit.as_str(), e.after.as_str()), ("Alpha page", format!("{p} beta gamma delta epsilon").as_str()));
+    }
+    h.run_steps(2);
+    // And the panel shows it.
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label_contains(&format!("Alpha page {} beta gamma", gone[0]));
+}
+
 /// A PDF of one line of text on each page, `lines[i]` on page `i`.
 fn text_pages_pdf(lines: &[&str]) -> Vec<u8> {
     let n = lines.len();
@@ -1248,15 +1538,7 @@ fn a_document_copy_reads_in_page_order_and_stops_when_cancelled() {
 #[test]
 fn select_all_of_the_document_only_while_scrolling_through_several_pages() {
     let info = thumbnail_info(3);
-    let one_line = |s: &str| PageText {
-        glyphs: s
-            .chars()
-            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
-            .collect(),
-        line_of: s.chars().map(|_| 0).collect(),
-        space_before: s.chars().map(|_| false).collect(),
-        truncated: false,
-    };
+    let one_line = line_text;
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
     for p in 0..3 {
         v.texts.insert(p, Arc::new(one_line("abc")));
@@ -1282,12 +1564,7 @@ fn select_all_of_the_document_only_while_scrolling_through_several_pages() {
 fn text_layers_keep_the_selection_page() {
     let info = thumbnail_info(100);
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
-    let text = PageText {
-        glyphs: vec![pidf_render::TextGlyph { text: "x".into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] }],
-        line_of: vec![0],
-        space_before: vec![false],
-        truncated: false,
-    };
+    let text = line_text("x");
     for p in 0..100 {
         v.texts.insert(p, Arc::new(text.clone()));
     }
@@ -1308,27 +1585,20 @@ fn text_layers_keep_the_selection_page() {
 
 /// One line of 10-wide glyphs, one per char.
 fn line_text(s: &str) -> PageText {
-    PageText {
-        glyphs: s
-            .chars()
-            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
-            .collect(),
-        line_of: s.chars().map(|_| 0).collect(),
-        space_before: s.chars().map(|_| false).collect(),
-        truncated: false,
+    let mut text = PageText::default();
+    for c in s.chars() {
+        text.push_glyph(c.encode_utf8(&mut [0; 4]), [0.0, 0.0, 10.0, 10.0], [[0.0, 0.0]; 4], [1.0, 0.0], 0, false);
     }
+    text
 }
 
 /// Two lines of two glyphs: "ab" at the top, "cd" below it.
 fn two_line_text() -> PageText {
-    let glyph =
-        |c: char, y: f32| pidf_render::TextGlyph { text: c.into(), rect: [0.0, y, 10.0, y + 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] };
-    PageText {
-        glyphs: vec![glyph('a', 0.0), glyph('b', 0.0), glyph('c', 20.0), glyph('d', 20.0)],
-        line_of: vec![0, 0, 1, 1],
-        space_before: vec![false; 4],
-        truncated: false,
+    let mut text = PageText::default();
+    for (c, y, line) in [("a", 0.0, 0), ("b", 0.0, 0), ("c", 20.0, 1), ("d", 20.0, 1)] {
+        text.push_glyph(c, [0.0, y, 10.0, y + 10.0], [[0.0, 0.0]; 4], [1.0, 0.0], line, false);
     }
+    text
 }
 
 /// Review of #5017: the selection bar goes where the drag ended, which is on screen: dragged
@@ -2234,7 +2504,7 @@ fn suspended_signature_preview_releases_layers_and_rebuilds_without_editing() {
     assert_eq!(v.comments.selected, Some((0, 0)), "the user's selection survives suspension");
     v.signature_drag.prepare(&ctx, doc, v.comments.selected, 1.0);
     assert!(v.signature_drag.contains(0, 0), "reactivating the view rebuilds the selected image's preview");
-    assert!(Arc::ptr_eq(&bytes, &doc.bytes));
+    assert!(bytes.same(&doc.bytes));
     assert_eq!(doc.edit_generation(), generation);
     assert_eq!(doc.can_undo(), Some("Add signature"));
     assert!(doc.dirty);
@@ -2270,6 +2540,105 @@ fn suspending_a_view_releases_owned_raster_textures_and_queue_state() {
     assert!(view.waiting_since.is_empty(), "waiting bookkeeping is cleared");
     assert!(view.last_queue.is_empty() && !view.render_pending(), "queued demand is retired");
     assert!(view.frame_queue.is_empty() && view.frame_visible.is_empty() && view.thumb_demand.is_empty());
+}
+
+/// A 20-page document whose every page has a paragraph, open in a session, and a view on it.
+fn edit_cache_doc() -> (pidf_engine::Session, DocView) {
+    let mut session = pidf_engine::Session::new();
+    let bytes = session.create_blank(300.0, 400.0, 20).unwrap();
+    let id = session.open("edit.pdf", None, bytes, None).unwrap();
+    for page in 0..20 {
+        let text = pidf_engine::AddedText { rect: [20.0, 300.0, 200.0, 330.0], text: format!("Line {page}"), ..Default::default() };
+        session.apply(id, Edit::AddText { page, text }).unwrap();
+    }
+    let info = session.get(id).unwrap().info.clone();
+    (session, DocView::new(id, &info, ViewDefaults::default()))
+}
+
+/// F-11: Edit text's per-page paragraphs and pictures are kept as shared slices, so the frames
+/// that read them (painting, input, the picture menu) share the cached ones instead of copying
+/// them every frame.
+#[test]
+fn edit_caches_share_the_cached_slices_on_a_hit() {
+    let (session, mut view) = edit_cache_doc();
+    let doc = session.get(view.id).unwrap();
+    let lines = cached_edit_lines(&mut view, doc, 3);
+    assert!(lines.iter().any(|b| b.text.contains("Line 3")), "{lines:?}");
+    assert!(Arc::ptr_eq(&lines, &cached_edit_lines(&mut view, doc, 3)), "a hit shares the cached paragraphs");
+    let images = cached_edit_images(&mut view, doc, 3);
+    assert!(Arc::ptr_eq(&images, &cached_edit_images(&mut view, doc, 3)), "a hit shares the cached pictures");
+}
+
+/// F-11: an edit cache holds at most [`MAX_EDIT_CACHE_PAGES`] pages, and a new edit generation
+/// drops the old one's entries (they describe the page before the edit).
+#[test]
+fn edit_caches_are_capped_and_cleared_on_a_new_generation() {
+    let (mut session, mut view) = edit_cache_doc();
+    {
+        let doc = session.get(view.id).unwrap();
+        for page in 0..MAX_EDIT_CACHE_PAGES {
+            cached_edit_lines(&mut view, doc, page);
+            cached_edit_images(&mut view, doc, page);
+        }
+        assert_eq!((view.edit_lines.len(), view.edit_images.len()), (MAX_EDIT_CACHE_PAGES, MAX_EDIT_CACHE_PAGES));
+        let kept = cached_edit_lines(&mut view, doc, 0);
+        assert_eq!(view.edit_lines.len(), MAX_EDIT_CACHE_PAGES, "a hit on a full cache keeps it");
+        cached_edit_lines(&mut view, doc, MAX_EDIT_CACHE_PAGES);
+        cached_edit_images(&mut view, doc, MAX_EDIT_CACHE_PAGES);
+        assert_eq!((view.edit_lines.len(), view.edit_images.len()), (1, 1), "a full cache is emptied before the next page loads");
+        assert!(!Arc::ptr_eq(&kept, &cached_edit_lines(&mut view, doc, 0)), "page 0 was dropped and read again");
+        assert_eq!(view.edit_lines.len(), 2);
+    }
+    let before = session.get(view.id).unwrap().edit_generation();
+    session.apply(view.id, Edit::RotatePages { pages: vec![5], degrees: 90 }).unwrap();
+    let doc = session.get(view.id).unwrap();
+    assert_ne!(doc.edit_generation(), before);
+    cached_edit_lines(&mut view, doc, 7);
+    let generations: Vec<u64> = view.edit_lines.values().map(|(g, _)| *g).collect();
+    assert_eq!(generations, vec![doc.edit_generation()], "the old generation's pages are dropped");
+}
+
+/// F-17: a frame finds the links under the pointer through the per-page index: with the pointer
+/// resting on a link of a document with hundreds of them, no frame reads the whole link list.
+#[test]
+fn frames_find_links_without_reading_every_link() {
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PiDFApp::new();
+        let bytes = app.session.create_blank(300.0, 400.0, 40).unwrap();
+        app.open_bytes("links.pdf", None, bytes.as_ref().clone()).unwrap();
+        let links = (0..40)
+            .flat_map(|page| {
+                (0..10).map(move |i| {
+                    let y = 300.0 - 25.0 * f64::from(i);
+                    (page, vec![[20.0, y, 280.0, y + 20.0]], format!("https://example.org/{page}/{i}"))
+                })
+            })
+            .collect();
+        assert!(app.apply_edit(Edit::AddLinks { links, style: pidf_engine::LinkStyle::default() }));
+        app.quick_tool = crate::QuickTool::Select;
+        app
+    });
+    let mut on_screen = None;
+    for _ in 0..600 {
+        h.run_steps(2);
+        on_screen = h.state().views[0].page_screen_rect(0);
+        if on_screen.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let r = on_screen.expect("the first page is on screen");
+    assert_eq!(h.state().session.get(h.state().views[0].id).unwrap().info.links.len(), 400);
+    // The first link, [20 300 280 320] in user space, on a 400 pt tall page.
+    let at = egui::pos2(r.left() + r.width() * 0.5, r.top() + r.height() * (90.0 / 400.0));
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(3);
+    let before = pidf_render::link_list_reads();
+    for _ in 0..10 {
+        h.event(egui::Event::PointerMoved(at));
+        h.run_steps(1);
+    }
+    assert_eq!(pidf_render::link_list_reads() - before, 0, "frames read only the hovered page's links");
 }
 
 /// Edit text & images keeps its boxes while page input is blocked (the window unfocused, a
@@ -3689,4 +4058,227 @@ fn waiting_marks_are_dropped_when_their_pages_change() {
     v.selection = Some(sel);
     assert_eq!(v.tool_marks(QuickTool::Redact, false, Some(0), true, &now), ToolMarks::None, "nothing marked");
     assert_eq!(app.session.get(id).unwrap().redaction_marks(), 0);
+}
+
+/// The pages' layout is worked out once and kept while nothing it depends on changes; after
+/// each thing that changes it, the layout kept is the one worked out afresh. The page count is
+/// one of them: pages inserted with the edit generation unchanged would otherwise keep the old
+/// rects.
+#[test]
+fn the_layout_is_kept_until_what_it_depends_on_changes() {
+    /// What `cached_layout` is handed besides the view.
+    struct Inputs {
+        info: DocInfo,
+        generation: u64,
+        width: f32,
+        ppp: f32,
+    }
+    let page = |w: f32, h: f32| pidf_render::PageInfo { width: w, height: h, label: String::new(), crop: [0.0, 0.0, w, h], rotation: 0 };
+    let info = DocInfo { pages: vec![page(300.0, 400.0), page(600.0, 500.0), page(300.0, 400.0)], ..Default::default() };
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults { layout: PageLayout::Single, continuous: true, ..Default::default() });
+    v.full_screen_fill = true;
+    let mut x = Inputs { info, generation: 1, width: 1000.0, ppp: 1.0 };
+    // The cached layout, checked against one worked out afresh.
+    let layout = |v: &mut DocView, x: &Inputs, what: &str| -> Arc<[Rect]> {
+        let cached = v.cached_layout(&x.info, x.generation, x.width, x.ppp);
+        let content_w = v.content_width(&x.info, x.width);
+        let (rects, rows) = v.layout_rows(&x.info, content_w, x.ppp);
+        assert_eq!((cached.content_w, &cached.rects[..], &cached.row_bounds[..]), (content_w, &rects[..], &rows[..]), "{what}");
+        assert_eq!(cached.all_union, rects.iter().copied().reduce(Rect::union), "{what}");
+        cached.rects
+    };
+    let mut last = layout(&mut v, &x, "first");
+    assert!(Arc::ptr_eq(&last, &layout(&mut v, &x, "again")), "kept while nothing changed");
+    // Scrolling moves the current page; in continuous view it sizes nothing.
+    v.current = 1;
+    assert!(Arc::ptr_eq(&last, &layout(&mut v, &x, "scrolled")), "kept while scrolling");
+    type Change = fn(&mut DocView, &mut Inputs);
+    let steps: [(&str, Change); 12] = [
+        ("zoom", |v, _| v.zoom *= 1.5),
+        ("rotation", |v, _| v.rotation = 90),
+        ("two-page view", |v, _| v.layout = PageLayout::TwoUp),
+        ("cover page", |v, _| v.cover = true),
+        ("page gaps", |v, _| v.show_page_gaps = !v.show_page_gaps),
+        ("window width", |_, x| x.width = 800.0),
+        ("pixels per point", |_, x| x.ppp = 2.0),
+        ("an edit", |_, x| {
+            x.info.pages[0].width = 500.0;
+            x.generation += 1;
+        }),
+        ("a page more, the generation unchanged", |_, x| x.info.pages.push(x.info.pages[2].clone())),
+        ("single page, not scrolling", |v, _| (v.layout, v.continuous, v.current) = (PageLayout::Single, false, 0)),
+        ("another page shown alone", |v, _| v.current = 1),
+        ("full screen", |v, _| v.enter_presentation()),
+    ];
+    for (what, change) in steps {
+        change(&mut v, &mut x);
+        let now = layout(&mut v, &x, what);
+        assert!(!Arc::ptr_eq(&last, &now), "{what}: worked out again");
+        last = now;
+    }
+}
+
+/// The pages whose rows reach a band are those a walk over every page finds, in single-page view
+/// and in two-page view with spreads of pages of different heights, and every page when the band
+/// isn't a number.
+#[test]
+fn the_pages_in_a_band_are_found_by_their_rows() {
+    let page = |w: f32, h: f32| pidf_render::PageInfo { width: w, height: h, label: String::new(), crop: [0.0, 0.0, w, h], rotation: 0 };
+    let info = DocInfo { pages: (0..9).map(|i| page(300.0, if i % 3 == 0 { 800.0 } else { 300.0 })).collect(), ..Default::default() };
+    for (layout, cover) in [(PageLayout::Single, false), (PageLayout::TwoUp, false), (PageLayout::TwoUp, true)] {
+        let mut v = DocView::new(DocId(1), &info, ViewDefaults { layout, continuous: true, ..Default::default() });
+        v.cover = cover;
+        let (rects, rows) = v.layout_rows(&info, v.content_width(&info, 1000.0), 1.0);
+        assert_eq!(rows.len(), rects.len());
+        for (rect, (top, bottom)) in rects.iter().zip(&rows) {
+            assert!(*top <= rect.top() && rect.bottom() <= *bottom, "{layout:?}: a page lies in its row");
+        }
+        let end = rows.last().map_or(0.0, |r| r.1);
+        for top in (-200..=(end as i32 + 200)).step_by(37) {
+            for height in [0.0, 1.0, 150.0, 900.0] {
+                let (top, bottom) = (top as f32, top as f32 + height);
+                let walked: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1 >= top && rows[i].0 <= bottom).collect();
+                let found: Vec<usize> = zoom::visible_page_range(&rows, top, bottom).collect();
+                assert_eq!(found, walked, "{layout:?} cover {cover}: band {top}..{bottom}");
+            }
+        }
+        assert_eq!(zoom::visible_page_range(&rows, f32::NAN, 10.0), 0..rows.len());
+    }
+}
+
+/// Split view: a raster two views of a document ask for is uploaded once, and both show that
+/// texture; a view that refuses a raster (its tile budget is full and the tile is off its screen)
+/// leaves the pixels to the next view, which takes them.
+#[test]
+fn split_view_uploads_a_shared_raster_once_and_a_refusing_view_leaves_it_to_the_next() {
+    let ctx = egui::Context::default();
+    let textures = || ctx.tex_manager().read().num_allocated();
+    let raster = |request: RenderRequest| pidf_render::RenderedPage {
+        request,
+        width: 4,
+        height: 2,
+        rgba: pidf_render::Pixels::from(vec![0xff00_00ff_u32; 8]),
+        error: None,
+        text: None,
+        glyphs: None,
+        warnings: Vec::new(),
+        millis: 0,
+    };
+    let page = RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.0, tag: scale_tag(1.0), preview: false };
+    let mut views = vec![view(2, PageLayout::Single, true), view(2, PageLayout::Single, true)];
+    for v in &mut views {
+        v.last_queue = vec![page];
+        v.frame_visible.insert(0);
+    }
+    let before = textures();
+    assert_eq!(DocView::receive_in_views(&ctx, &mut views, &[0, 1], raster(page)), 32, "one upload of 4 × 2 pixels");
+    assert_eq!(textures(), before + 1, "one texture");
+    let ids: Vec<_> = views.iter().map(|v| v.pages.get(&0).map(|p| p.tex.id())).collect();
+    assert!(ids[0].is_some() && ids[0] == ids[1], "both views show it: {ids:?}");
+
+    // A tile of page 2, off the first view's screen and on the second's. The first view's tiles
+    // already fill its budget (one texture held under many keys), so it refuses the tile.
+    let tile = RenderRequest { page: 1, tile: Some(pidf_render::Tile { x: 0, y: 0, w: 4, h: 2 }), ..page };
+    let held = ctx.load_texture("held", egui::ColorImage::filled([1024, 1024], Color32::WHITE), TextureOptions::LINEAR);
+    for k in 0..(TILE_BYTES / texture_bytes(&held)) as u32 {
+        views[0].tiles.insert((1, page.tag, 1000 + k, 0), held.clone());
+    }
+    views[1].frame_visible.insert(1);
+    for v in &mut views {
+        v.last_queue = vec![tile];
+    }
+    let before = textures();
+    assert_eq!(DocView::receive_in_views(&ctx, &mut views, &[0, 1], raster(tile)), 32, "the second view uploads it");
+    assert_eq!(textures(), before + 1);
+    let key = (1, page.tag, 0, 0);
+    assert!(!views[0].tiles.contains_key(&key), "refused by the first view");
+    assert!(views[1].tiles.contains_key(&key), "taken by the second");
+}
+
+/// A tile of an earlier zoom is drawn only while part of it is on screen and not yet covered by
+/// current tiles: off screen, or wholly under current tiles that have arrived, it is skipped.
+#[test]
+fn older_zoom_tiles_off_screen_or_covered_by_current_ones_are_not_drawn() {
+    let (dw, dh, ts) = (4096, 4096, 1024);
+    let vis_uv = [0.0, 0.0, 0.5, 0.5]; // over current tiles (0,0), (1024,0), (0,1024), (1024,1024)
+    assert!(!older_tile_visible_and_unoccluded([0.5, 0.0, 1.0, 0.5], vis_uv, dw, dh, ts, |_, _| false), "off screen");
+    assert!(!older_tile_visible_and_unoccluded([0.0, 0.5, 0.5, 1.0], vis_uv, dw, dh, ts, |_, _| false), "off screen");
+    assert!(!older_tile_visible_and_unoccluded([0.0, 0.0, 0.5, 0.5], vis_uv, dw, dh, ts, |_, _| true), "covered");
+    assert!(older_tile_visible_and_unoccluded([0.0, 0.0, 0.5, 0.5], vis_uv, dw, dh, ts, |x, y| !(x == 1024 && y == 1024)), "partly shown");
+    // Past the viewport edge, only the visible part needs covering.
+    assert!(!older_tile_visible_and_unoccluded([0.25, 0.0, 0.75, 0.25], vis_uv, dw, dh, ts, |x, y| x == 1024 && y == 0));
+    // Not yet covered: drawn.
+    assert!(older_tile_visible_and_unoccluded([0.25, 0.0, 0.75, 0.25], vis_uv, dw, dh, ts, |_, _| false));
+}
+
+/// Text layers arriving out of order merge their matches in place, keeping document order; a
+/// page's matches are replaced, not added to, and found by their range.
+#[test]
+fn page_matches_arriving_out_of_order_keep_document_order() {
+    let mut f = Find::default();
+    for p in [4, 0, 2, 3] {
+        f.set_page_matches(p, if p == 3 { Vec::new() } else { vec![10..14, 0..4] });
+    }
+    assert_eq!(f.matches, vec![(0, 0..4), (0, 10..14), (2, 0..4), (2, 10..14), (4, 0..4), (4, 10..14)]);
+    assert_eq!((f.first_at_or_after(3), f.first_at_or_after(5)), (Some(4), Some(0)), "the search wraps round");
+    f.set_page_matches(2, vec![5..9, 1..3]);
+    assert_eq!(f.page_range(2), 2..4);
+    assert_eq!(f.matches[2..5], [(2, 1..3), (2, 5..9), (4, 0..4)]);
+    assert_eq!(f.page_range(3), 4..4, "a page without matches");
+    f.set_page_matches(0, Vec::new());
+    assert_eq!(f.matches.first(), Some(&(2, 1..3)), "a page that failed loses its matches");
+    assert_eq!(Find::default().first_at_or_after(0), None);
+}
+
+/// The text layers asked for: shown pages first, then the selection's, then while a search is on
+/// every other page from the current one on, wrapping round; each once, and none already read.
+#[test]
+fn text_pages_are_listed_once_in_priority_order() {
+    let sel = Selection { page: 0, span: Span::Run { anchor: 0, head: 0, head_page: 199, head_x: None } };
+    let visible = [150usize, 151, 5];
+    let done: HashSet<usize> = [5, 10, 152, 200].into_iter().collect();
+    let pages = collect_text_pages(250, 148, false, &visible, Some(sel), Some(&HashSet::new()), |p| !done.contains(p));
+    assert_eq!(&pages[..2], &[150, 151], "shown pages first, those already read left out");
+    let mut seen = HashSet::new();
+    assert!(pages.iter().all(|p| seen.insert(*p)), "no page twice");
+    assert_eq!(pages.len(), 250 - done.len(), "every page not yet read, once");
+    assert_eq!(pages[2], 0, "then the selection's pages, in order");
+    assert_eq!(pages[197], 201, "then the search's, from page 149 on, past those listed and read");
+    assert!(collect_text_pages(0, 0, false, &[], None, Some(&HashSet::new()), |_| true).is_empty(), "no pages");
+    assert!(collect_text_pages(10, 3, true, &[3, 4], None, None, |_| true).is_empty(), "panning by hand, no selection or search");
+}
+
+/// The list is the one the earlier walk made (each page looked up in the list built so far), for
+/// selections, searches and shown pages in many combinations.
+#[test]
+fn text_pages_match_the_earlier_walk() {
+    let earlier = |n: usize, cur: usize, hand: bool, visible: &[usize], sel: Option<Selection>, searching: bool, need: &dyn Fn(&usize) -> bool| {
+        let mut out: Vec<usize> = if hand { Vec::new() } else { visible.iter().copied().filter(|p| need(p)).collect() };
+        if let Some(s) = sel {
+            let rest: Vec<usize> = s.pages().filter(|p| *p < n).filter(|p| need(p)).filter(|p| !out.contains(p)).collect();
+            out.extend(rest);
+        }
+        if searching {
+            let rest: Vec<usize> = (0..n).map(|k| (cur + k) % n).filter(|p| need(p)).filter(|p| !out.contains(p)).collect();
+            out.extend(rest);
+        }
+        out
+    };
+    for n in [1usize, 7, 40] {
+        for cur in [0, n / 2, n - 1] {
+            for (first, last) in [(0, 0), (n / 3, n - 1), (n - 1, n / 4)] {
+                let sel = Selection { page: first, span: Span::Run { anchor: 0, head: 0, head_page: last, head_x: None } };
+                for (hand, searching, with_sel) in [(false, false, true), (false, true, false), (true, true, true), (false, true, true)] {
+                    let visible: Vec<usize> = (cur..(cur + 3).min(n)).collect();
+                    let need = |p: &usize| p % 5 != 2;
+                    let sel = with_sel.then_some(sel);
+                    assert_eq!(
+                        collect_text_pages(n, cur, hand, &visible, sel, searching.then_some(&HashSet::new()), need),
+                        earlier(n, cur, hand, &visible, sel, searching, &need),
+                        "{n} pages, at {cur}, hand {hand}, searching {searching}, selection {sel:?}"
+                    );
+                }
+            }
+        }
+    }
 }

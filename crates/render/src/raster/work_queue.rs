@@ -51,14 +51,7 @@ fn result_bytes(page: &RenderedPage) -> usize {
         bytes = bytes.saturating_add(error.capacity());
     }
     if let Some(text) = &page.text {
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(&**text))
-            .saturating_add(text.glyphs.capacity().saturating_mul(std::mem::size_of::<crate::TextGlyph>()))
-            .saturating_add(text.line_of.capacity().saturating_mul(std::mem::size_of::<u32>()))
-            .saturating_add(text.space_before.capacity());
-        for glyph in &text.glyphs {
-            bytes = bytes.saturating_add(glyph.text.capacity());
-        }
+        bytes = bytes.saturating_add(std::mem::size_of_val(&**text)).saturating_add(text.heap_bytes());
     }
     if let Some(math) = &page.glyphs {
         bytes = bytes
@@ -87,7 +80,8 @@ struct State {
 }
 
 impl State {
-    fn retry(&mut self, req: RenderRequest) {
+    /// Puts `req` back among the pending requests while it is still wanted; whether it did.
+    fn retry(&mut self, req: RenderRequest) -> bool {
         let key = Key::from(req);
         self.active.remove(&key);
         if !self.closed
@@ -98,7 +92,9 @@ impl State {
             // when an older background completion needs retrying after parser retirement.
             let index = self.pending.partition_point(|r| self.desired.get(&Key::from(*r)).copied().unwrap_or(usize::MAX) > priority);
             self.pending.insert(index, req);
+            return true;
         }
+        false
     }
 
     fn take(&mut self) -> Option<RenderedPage> {
@@ -128,20 +124,68 @@ impl State {
     }
 }
 
+/// A notification the queue sends from a worker thread (F-07): [`WorkQueue::on_ready`] when a
+/// result can be taken, [`WorkQueue::on_retry`] when work went back to the pending list. It is
+/// called after the queue's lock is released, never under it, so it may take any lock of its
+/// own (the UI's repaint request takes egui's).
+pub(super) type Notify = Arc<dyn Fn() + Send + Sync>;
+
 pub(super) struct WorkQueue {
     state: Mutex<State>,
     changed: Condvar,
+    /// Tells the pool's owner that a result (or a watchdog error) is ready to take, so it need not
+    /// poll for one. Dropped when the queue closes: a result after that wakes nobody.
+    on_ready: Mutex<Option<Notify>>,
+    /// Wakes the pool's workers for work a worker put back: the worker that did may be about to
+    /// exit (retired by the watchdog), and its sleeping peers would otherwise wait for the
+    /// owner's next poll. Dropped when the queue closes.
+    on_retry: Mutex<Option<Notify>>,
     max_bytes: usize,
     max_count: usize,
 }
 
 impl Default for WorkQueue {
     fn default() -> Self {
-        Self { state: Mutex::default(), changed: Condvar::new(), max_bytes: RESULT_BYTES, max_count: RESULT_COUNT }
+        Self {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            on_ready: Mutex::default(),
+            on_retry: Mutex::default(),
+            max_bytes: RESULT_BYTES,
+            max_count: RESULT_COUNT,
+        }
     }
 }
 
 impl WorkQueue {
+    /// Installs [`Self::on_ready`] unless one is installed, making it with `make` only then.
+    pub(super) fn ensure_on_ready(&self, make: impl FnOnce() -> Notify) {
+        let mut slot = lock(&self.on_ready);
+        if slot.is_none() && !lock(&self.state).closed {
+            *slot = Some(make());
+        }
+    }
+
+    /// Tests: whether the queue's locks are all free (a notification must run outside them).
+    #[cfg(test)]
+    pub(super) fn unlocked(&self) -> bool {
+        self.state.try_lock().is_ok() && self.on_ready.try_lock().is_ok() && self.on_retry.try_lock().is_ok()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_on_retry(&self, notify: Notify) {
+        *lock(&self.on_retry) = Some(notify);
+    }
+
+    /// Calls `slot`'s notification, if any, with no lock held while it runs.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    fn notify(slot: &Mutex<Option<Notify>>) {
+        let notify = lock(slot).clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
     pub(super) fn replace(&self, requests: Vec<RenderRequest>) -> Vec<RenderRequest> {
         let mut state = lock(&self.state);
         if state.closed {
@@ -217,8 +261,12 @@ impl WorkQueue {
                 return Ok(());
             }
             if !valid(&tokens) {
-                state.retry(page.request);
+                let retried = state.retry(page.request);
+                drop(state);
                 self.changed.notify_all();
+                if retried {
+                    Self::notify(&self.on_retry);
+                }
                 return Ok(());
             }
             if state.results.len() < self.max_count && (state.results.is_empty() || state.bytes.saturating_add(bytes) <= self.max_bytes) {
@@ -227,6 +275,7 @@ impl WorkQueue {
                 state.results.push_back(Completed { page, bytes, valid: tokens });
                 drop(state);
                 self.changed.notify_all();
+                Self::notify(&self.on_ready);
                 return Ok(());
             }
             // The parser validity token can change independently of this queue. Bound the
@@ -239,8 +288,11 @@ impl WorkQueue {
     /// Retry still-current demand after the pool switches permanently to private parsers.
     #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(super) fn retry(&self, request: RenderRequest) {
-        lock(&self.state).retry(request);
+        let retried = lock(&self.state).retry(request);
         self.changed.notify_all();
+        if retried {
+            Self::notify(&self.on_retry);
+        }
     }
 
     /// Watchdog errors contain no page payload. They must never block the UI thread behind
@@ -264,6 +316,7 @@ impl WorkQueue {
         state.results.push_front(Completed { page, bytes, valid: Vec::new() });
         drop(state);
         self.changed.notify_all();
+        Self::notify(&self.on_ready);
     }
 
     fn close(&self) {
@@ -274,6 +327,10 @@ impl WorkQueue {
         state.results.clear();
         state.bytes = 0;
         drop(state);
+        // What the notifications hold (the owner's repaint handle, the workers' wake list) is let
+        // go with the queue's owner, even while a stuck worker keeps the queue itself alive.
+        *lock(&self.on_ready) = None;
+        *lock(&self.on_retry) = None;
         self.changed.notify_all();
     }
 }
@@ -530,5 +587,48 @@ mod tests {
         assert_eq!(q.pop(), Some(req(0)), "invalid pre-publication result retries too");
         q.send(page(req(0), 4)).unwrap();
         assert!(recv.try_recv().unwrap().error.is_none());
+    }
+
+    /// F-07: a result, a watchdog error and work put back each notify once, outside the queue's
+    /// locks; taking a result notifies nothing; a closed queue lets its notifications go and
+    /// takes no new one.
+    #[test]
+    fn results_errors_and_retries_notify_outside_the_queue_locks() {
+        use std::sync::atomic::AtomicUsize;
+        let q = Arc::new(WorkQueue::default());
+        let recv = ResultReceiver(q.clone());
+        let (ready, retried, held) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let counter = |n: &Arc<AtomicUsize>| {
+            let (n, held, q) = (n.clone(), held.clone(), Arc::downgrade(&q));
+            Arc::new(move || {
+                n.fetch_add(1, Ordering::SeqCst);
+                if q.upgrade().is_some_and(|q| !q.unlocked()) {
+                    held.store(true, Ordering::SeqCst);
+                }
+            }) as Notify
+        };
+        q.ensure_on_ready(|| counter(&ready));
+        q.set_on_retry(counter(&retried));
+        q.replace(vec![req(0), req(1), req(2)]);
+        assert_eq!(q.pop(), Some(req(0)));
+        q.send(page(req(0), 4)).unwrap();
+        assert_eq!(ready.load(Ordering::SeqCst), 1);
+        assert!(recv.try_recv().is_ok());
+        assert_eq!(ready.load(Ordering::SeqCst), 1, "taking a result is no news");
+        assert_eq!(q.pop(), Some(req(1)));
+        q.abandon(page(req(1), 0));
+        assert_eq!(ready.load(Ordering::SeqCst), 2, "a watchdog error is a result");
+        assert_eq!(q.pop(), Some(req(2)));
+        q.retry(req(2));
+        assert_eq!(retried.load(Ordering::SeqCst), 1, "work put back wakes the workers");
+        assert_eq!(q.pop(), Some(req(2)));
+        let stale = Arc::new(AtomicBool::new(false));
+        q.send_valid(page(req(2), 4), Some(stale)).unwrap();
+        assert_eq!((ready.load(Ordering::SeqCst), retried.load(Ordering::SeqCst)), (2, 2), "a result of a retired parse goes back");
+        assert!(!held.load(Ordering::SeqCst), "a notification ran under a queue lock");
+        drop(recv);
+        assert_eq!((Arc::strong_count(&ready), Arc::strong_count(&retried)), (1, 1), "closing lets them go");
+        q.ensure_on_ready(|| counter(&ready));
+        assert_eq!(Arc::strong_count(&ready), 1, "a closed queue takes none");
     }
 }

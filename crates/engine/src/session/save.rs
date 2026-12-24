@@ -1,7 +1,87 @@
+/// Why a document being saved can't be changed.
+pub(crate) const SAVING: &str = "it is being saved; try again once the save has finished";
+
 use super::{
     Arc, DocId, Document, EditError, Keys, OpenError, RecoverySnapshot, RenderPool, SaveOptions, Session, SignOptions, StatusCaptions, TrustStore,
     display_bytes, display_config, guard, render_threads, signatures_of, writable, write_full, write_incremental, xfa_sync_datasets,
 };
+
+/// What a save writes, taken from a document at once ([`Session::save_job`]) so that the work
+/// (serializing, checking the result reopens) can run on any thread while the document waits,
+/// read-only ([`Session::begin_save`]). [`SaveJob::run`] gives a [`SavedFile`] for
+/// [`Session::mark_saved_from`].
+pub struct SaveJob {
+    what: SaveWork,
+    /// How to check the result reopens as this document: `None` for a document without an editor
+    /// (its bytes are written as they are).
+    check: Option<SaveCheck>,
+    /// The editor's state the bytes are of: marking saved needs the document still there.
+    state: Option<pidf_cos::ReadState>,
+}
+
+enum SaveWork {
+    /// Nothing to write anew: these bytes.
+    As(pidf_cos::Bytes),
+    /// An incremental update of `cos`, or (`base`) of the last saved file with `cos`'s changes
+    /// laid over it: a restored snapshot can be based on an earlier revision.
+    Incremental { cos: pidf_cos::Document, opts: SaveOptions, base: Option<(Arc<Vec<u8>>, Option<String>)> },
+    /// A compact rewrite.
+    Full { cos: pidf_cos::Document, opts: SaveOptions },
+}
+
+struct SaveCheck {
+    /// The password the saved file reopens with in pidf-cos, and the renderer's.
+    reopen: Option<String>,
+    render: Option<String>,
+    pages: usize,
+}
+
+/// A save's checked bytes ([`SaveJob::run`]), and the document they reopened as, which
+/// [`Session::mark_saved_from`] takes instead of opening them again.
+pub struct SavedFile {
+    pub bytes: Arc<Vec<u8>>,
+    reopened: Option<pidf_cos::Document>,
+    state: Option<pidf_cos::ReadState>,
+}
+
+impl SaveJob {
+    /// Serialize and check (#1698: the bytes reopen as this document before they are written).
+    /// Guarded: a panic is an error. Runs on any thread.
+    pub fn run(self) -> Result<SavedFile, EditError> {
+        let bytes = match self.what {
+            SaveWork::As(bytes) => crate::document::own_buffer(&bytes),
+            SaveWork::Incremental { cos, opts, base } => guard(|| match base {
+                None => write_incremental(&cos, &opts),
+                Some((saved, reopen)) => {
+                    let mut base = pidf_cos::Document::open_with_password(saved, reopen.as_deref())?;
+                    base.overlay_changes_from(&cos)?;
+                    write_incremental(&base, &opts)
+                }
+            })
+            .map_err(EditError::Write)?
+            .map(Arc::new)
+            .map_err(|e| EditError::Write(e.to_string()))?,
+            SaveWork::Full { cos, opts } => {
+                guard(|| write_full(&cos, &opts)).map_err(EditError::Write)?.map(Arc::new).map_err(|e| EditError::Write(e.to_string()))?
+            }
+        };
+        let reopened = match &self.check {
+            Some(check) => Some(check_reopens(&bytes, check)?),
+            None => None,
+        };
+        Ok(SavedFile { bytes, reopened, state: self.state })
+    }
+}
+
+/// `bytes` reopen as the document: in pidf-cos (that document is returned, for marking saved)
+/// and in the renderer, with the same page count.
+fn check_reopens(bytes: &Arc<Vec<u8>>, check: &SaveCheck) -> Result<pidf_cos::Document, EditError> {
+    let reopened = guard(|| pidf_cos::Document::open_with_password(bytes.clone(), check.reopen.as_deref()))
+        .map_err(EditError::Reopen)?
+        .map_err(|e| EditError::Reopen(e.to_string()))?;
+    pidf_render::check_pages(bytes.clone(), check.render.as_deref(), check.pages).map_err(|e| EditError::Reopen(e.to_string()))?;
+    Ok(reopened)
+}
 
 impl Session {
     /// The bytes to write for Save: an incremental update of the file as opened/last saved,
@@ -12,11 +92,43 @@ impl Session {
     /// user was told about reaches the disk (#1937). Not a signed one: a full rewrite would
     /// break its signatures, so with no edits it keeps its bytes, damage and all.
     pub fn save_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
+        let mut job = self.save_job(id, false)?;
+        job.check = None;
+        job.run().map(|saved| saved.bytes)
+    }
+
+    /// A compact, garbage-collected rewrite (Save As ▸ "Optimized" / Reduce File Size groundwork).
+    pub fn save_full_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
+        let mut job = self.save_job(id, true)?;
+        job.check = None;
+        job.run().map(|saved| saved.bytes)
+    }
+
+    /// What Save (or, `full`, Save As a compact copy) of document `id` writes, as a job that can
+    /// run on another thread: [`Self::save_bytes`] or [`Self::save_full_bytes`] and
+    /// [`Self::check_save`] together, taking from the document only what they read. Taking it
+    /// is cheap (the document's objects are shared, not copied).
+    pub fn save_job(&self, id: DocId, full: bool) -> Result<SaveJob, EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
-        let Some(editor) = doc.editor.as_ref() else { return Ok(doc.bytes.clone()) };
+        if full && doc.is_signed() {
+            return Err(EditError::Signed);
+        }
+        let Some(editor) = doc.editor.as_ref() else {
+            if full {
+                return Err(EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()));
+            }
+            return Ok(SaveJob { what: SaveWork::As(doc.bytes.clone()), check: None, state: None });
+        };
+        let check = Some(SaveCheck { reopen: editor.keys.reopen.clone(), render: doc.password.clone(), pages: doc.info.pages.len() });
+        let state = Some(editor.cos.read_state());
+        if full {
+            let opts = SaveOptions { mod_date: self.now().map(pidf_cos::pdf_date), ..SaveOptions::default() };
+            let cos = writable(&editor.cos)?.into_owned();
+            return Ok(SaveJob { what: SaveWork::Full { cos, opts }, check, state });
+        }
         let on_saved = Arc::ptr_eq(editor.cos.bytes(), &editor.saved);
         if !editor.cos.is_modified() && on_saved && (!editor.cos.reconstructed() || doc.is_signed()) {
-            return Ok(editor.saved.clone());
+            return Ok(SaveJob { what: SaveWork::As(editor.saved.clone().into()), check, state });
         }
         // What the user removed again before saving (a cleared redaction mark) stays out of the file.
         let opts = SaveOptions { mod_date: self.now().map(pidf_cos::pdf_date), drop_unlinked: true, ..SaveOptions::default() };
@@ -24,31 +136,9 @@ impl Session {
         // file so that revision stays in the chain. A full rewrite (redaction, new encryption,
         // a reconstructed file) still writes the current graph on its own.
         let rewrite = editor.cos.full_save_required() || editor.cos.encryption_changed() || editor.cos.revisions().is_empty();
-        let cos = writable(&editor.cos)?;
-        guard(|| {
-            if on_saved || rewrite {
-                write_incremental(&cos, &opts)
-            } else {
-                let mut base = pidf_cos::Document::open_with_password(editor.saved.clone(), editor.saved_keys.reopen.as_deref())?;
-                base.overlay_changes_from(&cos)?;
-                write_incremental(&base, &opts)
-            }
-        })
-        .map_err(EditError::Write)?
-        .map(Arc::new)
-        .map_err(|e| EditError::Write(e.to_string()))
-    }
-
-    /// A compact, garbage-collected rewrite (Save As ▸ "Optimized" / Reduce File Size groundwork).
-    pub fn save_full_bytes(&self, id: DocId) -> Result<Arc<Vec<u8>>, EditError> {
-        let doc = self.get(id).ok_or(EditError::NoDocument)?;
-        if doc.is_signed() {
-            return Err(EditError::Signed);
-        }
-        let editor = doc.editor.as_ref().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
-        let opts = SaveOptions { mod_date: self.now().map(pidf_cos::pdf_date), ..SaveOptions::default() };
-        let cos = writable(&editor.cos)?;
-        guard(|| write_full(&cos, &opts)).map_err(EditError::Write)?.map(Arc::new).map_err(|e| EditError::Write(e.to_string()))
+        let cos = writable(&editor.cos)?.into_owned();
+        let base = (!on_saved && !rewrite).then(|| (editor.saved.clone(), editor.saved_keys.reopen.clone()));
+        Ok(SaveJob { what: SaveWork::Incremental { cos, opts, base }, check, state })
     }
 
     /// Check that `bytes`, from [`Self::save_bytes`] or [`Self::save_full_bytes`], reopen as this
@@ -57,13 +147,59 @@ impl Session {
     pub fn check_save(&self, id: DocId, bytes: &Arc<Vec<u8>>) -> Result<(), EditError> {
         let doc = self.get(id).ok_or(EditError::NoDocument)?;
         let Some(editor) = doc.editor.as_ref() else { return Ok(()) };
-        pidf_cos::Document::open_with_password(bytes.clone(), editor.keys.reopen.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
-        pidf_render::check_pages(bytes.clone(), doc.password.as_deref(), doc.info.pages.len()).map_err(|e| EditError::Reopen(e.to_string()))
+        let check = SaveCheck { reopen: editor.keys.reopen.clone(), render: doc.password.clone(), pages: doc.info.pages.len() };
+        check_reopens(bytes, &check).map(|_| ())
+    }
+
+    /// A save of document `id` starts: until [`Self::end_save`] or [`Self::mark_saved_from`],
+    /// it can't be changed (edits, undo, redo, Revert and reloading are refused with a reason),
+    /// so the bytes being written stay what it holds, and no autosave snapshot is taken of it.
+    /// Refused while another save of it runs.
+    pub fn begin_save(&mut self, id: DocId) -> Result<(), EditError> {
+        let doc = self.doc_mut(id)?;
+        if doc.saving {
+            return Err(EditError::ReadOnly(SAVING.into()));
+        }
+        doc.saving = true;
+        Ok(())
+    }
+
+    /// The save of document `id` that [`Self::begin_save`] started ended without being marked
+    /// saved (it failed): the document can be changed again, and is as unsaved as before.
+    pub fn end_save(&mut self, id: DocId) {
+        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
+            doc.saving = false;
+        }
     }
 
     /// Record a successful save of `bytes` (to `path`, if any): rebase editing on the saved file
     /// so the next save appends only newer edits. Undo history is kept.
     pub fn mark_saved(&mut self, id: DocId, bytes: Arc<Vec<u8>>, path: Option<String>) -> Result<(), EditError> {
+        self.mark_saved_reopened(id, bytes, None, path)
+    }
+
+    /// [`Self::mark_saved`] of what [`SaveJob::run`] checked and the caller wrote: the document it
+    /// reopened as is taken over, not opened again. Ends the save ([`Self::end_save`]) either way.
+    /// Refused, leaving the document unsaved and as it is, if it changed since the job was taken
+    /// (nothing should have changed it: it was read-only).
+    pub fn mark_saved_from(&mut self, id: DocId, saved: SavedFile, path: Option<String>) -> Result<(), EditError> {
+        self.end_save(id);
+        let doc = self.doc_mut(id)?;
+        if let (Some(state), Some(editor)) = (&saved.state, doc.editor.as_ref())
+            && !state.matches(&editor.cos)
+        {
+            return Err(EditError::Reopen("the document changed while it was being saved, so it stays unsaved".into()));
+        }
+        self.mark_saved_reopened(id, saved.bytes, saved.reopened, path)
+    }
+
+    fn mark_saved_reopened(
+        &mut self,
+        id: DocId,
+        bytes: Arc<Vec<u8>>,
+        reopened: Option<pidf_cos::Document>,
+        path: Option<String>,
+    ) -> Result<(), EditError> {
         let doc = self.doc_mut(id)?;
         if let Some(editor) = doc.editor.as_mut() {
             // An encrypted file needs the password it is protected with now (the owner
@@ -74,8 +210,14 @@ impl Session {
             // An incremental save keeps the old byte prefix and its object identities. A
             // rewrite can reuse the same numbers for unrelated fields and icons.
             let preserves_objects = bytes.starts_with(editor.saved.as_slice()) || bytes.starts_with(editor.cos.bytes().as_slice());
-            let reopened =
-                pidf_cos::Document::open_with_password(bytes.clone(), keys.reopen.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
+            // The save's check opened these very bytes with these passwords: that document is
+            // used, not a second parse of the file.
+            let reopened = match reopened.filter(|r| Arc::ptr_eq(r.bytes(), &bytes)) {
+                Some(r) => r,
+                None => {
+                    pidf_cos::Document::open_with_password(bytes.clone(), keys.reopen.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?
+                }
+            };
             if !preserves_objects {
                 crate::js::replace_runtime(&mut doc.js_runtime);
             }
@@ -134,6 +276,7 @@ impl Session {
     /// File ▸ Revert: back to the last saved version (or the file as opened). Undo history is
     /// cleared, as in Acrobat, and the document's opening scripts run again.
     pub fn revert(&mut self, id: DocId) -> Result<(), EditError> {
+        super::editing::refuse_while_saving(self.doc_mut(id)?)?;
         self.invalidate_javascript(id);
         let doc = self.doc_mut(id)?;
         let editor = doc.editor.as_mut().ok_or_else(|| EditError::ReadOnly(doc.read_only_reason.clone().unwrap_or_default()))?;
@@ -171,6 +314,9 @@ impl Session {
     pub fn reload(&mut self, id: DocId, bytes: Arc<Vec<u8>>) -> Result<(), OpenError> {
         let old = self.docs.iter().position(|d| d.id == id).ok_or_else(|| OpenError::Invalid("the document is not open".into()))?;
         let doc = &self.docs[old];
+        if doc.saving {
+            return Err(OpenError::Invalid(format!("the document {SAVING}")));
+        }
         // Opening the replacement can initialize a new worker. Wait for the old
         // invocation to finish before allowing repeated reloads of this document.
         #[cfg(not(target_arch = "wasm32"))]
@@ -211,14 +357,15 @@ impl Session {
     pub fn autosave_snapshots(&mut self) -> Vec<RecoverySnapshot> {
         let mut out = Vec::new();
         for d in &mut self.docs {
-            if d.dirty && d.generation != d.snapshot_generation {
+            // A document being saved is left due: what it holds is being written where it belongs.
+            if d.dirty && d.generation != d.snapshot_generation && !d.saving {
                 // The working bytes hold typed Password-field values (#3926, #3944): a recovery file
                 // is written from a copy without them, and none is written if that copy fails.
                 let bytes = match d.editor.as_ref().filter(|e| pidf_forms::has_password_values(&e.cos) || pidf_xfa::has_password_values(&e.cos)) {
                     Some(e) => match writable(&e.cos)
                         .and_then(|c| write_incremental(&c, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string())))
                     {
-                        Ok(b) => Arc::new(b),
+                        Ok(b) => pidf_cos::Bytes::from(b),
                         Err(_) => continue,
                     },
                     None => d.bytes.clone(),

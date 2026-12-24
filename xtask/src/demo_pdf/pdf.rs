@@ -1,8 +1,8 @@
-//! Small helpers for writing PDF objects and content streams with `lopdf`.
+//! Small helpers for writing PDF objects and content streams (`crate::pdfdoc`, on `pidf-cos`).
 
 use std::fmt::Write as _;
 
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat, dictionary};
+use crate::pdfdoc::{Dictionary, Document, Object, ObjectId, Put, dictionary, hex, literal, real, stream};
 
 /// An sRGB colour with components in `0.0..=1.0`.
 #[derive(Clone, Copy, Debug)]
@@ -14,7 +14,7 @@ impl Rgb {
     }
 
     pub fn array(self) -> Object {
-        Object::Array(vec![self.0.into(), self.1.into(), self.2.into()])
+        Object::Array(vec![real(self.0), real(self.1), real(self.2)])
     }
 }
 
@@ -38,13 +38,13 @@ pub mod colors {
 /// A PDF text string: plain literal for ASCII, UTF-16BE with BOM otherwise.
 pub fn text(s: &str) -> Object {
     if s.is_ascii() {
-        Object::string_literal(s)
+        literal(s)
     } else {
         let mut bytes = vec![0xfe, 0xff];
         for unit in s.encode_utf16() {
             bytes.extend(unit.to_be_bytes());
         }
-        Object::String(bytes, StringFormat::Hexadecimal)
+        hex(bytes)
     }
 }
 
@@ -53,11 +53,11 @@ pub fn name(s: &str) -> Object {
 }
 
 pub fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Object {
-    Object::Array(vec![x0.into(), y0.into(), x1.into(), y1.into()])
+    Object::Array(vec![real(x0), real(y0), real(x1), real(y1)])
 }
 
 pub fn floats(values: &[f32]) -> Object {
-    Object::Array(values.iter().map(|&v| v.into()).collect())
+    Object::Array(values.iter().map(|&v| real(v)).collect())
 }
 
 /// A current time stamp in both PDF (`D:...Z`) and ISO 8601 forms.
@@ -159,7 +159,7 @@ impl Fonts {
                     "BaseFont" => font.base_font(),
                 };
                 if font != Font::ZapfDingbats {
-                    dict.set("Encoding", "WinAnsiEncoding");
+                    dict.put("Encoding", "WinAnsiEncoding");
                 }
                 (font, doc.add_object(dict))
             })
@@ -173,7 +173,7 @@ impl Fonts {
 
     /// A `/Font` resource dictionary naming every standard font.
     pub fn dict(&self) -> Dictionary {
-        self.ids.iter().map(|(f, id)| (f.res(), Object::Reference(*id))).collect()
+        self.ids.iter().map(|(f, id)| (f.res().as_bytes().to_vec(), Object::Ref(*id))).collect()
     }
 
     /// Full `/Resources` dictionary with these fonts (plus optional ExtGStates).
@@ -191,7 +191,7 @@ pub fn form_xobject(doc: &mut Document, w: f32, h: f32, content: Content, resour
         "BBox" => rect(0.0, 0.0, w, h),
         "Resources" => resources,
     };
-    doc.add_object(Stream::new(dict, content.into_bytes()))
+    doc.add_object(stream(dict, content.into_bytes()))
 }
 
 /// A tiny content-stream builder. Coordinates are in PDF user space.

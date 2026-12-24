@@ -1667,12 +1667,12 @@ fn temporary_reader_keeps_file_views_and_evicts_data_of_its_own() {
     let mut reader = doc.object_reader();
     let read = reader.get(ObjRef::new(3, 0));
     let Object::Stream(s) = &*read else { panic!("stream") };
-    assert!(s.raw.shares(&reader.document.data), "no copy of the file's bytes");
+    assert!(s.raw.shares(reader.document.data.buf()), "no copy of the file's bytes");
     assert!(reader.document.cache.lock().unwrap().contains_key(&3), "a view costs nothing to keep");
     // Data of its own (decrypted streams, strings) counts: past the budget the cache is
     // cleared after the next read, including a failed one.
     let owned = Object::Stream(crate::Stream::from_raw(Dict::new(), vec![b'y'; ObjectReader::STREAM_BYTES + 1]));
-    let size = held_bytes(&owned, &reader.document.data, 0);
+    let size = held_bytes(&owned, reader.document.data.buf(), 0);
     reader.document.cache.lock().unwrap().insert(3, Ok(Arc::new(owned)), size, Default::default());
     assert_eq!(*reader.get(ObjRef::new(99, 0)), Object::Null);
     assert!(reader.document.cache.lock().unwrap().is_empty(), "owned data over budget is evicted");
@@ -1756,14 +1756,14 @@ fn editor_cache_counts_deeply_nested_strings() {
     source.update_dict(source.root().unwrap(), |d| d.set(b"Extension".to_vec(), Object::Array(objects))).unwrap();
     let bytes = Arc::new(crate::write_full(&source, &crate::SaveOptions::default()).unwrap());
     let doc = Document::open(bytes).unwrap();
-    let held = held_bytes(&nested, &doc.data, 0);
+    let held = held_bytes(&nested, doc.data.buf(), 0);
     assert!((1 << 20..(1 << 20) + 4096).contains(&held), "the string and a little tree: {held}");
     let root = doc.get(doc.root().unwrap());
     for reference in root.as_dict().unwrap().get(b"Extension").unwrap().as_array().unwrap() {
         let Object::Ref(reference) = reference else { panic!("indirect object") };
         drop(doc.get(*reference));
         let cache = doc.cache.lock().unwrap();
-        let owned = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, &doc.data, 0)));
+        let owned = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, doc.data.buf(), 0)));
         let strings = cache.values().filter(|o| o.as_array().is_some()).count();
         assert!(strings << 20 <= Document::EDITOR_CACHE_BYTES + (1 << 20), "{strings} MiB strings cached, {owned} bytes counted");
     }
@@ -2607,7 +2607,7 @@ fn the_editor_cache_charges_a_dictionary_for_the_values_it_holds() {
     let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
     let doc = Document::open(Arc::new(build(&bodies, "/Root 1 0 R"))).unwrap();
     let one = doc.get(crate::ObjRef::new(2, 0));
-    let held = held_bytes(&one, &doc.data, 0);
+    let held = held_bytes(&one, doc.data.buf(), 0);
     assert!(held > 2000 * std::mem::size_of::<Object>(), "the parsed tree counts: {held} bytes");
     for i in 0..count {
         drop(doc.get(crate::ObjRef::new(i as u32 + 2, 0)));
@@ -2615,7 +2615,7 @@ fn the_editor_cache_charges_a_dictionary_for_the_values_it_holds() {
     let cache = doc.cache.lock().unwrap();
     assert!(cache.owned() <= Document::EDITOR_CACHE_BYTES, "{} bytes held", cache.owned());
     assert!(cache.len() < count, "the byte budget evicted some, below the count cap: {} kept", cache.len());
-    let sum = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, &doc.data, 0)));
+    let sum = cache.values().fold(0usize, |n, o| n.saturating_add(held_bytes(o, doc.data.buf(), 0)));
     assert_eq!(cache.owned(), sum, "the kept total is the cache's own");
 }
 
@@ -2706,4 +2706,149 @@ fn find_agrees_with_a_plain_window_search() {
         let to = from + (next() % (hay.len() as u64 + 1 - from as u64)) as usize;
         assert_eq!(find(&hay, needle, from, to), naive(&hay, needle, from, to), "{hay:?} {needle:?} {from} {to}");
     }
+}
+
+/// The in-use numbers of `index`, found by looking each number up: what `object_numbers` must
+/// give.
+fn numbers_by_lookup(index: &super::xref::XrefIndex, file: &[u8], up_to: u32) -> Vec<u32> {
+    (0..=up_to).filter(|&n| index.lookup(n, file).is_some_and(|e| !matches!(e, super::xref::XrefEntry::Free { .. }))).collect()
+}
+
+/// A compact index of one revision per section given, each `(primary, hybrid)`.
+fn compact_index(revisions: Vec<(super::xref::XrefSection, Option<super::xref::XrefSection>)>) -> super::xref::XrefIndex {
+    use super::xref::{XrefIndex, XrefRevisionSection};
+    let max_num = revisions.iter().map(|(p, _)| p.max_num).max().unwrap_or(0);
+    XrefIndex::Compact {
+        revisions: revisions.into_iter().map(|(primary, hybrid)| XrefRevisionSection { primary, hybrid }).collect(),
+        max_num,
+        has_entries: true,
+    }
+}
+
+/// A section reading `ranges` (start, count, offset) of a table or of a stream of 5-byte rows.
+fn xref_section(stream: Option<Vec<u8>>, ranges: &[(u32, u32, usize)]) -> super::xref::XrefSection {
+    use super::xref::{XrefRange, XrefSection, XrefSectionData};
+    let (data, stride) = match stream {
+        Some(bytes) => (XrefSectionData::Stream { bytes: Arc::new(bytes), widths: [1, 2, 2] }, 5),
+        None => (XrefSectionData::Table, 20),
+    };
+    XrefSection {
+        data,
+        ranges: ranges.iter().map(|&(start, count, offset)| XrefRange { start, count, offset, stride }).collect(),
+        row_count: ranges.iter().map(|r| r.1 as usize).sum(),
+        max_num: ranges.iter().map(|r| r.0 + r.1).max().unwrap_or(1) - 1,
+        has_entries: true,
+        renumbered: false,
+    }
+}
+
+/// `object_numbers` reads every section's rows once and gives the numbers `lookup` finds in use:
+/// the newest revision with an entry decides a number, and within a revision a free table row
+/// yields to the hybrid stream.
+#[test]
+fn compact_xref_object_numbers_follow_revision_and_hybrid_shadowing() {
+    let table = b"\
+0000000000 65535 f\r\n\
+0000000010 00000 n\r\n\
+0000000020 00000 n\r\n\
+0000000000 00001 f\r\n";
+    let single = compact_index(vec![(xref_section(None, &[(0, 4, 0)]), None)]);
+    assert_eq!(single.object_numbers(table), vec![1, 2]);
+    assert_eq!(single.object_numbers(table), numbers_by_lookup(&single, table, 10));
+
+    // Revision 0 (newest): table 1 in use, 2 and 3 free; its hybrid stream has 2 in an object
+    // stream, over the free row. Revision 1: 2, 3 and 4 in use; 3 stays free (revision 0 decides).
+    let rev0_table = b"\
+0000000050 00000 n\r\n\
+0000000000 00001 f\r\n\
+0000000000 00001 f\r\n";
+    let multi = compact_index(vec![
+        (xref_section(None, &[(1, 3, 0)]), Some(xref_section(Some(vec![2, 0, 10, 0, 0]), &[(2, 1, 0)]))),
+        (xref_section(Some(vec![1, 0, 80, 0, 0, 1, 0, 90, 0, 0, 1, 0, 99, 0, 0]), &[(2, 3, 0)]), None),
+    ]);
+    assert_eq!(multi.object_numbers(rev0_table), vec![1, 2, 4]);
+    assert_eq!(multi.object_numbers(rev0_table), numbers_by_lookup(&multi, rev0_table, 10));
+}
+
+/// Subsections overlapping within one section (the reader keeps compact ones apart, but nothing
+/// here may rely on it): `lookup` reads a number from the last subsection starting at or before
+/// it, so a subsection ends where the next one starts, and a number past the end of a subsection
+/// inside another is in neither. `object_numbers` gives exactly those numbers, each once, for a
+/// table and a stream, alone and under a newer revision.
+#[test]
+fn compact_xref_object_numbers_match_lookup_with_overlapping_subsections() {
+    let row = |entry: &str| format!("{entry}\r\n");
+    // Rows 0-9 for numbers 0-9 (odd ones in use), then rows for 3-5 (3 free, 4 and 5 in use).
+    let mut table = String::new();
+    for n in 0..10 {
+        table.push_str(&row(&if n % 2 == 1 { format!("{:010} 00000 n", 100 + n) } else { "0000000000 00001 f".to_owned() }));
+    }
+    for entry in ["0000000000 00001 f", "0000000204 00000 n", "0000000205 00000 n"] {
+        table.push_str(&row(entry));
+    }
+    let table = table.into_bytes();
+    let stream_rows = |kinds: &[u8]| -> Vec<u8> { kinds.iter().flat_map(|&k| [k, 0, 40, 0, 0]).collect() };
+    let mut stream = stream_rows(&[0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
+    stream.extend(stream_rows(&[0, 1, 1]));
+    for (what, section) in [
+        // 0-9 and 3-5: 3-5 come from the second, 6-9 from neither.
+        ("table, one inside another", xref_section(None, &[(0, 10, 0), (3, 3, 200)])),
+        ("stream, one inside another", xref_section(Some(stream.clone()), &[(0, 10, 0), (3, 3, 50)])),
+        // 0-4 and 3-5: the first ends at 3.
+        ("table, partly overlapping", xref_section(None, &[(0, 5, 0), (3, 3, 200)])),
+        ("stream, partly overlapping", xref_section(Some(stream.clone()), &[(0, 5, 0), (3, 3, 50)])),
+    ] {
+        let alone = compact_index(vec![(section.clone(), None)]);
+        let expected = numbers_by_lookup(&alone, &table, 20);
+        assert_eq!(alone.object_numbers(&table), expected, "{what}");
+        assert_eq!(expected, vec![1, 4, 5], "{what}: 3 is free in the later subsection, 7 and 9 are past it");
+        let under_newer = compact_index(vec![(xref_section(Some(stream_rows(&[1])), &[(8, 1, 0)]), None), (section, None)]);
+        assert_eq!(under_newer.object_numbers(&table), numbers_by_lookup(&under_newer, &table, 20), "{what}, under a newer revision");
+    }
+}
+
+/// A damaged file none of whose trailers names a usable catalog: the catalog is found by
+/// scanning, and goes into the last trailer the file has, which keeps the rest of it (`/Info`
+/// here). It used to be a new trailer holding `/Root` alone, so the document lost its title and
+/// author, on screen and in every save. The repair log says how the catalog was found.
+#[test]
+fn a_catalog_found_by_scanning_keeps_the_trailer_it_goes_into() {
+    let good =
+        build(&["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>", "<< /Title (Kept) >>"], "/Root 1 0 R /Info 3 0 R");
+    let at = good.windows(5).position(|w| w == b"/Root").unwrap();
+    let mut bad = good.clone();
+    bad[at..at + 5].copy_from_slice(b"/Xoot");
+    let doc = Document::open(Arc::new(bad)).unwrap();
+    assert_eq!(doc.root(), Some(ObjRef::new(1, 0)));
+    let info = doc.trailer().reference(b"Info").expect("the trailer keeps /Info");
+    assert_eq!(doc.get(info).as_dict().and_then(|d| d.get(b"Title")).and_then(Object::as_string).map(|s| s.to_text()).as_deref(), Some("Kept"));
+    assert!(doc.repair_log().iter().any(|l| l.contains("object 1 0 was found by scanning")), "{:?}", doc.repair_log());
+    // A file with no trailer at all still gets one holding the catalog.
+    let table = good.windows(5).position(|w| w == b"xref\n").unwrap();
+    let doc = Document::open(Arc::new(good[..table].to_vec())).unwrap();
+    assert_eq!(doc.root(), Some(ObjRef::new(1, 0)));
+    assert_eq!(doc.trailer().len(), 1, "{:?}", doc.trailer());
+}
+
+/// A view with a tighter stream limit decodes object streams within it, through caches of its
+/// own: what it can't read stays readable, and unlisted, for the document it was made from.
+#[test]
+fn a_tighter_stream_limit_is_a_read_only_view_with_caches_of_its_own() {
+    let plain =
+        build(&["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [] /Count 0 >>", "<< /Note (in an object stream) >>"], "/Root 1 0 R");
+    let packed =
+        crate::write_full(&Document::open(Arc::new(plain)).unwrap(), &crate::SaveOptions { object_streams: true, ..Default::default() }).unwrap();
+    let doc = Document::open(Arc::new(packed)).unwrap();
+    let packed = doc.object_numbers().into_iter().find(|&n| matches!(doc.xref_entry(n), Some(XrefEntry::InStream { .. })));
+    let num = packed.expect("an object sits in an object stream");
+    let view = doc.with_stream_limit(8);
+    assert!(view.try_get(num).is_err(), "the object stream decodes past the view's limit");
+    assert!(!view.unreadable_objects().is_empty());
+    assert!(doc.unreadable_objects().is_empty(), "the view's failure is its own");
+    assert!(matches!(&*doc.try_get(num).unwrap(), Object::Dict(_)));
+    assert!(matches!(crate::write_incremental(&view, &crate::SaveOptions::default()), Err(CosError::ReadOnlyLimit)));
+    // A limit at or above the document's own is the document.
+    let same = doc.with_stream_limit(usize::MAX);
+    assert!(matches!(&*same.try_get(num).unwrap(), Object::Dict(_)));
+    assert!(crate::write_incremental(&same, &crate::SaveOptions::default()).is_ok());
 }

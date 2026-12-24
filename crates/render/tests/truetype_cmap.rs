@@ -3,8 +3,38 @@
 
 use std::sync::Arc;
 
-use lopdf::{Document, Object, Stream, dictionary};
+use pidf_cos::{Dict, Document, Object, Stream};
 use pidf_render::{PageRenderer, RenderConfig, RenderRequest, RequestKind};
+
+/// A value in a `dictionary!`: a `&str` is a name.
+struct Value(Object);
+
+impl From<&str> for Value {
+    fn from(name: &str) -> Self {
+        Value(Object::Name(name.as_bytes().to_vec()))
+    }
+}
+
+macro_rules! value_from {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Value {
+            fn from(object: $t) -> Self {
+                Value(object.into())
+            }
+        }
+    )*};
+}
+value_from!(Object, Dict, Stream, i64, i32, pidf_cos::ObjRef, Vec<Object>);
+
+/// A dictionary of `key => value` pairs.
+macro_rules! dictionary {
+    ($($key:expr => $value:expr),* $(,)?) => {{
+        #[allow(unused_mut)]
+        let mut d = Dict::new();
+        $(d.set($key, Value::from($value).0);)*
+        d
+    }};
+}
 
 const INTER_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
 
@@ -49,9 +79,10 @@ fn make_macos_unicode_cmap_subset(ttf: &[u8]) -> Vec<u8> {
 
 /// Build a single-byte string `codes` on a 120x80 page.
 fn pdf_for_codes(font_bytes: Vec<u8>, flags: i64, encoding: Option<Object>, to_unicode: Option<&[u8]>, codes: &[u8]) -> Vec<u8> {
-    let mut doc = Document::with_version("1.7");
-    let program = doc.add_object(Stream::new(dictionary! {}, font_bytes));
-    let descriptor = doc.add_object(dictionary! {
+    let mut doc = Document::new_empty();
+    doc.set_version("1.7");
+    let program = doc.add(Stream::from_raw(dictionary! {}, font_bytes));
+    let descriptor = doc.add(dictionary! {
         "Type" => "FontDescriptor",
         "FontName" => "ABCDEF+Inter-Regular",
         "Flags" => flags,
@@ -67,31 +98,28 @@ fn pdf_for_codes(font_bytes: Vec<u8>, flags: i64, encoding: Option<Object>, to_u
         font.set("Encoding", enc);
     }
     if let Some(cmap) = to_unicode {
-        font.set("ToUnicode", doc.add_object(Stream::new(dictionary! {}, cmap.to_vec())));
+        font.set("ToUnicode", doc.add(Stream::from_raw(dictionary! {}, cmap.to_vec())));
     }
-    let font_id = doc.add_object(font);
+    let font_id = doc.add(font);
 
     let mut ops = b"BT /F1 36 Tf 1 0 0 1 15 25 Tm <".to_vec();
     for &b in codes {
         ops.extend_from_slice(format!("{b:02X}").as_bytes());
     }
     ops.extend_from_slice(b"> Tj ET");
-    let content = doc.add_object(Stream::new(dictionary! {}, ops));
-    let pages = doc.new_object_id();
-    let page = doc.add_object(dictionary! {
+    let content = doc.add(Stream::from_raw(dictionary! {}, ops));
+    let pages = doc.add(Object::Null);
+    let page = doc.add(dictionary! {
         "Type" => "Page",
         "Parent" => pages,
-        "MediaBox" => vec![Object::Integer(0), Object::Integer(0), Object::Integer(120), Object::Integer(80)],
+        "MediaBox" => vec![Object::Int(0), Object::Int(0), Object::Int(120), Object::Int(80)],
         "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
         "Contents" => content,
     });
-    doc.objects.insert(pages, dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1 }.into());
-    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
-    doc.trailer.set("Root", catalog);
-
-    let mut pdf_bytes = Vec::new();
-    doc.save_to(&mut pdf_bytes).expect("save synthetic PDF");
-    pdf_bytes
+    doc.set(pages, dictionary! { "Type" => "Pages", "Kids" => vec![Object::Ref(page)], "Count" => 1 });
+    let catalog = doc.add(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer_mut().set("Root", catalog);
+    pidf_cos::write_full(&doc, &pidf_cos::SaveOptions { object_streams: false, ..Default::default() }).expect("save synthetic PDF")
 }
 
 fn render_codes(font_bytes: Vec<u8>, flags: i64, encoding: Option<Object>, to_unicode: Option<&[u8]>, codes: &[u8]) -> Vec<u8> {
@@ -108,11 +136,11 @@ fn render_codes(font_bytes: Vec<u8>, flags: i64, encoding: Option<Object>, to_un
 
 /// Reference raster for a single glyph named `glyph_name` in `Inter-Regular.ttf`.
 fn reference_glyph_rgba(glyph_name: &[u8]) -> Vec<u8> {
-    let encoding = Object::Dictionary(dictionary! {
+    let encoding = Object::Dict(dictionary! {
         "Type" => "Encoding",
         "BaseEncoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
         "Differences" => vec![
-            Object::Integer(65),
+            Object::Int(65),
             Object::Name(glyph_name.to_vec()),
         ],
     });
@@ -126,17 +154,17 @@ fn assert_reference_glyph_is_not_notdef(glyph_name: &[u8], raster: &[u8]) {
 
 #[test]
 fn nonsymbolic_truetype_with_differences_renders_czech_and_slovak_carons() {
-    let encoding = Object::Dictionary(dictionary! {
+    let encoding = Object::Dict(dictionary! {
         "Type" => "Encoding",
         "BaseEncoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
         "Differences" => vec![
-            Object::Integer(190),
+            Object::Int(190),
             Object::Name(b"lcaron".to_vec()),
-            Object::Integer(232),
+            Object::Int(232),
             Object::Name(b"ccaron".to_vec()),
-            Object::Integer(236),
+            Object::Int(236),
             Object::Name(b"ecaron".to_vec()),
-            Object::Integer(248),
+            Object::Int(248),
             Object::Name(b"rcaron".to_vec()),
         ],
     });
@@ -153,17 +181,17 @@ fn macos_unicode_platform_cmap_renders_slovak_carons() {
     // A synthetic (0, 3) cmap with post v3.0 and no Windows subtable exercises the
     // name-derived Unicode fallback. The actual font from #2159 is unavailable.
     let macos_ttf = make_macos_unicode_cmap_subset(INTER_TTF);
-    let encoding = Object::Dictionary(dictionary! {
+    let encoding = Object::Dict(dictionary! {
         "Type" => "Encoding",
         "BaseEncoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
         "Differences" => vec![
-            Object::Integer(190),
+            Object::Int(190),
             Object::Name(b"lcaron".to_vec()),
-            Object::Integer(232),
+            Object::Int(232),
             Object::Name(b"ccaron".to_vec()),
-            Object::Integer(236),
+            Object::Int(236),
             Object::Name(b"ecaron".to_vec()),
-            Object::Integer(248),
+            Object::Int(248),
             Object::Name(b"rcaron".to_vec()),
         ],
     });
@@ -181,9 +209,9 @@ fn symbolic_truetype_ignores_encoding_and_differences() {
     let expected = reference_glyph_rgba(b"oslash");
     assert!(expected != reference_glyph_rgba(b"rcaron"));
     for name in [b"rcaron".as_slice(), b".notdef"] {
-        let encoding = Object::Dictionary(dictionary! {
+        let encoding = Object::Dict(dictionary! {
             "BaseEncoding" => "WinAnsiEncoding",
-            "Differences" => vec![Object::Integer(248), Object::Name(name.to_vec())],
+            "Differences" => vec![Object::Int(248), Object::Name(name.to_vec())],
         });
         for flags in [4, 4 | (1 << 20)] {
             let actual = render_codes(INTER_TTF.to_vec(), flags, Some(encoding.clone()), None, &[248]);
@@ -227,9 +255,9 @@ fn tounicode_does_not_select_the_drawn_glyph() {
 
 #[test]
 fn nonsymbolic_explicit_notdef_does_not_fall_back_to_raw_code() {
-    let encoding = Object::Dictionary(dictionary! {
+    let encoding = Object::Dict(dictionary! {
         "BaseEncoding" => "WinAnsiEncoding",
-        "Differences" => vec![Object::Integer(65), Object::Name(b".notdef".to_vec())],
+        "Differences" => vec![Object::Int(65), Object::Name(b".notdef".to_vec())],
     });
     let expected = reference_glyph_rgba(b".notdef");
     assert!(expected != reference_glyph_rgba(b"A"));
@@ -256,9 +284,9 @@ fn windows_ucs4_cmap_resolves_name_derived_unicode() {
     assert!(retained);
     let post = find_table(&ttf, b"post");
     ttf[post..post + 4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
-    let encoding = Object::Dictionary(dictionary! {
+    let encoding = Object::Dict(dictionary! {
         "BaseEncoding" => "WinAnsiEncoding",
-        "Differences" => vec![Object::Integer(65), Object::Name(b"rcaron".to_vec())],
+        "Differences" => vec![Object::Int(65), Object::Name(b"rcaron".to_vec())],
     });
     let expected = reference_glyph_rgba(b"rcaron");
     assert_reference_glyph_is_not_notdef(b"rcaron", &expected);
@@ -277,17 +305,17 @@ fn post_v2_uni_and_agl_glyph_names_resolve_without_unicode_cmap() {
         post_only_ttf[rec..rec + 2].copy_from_slice(&99u16.to_be_bytes());
     }
 
-    let encoding = Object::Dictionary(dictionary! {
+    let encoding = Object::Dict(dictionary! {
         "Type" => "Encoding",
         "BaseEncoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
         "Differences" => vec![
-            Object::Integer(190),
+            Object::Int(190),
             Object::Name(b"uni013E".to_vec()),
-            Object::Integer(232),
+            Object::Int(232),
             Object::Name(b"uni010D".to_vec()),
-            Object::Integer(236),
+            Object::Int(236),
             Object::Name(b"ecaron.salt".to_vec()),
-            Object::Integer(248),
+            Object::Int(248),
             Object::Name(b"u0159".to_vec()),
         ],
     });
@@ -301,11 +329,11 @@ fn post_v2_uni_and_agl_glyph_names_resolve_without_unicode_cmap() {
     // When a font has both a Unicode cmap and an exact suffixed alternate in `post` v2.0 (`I.1`),
     // `/Differences` must select the `post` v2.0 alternate (`I.1`) rather than stripping `.1` and
     // drawing plain `I` from the Unicode cmap.
-    let alt_encoding = Object::Dictionary(dictionary! {
+    let alt_encoding = Object::Dict(dictionary! {
         "Type" => "Encoding",
         "BaseEncoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
         "Differences" => vec![
-            Object::Integer(73),
+            Object::Int(73),
             Object::Name(b"I.1".to_vec()),
         ],
     });
@@ -318,11 +346,11 @@ fn post_v2_uni_and_agl_glyph_names_resolve_without_unicode_cmap() {
 
 #[test]
 fn font_descriptor_flags_with_extra_bits_preserve_non_symbolic() {
-    let encoding = Object::Dictionary(dictionary! {
+    let encoding = Object::Dict(dictionary! {
         "Type" => "Encoding",
         "BaseEncoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
         "Differences" => vec![
-            Object::Integer(232),
+            Object::Int(232),
             Object::Name(b"ccaron".to_vec()),
         ],
     });

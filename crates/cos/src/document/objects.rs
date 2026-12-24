@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::reader::find;
 use super::state::{
@@ -15,8 +15,27 @@ use super::{
 const JBIG2_GLOBALS_HELD: usize = 2 * MAX_JBIG2_GLOBALS;
 
 impl Document {
+    /// The buffer the document was read from. For a document opened as a prefix of a shared
+    /// buffer ([`Self::open_prefix_with_same_credentials`]) that is the whole buffer, of which it
+    /// reads only [`Self::source`]: for identity (`Arc::ptr_eq`) and sharing, not to read.
     pub fn bytes(&self) -> &Arc<Vec<u8>> {
+        self.data.buf()
+    }
+
+    /// The bytes the document reads: all of [`Self::bytes`], or for a prefix, its first part.
+    pub fn source(&self) -> &[u8] {
         &self.data
+    }
+
+    /// [`Self::source`], shared: the file this document reads, as a working file's bytes are
+    /// kept. Unlike [`Self::bytes`], never more than the document reads.
+    pub fn source_bytes(&self) -> crate::Bytes {
+        self.data.bytes()
+    }
+
+    /// [`Self::source`], shared (cheap to clone).
+    pub(crate) fn shared_source(&self) -> crate::document::Source {
+        self.data.clone()
     }
 
     /// Identity of the original bytes, xref and authenticated decode context. Edits and
@@ -89,6 +108,49 @@ impl Document {
 
     pub fn repair_log(&self) -> &[String] {
         &self.repair_log
+    }
+
+    /// The objects, by number, that read differently in this document than in `earlier`:
+    /// changed, added or removed by edits since one was cloned from the other, in either
+    /// direction (undo goes back to an earlier state). For a reader of what the two write
+    /// incrementally, every other object is the same object at the same place in the file they
+    /// both read (perf audit A1 step 1: a renderer keeps its decoded images of them).
+    ///
+    /// `None` where that can't be said: the two read different files ([`Self::source_identity`]),
+    /// or either would be written in full ([`Self::reconstructed`], changed encryption, a forced
+    /// full save, a stream limit), was read with repairs, cross-reference oddities or objects
+    /// located by their headers (another reader might resolve them differently), holds a repaired
+    /// slot, or decrypts with other keys. A changed object is compared as an allocation, so one
+    /// edited back to equal bytes still counts as changed.
+    pub fn changed_since(&self, earlier: &Document) -> Option<BTreeSet<u32>> {
+        let plain = |d: &Document| {
+            !d.reconstructed()
+                && !d.encryption_changed
+                && !d.full_save
+                && !d.stream_limited()
+                && d.repair_log.is_empty()
+                && d.xref_oddities.is_empty()
+                && d.located.is_empty()
+                && !d.unlinked_update
+                && !d.overlay.values().any(|slot| matches!(slot, Slot::RepairedSet(..)))
+        };
+        let same_keys = match (&self.security, &earlier.security) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if self.source_identity() != earlier.source_identity() || !same_keys || !plain(self) || !plain(earlier) {
+            return None;
+        }
+        let same = |a: &Slot, b: &Slot| match (a, b) {
+            (Slot::Set(g, x), Slot::Set(h, y)) => g == h && Arc::ptr_eq(x, y),
+            (Slot::Freed(g), Slot::Freed(h)) => g == h,
+            _ => false,
+        };
+        let mut changed: BTreeSet<u32> =
+            self.overlay.iter().filter(|(num, slot)| earlier.overlay.get(num).is_none_or(|e| !same(slot, e))).map(|(num, _)| *num).collect();
+        changed.extend(earlier.overlay.keys().filter(|num| !self.overlay.contains_key(num)));
+        Some(changed)
     }
 
     /// Whether the file was rebuilt from its object headers because its last update has no `/Prev`
@@ -203,7 +265,10 @@ impl Document {
         self.try_get_reference(r).unwrap_or_else(|_| Arc::new(Object::Null))
     }
 
-    pub(super) fn reference_matches(&self, r: ObjRef) -> bool {
+    /// Whether `r` resolves (see [`Self::get`]): its number's live slot, at the slot's generation
+    /// or, for a damaged file slot, at the one its object header carries. Allocation-free, for
+    /// readers that look objects up by number and check the generation themselves.
+    pub fn reference_matches(&self, r: ObjRef) -> bool {
         match self.overlay.get(&r.num) {
             Some(Slot::Set(generation, _)) => r.generation == *generation,
             Some(Slot::RepairedSet(generation, alias, _)) => r.generation == *generation || r.generation == *alias,
@@ -597,7 +662,7 @@ impl Document {
         if overlay_reads() == edits_read && !matches!(loaded, Err(CosError::Poisoned)) {
             // The editing cache is bounded like the scan reader's: re-parsing a file-backed view
             // is cheap, and returned objects outlive eviction.
-            self.cache.lock().map_err(|_| CosError::Poisoned)?.insert(num, loaded.clone(), loaded_bytes(&loaded, &self.data), reads);
+            self.cache.lock().map_err(|_| CosError::Poisoned)?.insert(num, loaded.clone(), loaded_bytes(&loaded, self.data.buf()), reads);
             self.evict_editor_cache_if_over_budget(num)?;
         }
         loaded
@@ -860,7 +925,7 @@ impl Document {
     /// alive for as long as this edit exists: give it a buffer of its own (just its bytes).
     fn adopt(&self, obj: Object) -> Object {
         match obj {
-            Object::Stream(mut s) if s.raw.borrows_other_than(&self.data) => {
+            Object::Stream(mut s) if s.raw.borrows_other_than(self.data.buf()) => {
                 s.raw = s.raw.detached();
                 Object::Stream(s)
             }

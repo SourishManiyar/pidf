@@ -2,9 +2,9 @@
 use super::check_refresh_panic;
 use super::{
     Arc, DocId, Document, Edit, EditCtx, EditError, Label, MAX_UNDO, ObjectKind, OnceLock, RenderPool, SaveOptions, Scope, Session,
-    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, display_config, guard, info_fields,
-    inspect, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions, signatures_of, sync_xfa_state,
-    undrawn_notices, uses_scripts, write_incremental, xfa, xfa_sync_datasets,
+    XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, carry_verdict_marks, check_permission, comment_list, display_bytes, display_bytes_shown, display_config,
+    guard, info_fields, inspect_with_cos, js, keys_after, note_warnings, render_threads, run_edit, scan_colours, scope_of, shown_under_redactions,
+    signatures_of, sync_xfa_state, undrawn_notices, uses_scripts, working_and_display, write_incremental, xfa, xfa_sync_datasets,
 };
 use crate::{EditNotice, MarkKind, print_preview_layers};
 
@@ -146,6 +146,7 @@ impl Session {
         let highlight = self.field_highlight;
         let xfa_time_scale = self.xfa_time_scale.unwrap_or(1);
         let doc = self.doc_mut(id)?;
+        refuse_while_saving(doc)?;
         // An edit must never read globals from a completed-but-unapplied button invocation.
         // Fork its realm before any edit-triggered calculation, even if the edit later fails.
         #[cfg(not(target_arch = "wasm32"))]
@@ -191,6 +192,8 @@ impl Session {
         cx.redaction_marks.clear();
         // `next` is a copy: if the edit fails or crashes, the document is unchanged.
         run_checked_edit(&mut next, &edit, &mut cx)?;
+        #[cfg(test)]
+        crate::maybe_break_page_tree(&mut next);
         // A field's enter or exit scripts that changed nothing leave no edit behind (no undo step,
         // nothing unsaved); what they showed or asked for still goes out. Only an event on its own:
         // a batch keeps the other edits it holds.
@@ -340,9 +343,9 @@ impl Session {
         let previous = std::mem::replace(&mut editor.cos, next);
         let keys = keys_after(&edit).unwrap_or_else(|| editor.keys.clone());
         let previous_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label, previous, previous_keys, scope));
+        editor.undo.push_back((label, previous, previous_keys, scope));
         if editor.undo.len() > MAX_UNDO {
-            editor.undo.remove(0);
+            editor.undo.pop_front();
         }
         editor.redo.clear();
         Self::adopt_keys(doc);
@@ -352,7 +355,7 @@ impl Session {
             discard_edit_callbacks(&cx);
             // Roll back: the edit produced something we cannot display.
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((_, prev, keys, _)) = ed.undo.pop()
+                && let Some((_, prev, keys, _)) = ed.undo.pop_back()
             {
                 ed.cos = prev;
                 ed.keys = keys;
@@ -392,8 +395,9 @@ impl Session {
     /// Undo the last edit of document `id`, keeping it for [`Session::redo`]. Returns its label.
     pub fn undo(&mut self, id: DocId) -> Result<Label, EditError> {
         let doc = self.doc_mut(id)?;
+        refuse_while_saving(doc)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToUndo)?;
-        let (label, prev, keys, scope) = editor.undo.pop().ok_or(EditError::NothingToUndo)?;
+        let (label, prev, keys, scope) = editor.undo.pop_back().ok_or(EditError::NothingToUndo)?;
         let current = std::mem::replace(&mut editor.cos, prev);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
         editor.redo.push((label.clone(), current, current_keys, scope));
@@ -405,7 +409,7 @@ impl Session {
             {
                 let prev = std::mem::replace(&mut ed.cos, current);
                 let keys = std::mem::replace(&mut ed.keys, current_keys);
-                ed.undo.push((label, prev, keys, scope));
+                ed.undo.push_back((label, prev, keys, scope));
             }
             Self::adopt_keys(doc);
             if !matches!(guard(|| Self::refresh(doc)), Ok(Ok(()))) {
@@ -429,16 +433,17 @@ impl Session {
     /// Redo the last edit of document `id` that [`Session::undo`] took back. Returns its label.
     pub fn redo(&mut self, id: DocId) -> Result<Label, EditError> {
         let doc = self.doc_mut(id)?;
+        refuse_while_saving(doc)?;
         let editor = doc.editor.as_mut().ok_or(EditError::NothingToRedo)?;
         let (label, next, keys, scope) = editor.redo.pop().ok_or(EditError::NothingToRedo)?;
         let current = std::mem::replace(&mut editor.cos, next);
         let current_keys = std::mem::replace(&mut editor.keys, keys);
-        editor.undo.push((label.clone(), current, current_keys, scope));
+        editor.undo.push_back((label.clone(), current, current_keys, scope));
         Self::adopt_keys(doc);
         let refreshed = guard(|| Self::refresh_scoped(doc, scope)).unwrap_or_else(|m| Err(EditError::Reopen(m)));
         if let Err(e) = refreshed {
             if let Some(ed) = doc.editor.as_mut()
-                && let Some((label, current, current_keys, scope)) = ed.undo.pop()
+                && let Some((label, current, current_keys, scope)) = ed.undo.pop_back()
             {
                 let next = std::mem::replace(&mut ed.cos, current);
                 let keys = std::mem::replace(&mut ed.keys, current_keys);
@@ -453,7 +458,7 @@ impl Session {
         doc.edit_notices.clear();
         Self::sync_dirty(doc);
         if let Some(editor) = doc.editor.as_ref()
-            && let Some((_, previous, _, _)) = editor.undo.last()
+            && let Some((_, previous, _, _)) = editor.undo.back()
         {
             sync_script_history(doc, previous, &editor.cos);
         }
@@ -493,21 +498,26 @@ impl Session {
             return Self::refresh_links(doc);
         }
         // Metadata edits keep the renderer, which holds the working file anyway.
-        if scope != Scope::Metadata {
-            Self::release_working(doc);
-        }
+        let kept = if scope != Scope::Metadata { Self::release_working(doc) } else { None };
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
+        // Comment, form-field (values and appearances) and metadata edits can't change `/Pages`:
+        // they write annotation, field and document-information objects, never the page tree.
+        // So the renderer isn't asked to parse the new file to count its pages, as it is after a
+        // content edit (`refresh_content`) and as a full re-inspection does after page edits
+        // (insert, delete, rotate, reorder: `Scope::Full`). What is left to check is cheap and
+        // still worth it: that the catalog and its `/Pages` read, from the document already open.
+        page_tree_resolves(&editor.cos)?;
         // Comment edits, and form edits (a script may change annotation properties), may change
         // annotation dictionaries, invalidating cached appearances.
         if matches!(scope, Scope::Comments | Scope::Form) {
             editor.appearances.clear();
         }
-        let bytes = if editor.cos.is_modified() {
-            Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
-        } else {
-            editor.cos.bytes().clone()
-        };
         if scope == Scope::Metadata {
+            let bytes = if editor.cos.is_modified() {
+                pidf_cos::Bytes::from(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
+            } else {
+                editor.cos.source_bytes()
+            };
             for (field, value) in info_fields(&mut doc.info, &editor.cos) {
                 *field = value;
             }
@@ -535,7 +545,7 @@ impl Session {
         match scope {
             Scope::Metadata => return Ok(()),
             Scope::Comments => {
-                doc.info.annotations = comment_list(&editor.cos);
+                doc.info.annotations = comment_list(&editor.cos).into();
                 // Link indexes are positions in /Annots, so comment insertion/deletion can move them.
                 doc.links = OnceLock::new();
             }
@@ -565,12 +575,17 @@ impl Session {
             // Handled above (content-only refresh); the arm keeps the match total.
             Scope::Content => return Self::refresh_content(doc, None),
         }
+        let crate::document::Refreshed { bytes, display, signatures, shown } = working_and_display(
+            editor,
+            !doc.signatures.is_empty(),
+            |cos, bytes| signatures_of(cos, bytes, &doc.trust, &doc.sig_cache),
+            &doc.captions,
+        )?;
         doc.info.file_size = bytes.len();
         doc.form = form;
-        let mut signatures = if doc.signatures.is_empty() { Vec::new() } else { signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache) };
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        doc.display = display;
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        doc.renderer = display_pool(&doc.display, &doc.config, shown, kept);
         doc.bytes = bytes;
         Ok(())
     }
@@ -617,14 +632,15 @@ impl Session {
     /// from undo/redo, re-reads both: always correct, rarely paid). The cached display
     /// appearances are kept: content edits leave every annotation dictionary alone.
     fn refresh_content(doc: &mut Document, edit: Option<&Edit>) -> Result<(), EditError> {
-        Self::release_working(doc);
+        let kept = Self::release_working(doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
-        let bytes = if editor.cos.is_modified() {
-            Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
-        } else {
-            editor.cos.bytes().clone()
-        };
+        let crate::document::Refreshed { bytes, display, signatures, shown } = working_and_display(
+            editor,
+            !doc.signatures.is_empty(),
+            |cos, bytes| signatures_of(cos, bytes, &doc.trust, &doc.sig_cache),
+            &doc.captions,
+        )?;
         // The edit must still leave a file the viewer can open; anything else rolls back above.
         pidf_render::check_pages(bytes.clone(), doc.password.as_deref(), doc.info.pages.len()).map_err(|e| EditError::Reopen(e.to_string()))?;
         let (touches_added, touches_marks) = Self::content_refresh_lists(edit);
@@ -632,10 +648,9 @@ impl Session {
             doc.marker_scan = OnceLock::new();
         }
         doc.info.file_size = bytes.len();
-        let mut signatures = if doc.signatures.is_empty() { Vec::new() } else { signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache) };
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        doc.display = display;
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        doc.renderer = display_pool(&doc.display, &doc.config, shown, kept);
         doc.bytes = bytes;
         doc.fonts_stale = true;
         Ok(())
@@ -649,8 +664,13 @@ impl Session {
     /// A failed edit rolls back and refreshes again, which replaces all three; where a refresh
     /// still fails, [`Self::show_released`] draws the original rather than nothing. Save writes
     /// from the editor, never from these.
-    pub(crate) fn release_working(doc: &mut Document) {
-        let Some(original) = doc.editor.as_ref().map(|e| e.cos.bytes().clone()) else { return };
+    ///
+    /// Returns the decoded images of the pool let go, for the refresh's new pool to keep those
+    /// the edit left valid (perf audit A1 step 1, [`display_pool`]). A refresh that fails drops
+    /// them: the rollback's pool starts from none.
+    pub(crate) fn release_working(doc: &mut Document) -> Option<pidf_render::KeptImages> {
+        let original = doc.editor.as_ref().map(|e| e.cos.source_bytes())?;
+        let kept = doc.renderer.kept_images();
         // Dropping the pool stops its workers; each lets go of the file when it exits.
         doc.renderer = RenderPool::new_inline(Arc::new(Vec::new()), doc.config.clone());
         doc.display = original.clone();
@@ -664,6 +684,7 @@ impl Session {
         }
         #[cfg(test)]
         check_refresh_panic();
+        kept
     }
 
     /// After a refresh failed: draw the display bytes it left (the original, once released),
@@ -690,15 +711,23 @@ impl Session {
         if let Some(editor) = doc.editor.as_mut() {
             editor.appearances.clear();
         }
-        Self::release_working(doc);
+        let kept = Self::release_working(doc);
         sync_xfa_state(doc);
         let Some(editor) = doc.editor.as_mut() else { return Ok(()) };
-        let bytes = if editor.cos.is_modified() {
-            Arc::new(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
-        } else {
-            editor.cos.bytes().clone()
+        // An unsigned document's working file and display copy are written as one file (see
+        // `working_and_display`). A signed one draws signature states read from the working file,
+        // so its display copy is written after it, below.
+        let together = if doc.signatures.is_empty() { crate::document::working_and_display_together(editor, &doc.captions) } else { None };
+        let bytes = match &together {
+            Some((bytes, ..)) => bytes.clone(),
+            None if editor.cos.is_modified() => {
+                pidf_cos::Bytes::from(write_incremental(&editor.cos, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?)
+            }
+            None => editor.cos.source_bytes(),
         };
-        let info = inspect(bytes.clone(), doc.password.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
+        // The structure is read through the editor's document, which these bytes were written
+        // from: the file isn't opened again.
+        let info = inspect_with_cos(bytes.clone(), Some(&editor.cos), doc.password.as_deref()).map_err(|e| EditError::Reopen(e.to_string()))?;
         // Keep the user's layer choices where the layers still exist.
         let mut info = info;
         for l in &mut info.layers {
@@ -727,12 +756,50 @@ impl Session {
             doc.links = OnceLock::new();
         }
         let mut signatures = signatures_of(&editor.cos, &bytes, &doc.trust, &doc.sig_cache);
-        doc.display = display_bytes(Some(editor), &bytes, &mut signatures, &doc.captions);
+        let (display, shown) = match together {
+            // The edit left no signature: nothing drawn depends on the working file.
+            Some((_, display, shown)) if signatures.is_empty() => (display, Some(shown)),
+            _ => display_bytes_shown(Some(editor), &bytes, &mut signatures, &doc.captions, || {}),
+        };
+        doc.display = display;
         doc.signatures = Arc::new(signatures);
-        doc.renderer = RenderPool::new(doc.display.clone(), render_threads(), display_config(&doc.config));
+        doc.renderer = display_pool(&doc.display, &doc.config, shown, kept);
         doc.bytes = bytes;
         Ok(())
     }
+}
+
+/// The render pool of an edit's display bytes `display`, written from `shown` (perf audit A1
+/// step 1): it keeps the decoded images of the pool before the edit (`kept`) that no object the
+/// edit changed was read for, so pages redraw without decoding those again
+/// (`RenderPool::with_basis`). Without `shown`, nothing is kept.
+fn display_pool(
+    display: &pidf_cos::Bytes,
+    config: &pidf_render::RenderConfig,
+    shown: Option<pidf_cos::Document>,
+    kept: Option<pidf_render::KeptImages>,
+) -> RenderPool {
+    match shown {
+        Some(basis) => RenderPool::with_basis(display.clone(), render_threads(), display_config(config), None, basis, kept),
+        None => RenderPool::new(display.clone(), render_threads(), display_config(config)),
+    }
+}
+
+/// A document being saved can't change until the save ends ([`Session::begin_save`]): the edit
+/// is refused with the reason, not dropped.
+pub(super) fn refuse_while_saving(doc: &Document) -> Result<(), EditError> {
+    if doc.saving { Err(EditError::ReadOnly(super::save::SAVING.into())) } else { Ok(()) }
+}
+
+/// The cheap check of an edit that can't change the page tree ([`Session::refresh_scoped`]): the
+/// catalog is a dictionary and its `/Pages` one too, read from `cos` without parsing anything.
+fn page_tree_resolves(cos: &pidf_cos::Document) -> Result<(), EditError> {
+    let catalog = cos.root().map(|r| cos.get(r));
+    let pages = catalog.as_deref().and_then(pidf_cos::Object::as_dict).and_then(|c| c.get(b"Pages")).map(|p| cos.resolve(p));
+    if pages.as_deref().and_then(pidf_cos::Object::as_dict).is_none() {
+        return Err(EditError::Reopen("the edit left the document without a readable page tree".into()));
+    }
+    Ok(())
 }
 
 /// Hand on what an edit's XFA scripts showed or asked for (`out`), and when one of them ran away,

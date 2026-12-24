@@ -43,6 +43,16 @@ std::thread_local! {
     // nesting limits: every form on it is nested in the ones before it.
     static FORMS_DRAWING: RefCell<Vec<hayro_syntax::object::ObjectIdentifier>> =
         const { RefCell::new(Vec::new()) };
+    // PiDF patch (107): how many fonts this thread loaded into an interpreter cache.
+    static FONT_LOADS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// PiDF patch (107): how many fonts this thread has loaded (parsed from their dictionaries
+/// into an [`InterpreterCache`]) since it started, for tests: a font a cache already holds
+/// isn't loaded again, so a pass over a document through one cache loads each font once.
+#[doc(hidden)]
+pub fn font_loads_on_this_thread() -> usize {
+    FONT_LOADS.with(core::cell::Cell::get)
 }
 
 /// PiDF patch: decoded content-stream bytes one page may hold at once: its contents, and
@@ -226,6 +236,89 @@ impl<'a> InterpreterCache<'a> {
     /// once however many images or colours use it.
     pub fn indexed_lookup_reads(&self) -> usize {
         self.object_cache.indexed_lookup_reads()
+    }
+
+    /// PiDF patch (108): a new interpreter cache whose decoded images are `images`, shared with
+    /// the other caches made from them; its fonts and other objects are its own.
+    pub fn with_decoded_images(images: &DecodedImages) -> Self {
+        Self {
+            decoded_cache: images.0.clone(),
+            ..Self::new()
+        }
+    }
+
+    /// PiDF patch (107): how many fonts this cache holds (fonts that failed to load
+    /// included). With [`Self::object_count`], what lets an owner that keeps the cache for a
+    /// whole document start a fresh one once it has grown too large: unlike decoded images,
+    /// fonts and objects have no budget of their own. 0 while the fonts are being used.
+    pub fn font_count(&self) -> usize {
+        self.font_cache
+            .try_borrow()
+            .map(|fonts| fonts.len())
+            .unwrap_or(0)
+    }
+
+    /// PiDF patch (107): how many objects (colour spaces, functions, patterns, profiles) this
+    /// cache holds. 0 when its lock is poisoned.
+    pub fn object_count(&self) -> usize {
+        self.object_cache.len()
+    }
+}
+
+/// PiDF patch (108): decoded images that the interpreter caches of several threads share
+/// ([`InterpreterCache::with_decoded_images`]): a render pool's workers drawing tiles of one
+/// page decode its images once, within one budget, instead of once per worker within a budget
+/// each. A thread that needs an image another one is decoding waits for it. The keys hold
+/// where an image's dictionary lies in memory: share these only among the caches of one parsed
+/// document, and drop them with it.
+///
+/// PiDF patch (112): or bind them to a parse's bytes ([`Self::for_data`]) and hand them on to the
+/// next parse of the document through [`Self::carry_over`], which keeps the images an edit left
+/// alone.
+#[derive(Clone)]
+pub struct DecodedImages(DecodedImageCache);
+
+impl Default for DecodedImages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecodedImages {
+    /// Create an empty set of decoded images.
+    pub fn new() -> Self {
+        Self(DecodedImageCache::new())
+    }
+
+    /// How many images were decoded into these (misses), for diagnostics and tests.
+    pub fn decodes(&self) -> usize {
+        self.0.decodes()
+    }
+
+    /// PiDF patch (111): how many bytes the decoded images held hold, for diagnostics (a render
+    /// pool reports what a document not on screen keeps).
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+
+    /// PiDF patch (112): these images, for the caches of a parse whose bytes are `data` (the
+    /// whole document the parse reads, as it lies in memory). An image stored in them as an
+    /// indirect object is then keyed by its object number and where it lies in them, and kept
+    /// with every indirect object its decode could read, so that [`Self::carry_over`] can keep
+    /// it for the next parse. Unbound, every image is this parse's only, as before.
+    pub fn for_data(&self, data: &[u8]) -> Self {
+        Self(self.0.for_data(data))
+    }
+
+    /// PiDF patch (112): these images, for the next parse of the document: bytes that are these
+    /// parse's bytes followed by an incremental update, where the objects numbered so that
+    /// `changed` holds are the ones the update (or anything else since) changed, added or
+    /// removed. Every image that depends on such an object goes, and so does every image of the
+    /// last parse only (unbound, inline, or reaching too much); the rest stay. Handles of the
+    /// last parse stop reading and filling these. The caller must know the update is all that
+    /// changed: on a full rewrite, a repair or new keys, start from [`Self::new`] instead.
+    pub fn carry_over(&self, changed: impl Fn(u32) -> bool) -> Self {
+        Self(self.0.carry_over(changed))
     }
 }
 
@@ -650,6 +743,8 @@ impl<'a> Context<'a> {
             font_cache
                 .entry(cache_key)
                 .or_insert_with(|| {
+                    // PiDF patch (107): counted for tests.
+                    FONT_LOADS.with(|loads| loads.set(loads.get().saturating_add(1)));
                     Font::new(
                         font_dict,
                         &self.settings.font_resolver,

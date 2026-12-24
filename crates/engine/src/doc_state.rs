@@ -59,7 +59,8 @@ pub struct RecoverySnapshot {
     pub doc: DocId,
     pub name: String,
     pub path: Option<String>,
-    pub bytes: Arc<Vec<u8>>,
+    /// The working file (it may share a buffer with what is displayed: read it as a slice).
+    pub bytes: pidf_cos::Bytes,
     /// The snapshot is encrypted (recovering it asks for the password again).
     pub encrypted: bool,
 }

@@ -259,23 +259,38 @@ fn direct_and_inline_properties_and_unmarked_content_keep_existing_behavior() {
     assert_paint(pdf(&objects(&page, "", &OFF_PAINT.replace("/O BDC", "<< /Type /OCG /Name (Inline) >> BDC"))), 0, vec![], true);
 }
 
+/// `bytes` saved in full by PiDF's writer (objects renumbered, the file rewritten).
+fn rewritten(bytes: &[u8]) -> Vec<u8> {
+    let doc = pidf_cos::Document::open(Arc::new(bytes.to_vec())).unwrap();
+    pidf_cos::write_full(&doc, &pidf_cos::SaveOptions { object_streams: false, ..Default::default() }).unwrap()
+}
+
+/// The dictionary of the form XObject `/Fm` the page draws.
+fn form_dict(bytes: &[u8]) -> pidf_cos::Dict {
+    let doc = pidf_cos::Document::open(Arc::new(bytes.to_vec())).unwrap();
+    let catalog = doc.get(doc.root().unwrap());
+    let pages = doc.resolve(catalog.as_dict().unwrap().get(b"Pages").unwrap());
+    let page = doc.resolve(&pages.as_dict().unwrap().get(b"Kids").unwrap().as_array().unwrap()[0]);
+    let resources = doc.resolve(page.as_dict().unwrap().get(b"Resources").unwrap());
+    let xobjects = doc.resolve(resources.as_dict().unwrap().get(b"XObject").unwrap());
+    match &*doc.resolve(xobjects.as_dict().unwrap().get(b"Fm").unwrap()) {
+        pidf_cos::Object::Stream(s) => s.dict.clone(),
+        other => panic!("not a form: {other:?}"),
+    }
+}
+
 #[test]
 fn save_reopen_preserves_missing_resources_and_effective_named_properties() {
     let page = format!("/Resources {}", resources("/Properties << /P << /ActualText (PAGE) >> /O 8 0 R >>"));
     for own in ["", "/Resources << /Properties << /P << /ActualText (PAGE) >> /O 8 0 R >> >>"] {
         let bytes = pdf(&objects(&page, own, GLYPHS));
-        let mut document = lopdf::Document::load_mem(&bytes).unwrap();
-        let before = document.get_object((6, 0)).unwrap().as_stream().unwrap().dict.clone();
-        let mut saved = Vec::new();
-        document.save_to(&mut saved).unwrap();
-        let reopened = lopdf::Document::load_mem(&saved).unwrap();
-        assert_eq!(reopened.get_object((6, 0)).unwrap().as_stream().unwrap().dict, before);
+        let saved = rewritten(&bytes);
+        // The form keeps its dictionary as it was: its own /Resources, or none.
+        assert_eq!(form_dict(&saved).get(b"Resources").is_some(), !own.is_empty());
+        assert_eq!(form_dict(&saved).get(b"BBox"), form_dict(&bytes).get(b"BBox"));
         assert_text(saved, 0, "PAGE");
         let painted = objects(&page, own, OFF_PAINT);
-        let mut document = lopdf::Document::load_mem(&pdf(&painted)).unwrap();
-        let mut saved = Vec::new();
-        document.save_to(&mut saved).unwrap();
-        assert_paint(saved, 0, vec![], false);
+        assert_paint(rewritten(&pdf(&painted)), 0, vec![], false);
     }
 }
 

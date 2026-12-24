@@ -1,6 +1,6 @@
 use super::device::WORD_GAP;
 use super::layout::is_rtl;
-use super::{HashMap, TextGlyph};
+use super::{HashMap, RawGlyph};
 
 /// Glyphs `start..end` of the glyph list [`arrange`] lays out, drawn one after another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +44,7 @@ struct SegExtra {
 }
 
 /// The right edge of `g`'s ink, for [`Seg::ink`]: negative infinity for a blank glyph.
-pub(super) fn ink_of(g: &TextGlyph) -> f32 {
+pub(super) fn ink_of(g: &RawGlyph) -> f32 {
     if g.text.trim().is_empty() { f32::NEG_INFINITY } else { g.rect[2] }
 }
 
@@ -250,7 +250,7 @@ const MARK_ADVANCE_TOLERANCE: f32 = 0.05;
 /// the base's advance moved by a mark-positioning offset. A mark whose font gives it an advance of its own does move
 /// the pen, and the glyph drawn after it starts right at its box's right edge: the cluster then ends there, or every
 /// letter after such a mark would start a word.
-pub(super) fn measure_cluster_gaps(glyphs: &[&TextGlyph], sc: &mut Scratch) {
+pub(super) fn measure_cluster_gaps(glyphs: &[&RawGlyph], sc: &mut Scratch) {
     sc.cluster_gap.clear();
     let mut right = f32::NEG_INFINITY;
     for (w, &c) in sc.placed.iter().enumerate() {
@@ -278,7 +278,7 @@ fn anchor_of(anchor: &[usize], i: usize) -> usize {
 }
 
 /// Orders glyphs by the x of their cluster's first glyph, keeping each cluster together and in content order.
-fn by_cluster(glyphs: &[&TextGlyph], anchor: &[usize], a: usize, b: usize) -> std::cmp::Ordering {
+fn by_cluster(glyphs: &[&RawGlyph], anchor: &[usize], a: usize, b: usize) -> std::cmp::Ordering {
     let (ka, kb) = (anchor_of(anchor, a), anchor_of(anchor, b));
     let x = |i: usize| glyphs.get(i).map_or(0.0, |g| g.rect[0]);
     x(ka).total_cmp(&x(kb)).then(ka.cmp(&kb)).then(a.cmp(&b))
@@ -314,7 +314,7 @@ fn union_find(parent: &mut [usize], mut r: usize) -> usize {
 
 /// A 64-bit fingerprint of a run's glyph texts. Each text is hashed with its length, so ["ab", "c"] and
 /// ["a", "bc"] differ. Equal fingerprints are only candidates: `redraws` decides.
-pub(super) fn fingerprint(glyphs: &[&TextGlyph], run: Run) -> u64 {
+pub(super) fn fingerprint(glyphs: &[&RawGlyph], run: Run) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for g in run.range().filter_map(|i| glyphs.get(i)) {
         for b in (g.text.len() as u64).to_le_bytes().into_iter().chain(g.text.bytes()) {
@@ -326,7 +326,7 @@ pub(super) fn fingerprint(glyphs: &[&TextGlyph], run: Run) -> u64 {
 
 /// Whether run `b` redraws run `a` glyph for glyph: the same text, each glyph within a fifth of its
 /// height of the same glyph in `a`.
-pub(super) fn redraws(glyphs: &[&TextGlyph], a: Run, b: Run) -> bool {
+pub(super) fn redraws(glyphs: &[&RawGlyph], a: Run, b: Run) -> bool {
     a.len() == b.len()
         && a.range().zip(b.range()).all(|(i, j)| match (glyphs.get(i), glyphs.get(j)) {
             (Some(p), Some(g)) => {
@@ -343,7 +343,7 @@ fn within_position_tolerance(a: f32, b: f32, tolerance: f32) -> bool {
 
 /// Whether `next` restarts `start` after the run has advanced by a glyph height. The fixed prefix
 /// bounds this check and requires more than a single backward adjustment to split a run.
-pub(super) fn restarts_run(glyphs: &[&TextGlyph], start: usize, next: usize, progress: f32) -> bool {
+pub(super) fn restarts_run(glyphs: &[&RawGlyph], start: usize, next: usize, progress: f32) -> bool {
     let (Some(first), Some(candidate)) = (glyphs.get(start), glyphs.get(next)) else { return false };
     let tol = REDRAW_POSITION_TOLERANCE * (candidate.rect[3] - candidate.rect[1]).max(0.1);
     if first.text != candidate.text
@@ -375,7 +375,7 @@ pub(super) fn restarts_run(glyphs: &[&TextGlyph], start: usize, next: usize, pro
 /// their glyph-by-glyph order, so the common case is one sort. A run of zero-width glyphs (a combining mark) has no
 /// extent of its own, so it goes next to the glyph it starts at. A space whose advance the next glyph takes back stays
 /// before that glyph ([`keep_taken_back_blanks`]).
-pub(super) fn place_glyphs(glyphs: &[&TextGlyph], height: &dyn Fn(usize) -> f32, s: &Seg, sc: &mut Scratch) {
+pub(super) fn place_glyphs(glyphs: &[&RawGlyph], height: &dyn Fn(usize) -> f32, s: &Seg, sc: &mut Scratch) {
     let x0 = |i: usize| glyphs[i].rect[0];
     let zero_width = |i: usize| glyphs[i].rect[2] - glyphs[i].rect[0] <= 0.05 * height(i);
     sc.text.clear();
@@ -441,15 +441,15 @@ const TAKEN_BACK_SCAN: usize = 8;
 /// drawn beside it, as text set letter by letter leftwards is, and x order already reads it right. A blank that a
 /// glyph placed before them also reaches over sits inside a cluster (a letter and the marks drawn on it), where its
 /// place is no clearer, so it stays where x order put it.
-fn keep_taken_back_blanks(glyphs: &[&TextGlyph], placed: &mut [usize]) {
+fn keep_taken_back_blanks(glyphs: &[&RawGlyph], placed: &mut [usize]) {
     let glyph = |placed: &[usize], p: usize| placed.get(p).and_then(|&i| glyphs.get(i)).copied();
-    let blank = |g: &TextGlyph| !g.text.is_empty() && g.text.chars().all(char::is_whitespace);
-    let mark = |g: &TextGlyph| !g.text.is_empty() && g.text.chars().all(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::NSM);
+    let blank = |g: &RawGlyph| !g.text.is_empty() && g.text.chars().all(char::is_whitespace);
+    let mark = |g: &RawGlyph| !g.text.is_empty() && g.text.chars().all(|c| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::NSM);
     // The direction a glyph gives the text around it: Some(false) for left-to-right letters, Some(true) for
     // right-to-left letters and for numbers, which read as right-to-left beside neutrals (UAX #9 N1, as in
     // `reverse_rtl`), None for a glyph without one. Nonspacing marks give none, alphabetic ones (U+0345) included: a
     // mark has the direction of the letter it sits on.
-    let strong = |g: &TextGlyph| {
+    let strong = |g: &RawGlyph| {
         let spacing = || g.text.chars().filter(|&c| unicode_bidi::bidi_class(c) != unicode_bidi::BidiClass::NSM);
         if spacing().any(|c| c.is_alphabetic() && !is_rtl(c)) {
             Some(false)
@@ -538,7 +538,7 @@ fn keep_taken_back_blanks(glyphs: &[&TextGlyph], placed: &mut [usize]) {
 /// The sweep tests each glyph against the glyphs after it that start before its right edge. Its work is bounded by the
 /// budget, so a page costs O(glyphs) pair tests plus the sorts. A dense segment is joined with one pass over its runs,
 /// which keeps each run whole. It may keep runs whole that do not overprint, but never interleaves overprinted glyphs.
-pub(super) fn collide(glyphs: &[&TextGlyph], height: &dyn Fn(usize) -> f32, h: f32, sc: &mut Scratch) -> bool {
+pub(super) fn collide(glyphs: &[&RawGlyph], height: &dyn Fn(usize) -> f32, h: f32, sc: &mut Scratch) -> bool {
     let x0 = |i: usize| glyphs[i].rect[0];
     let runs = sc.text.len();
     sc.owner.clear();
@@ -693,7 +693,7 @@ fn bidi_class(text: &str) -> Bidi {
 /// Letters are counted one by one, so a ligature glyph ("ffi") counts each of its letters. Punctuation of a
 /// right-to-left script (a maqaf, an Arabic comma) is not a letter and counts toward neither direction, nor do
 /// nonspacing marks: a mark has the direction of the letter it sits on.
-fn is_rtl_line(glyphs: &[&TextGlyph], line: impl Iterator<Item = usize>) -> bool {
+fn is_rtl_line(glyphs: &[&RawGlyph], line: impl Iterator<Item = usize>) -> bool {
     let (mut rtl, mut ltr) = (0usize, 0usize);
     for g in line.filter_map(|i| glyphs.get(i)) {
         for c in g.text.chars().filter(|&c| unicode_bidi::bidi_class(c) != unicode_bidi::BidiClass::NSM) {
@@ -716,7 +716,7 @@ fn is_nonspacing_mark(text: &str) -> bool {
 /// UAX #9 W1: a nonspacing mark takes the class of the letter it rides on ([`Scratch::anchor`]), which placement keeps
 /// right in front of it. A mark that rides on nothing (one after a word gap, or a right-to-left mark, which placement
 /// puts by its own position) keeps its own class.
-fn resolve_marks(glyphs: &[&TextGlyph], anchor: &[usize], items: &mut [(Option<usize>, Bidi)]) {
+fn resolve_marks(glyphs: &[&RawGlyph], anchor: &[usize], items: &mut [(Option<usize>, Bidi)]) {
     let nsm = |i: usize| glyphs.get(i).is_some_and(|g| is_nonspacing_mark(&g.text));
     for k in 1..items.len() {
         let (prev, base) = match items.get(k - 1) {
@@ -738,7 +738,7 @@ fn resolve_marks(glyphs: &[&TextGlyph], anchor: &[usize], items: &mut [(Option<u
 /// word gaps along: `spaces[w]` is a gap left of `idx[w]` (#1062). The paragraph is right-to-left when it has
 /// more right-to-left than left-to-right letters ([`is_rtl_line`]); numbers keep their left-to-right order, and neutrals
 /// (punctuation, gaps) take the direction of their neighbours, or the paragraph's between opposite ones.
-pub(super) fn reverse_rtl(glyphs: &[&TextGlyph], anchor: &[usize], idx: &mut [usize], spaces: &mut [bool]) {
+pub(super) fn reverse_rtl(glyphs: &[&RawGlyph], anchor: &[usize], idx: &mut [usize], spaces: &mut [bool]) {
     // Glyphs and word gaps (None) in visual order.
     let mut items: Vec<(Option<usize>, Bidi)> = Vec::with_capacity(idx.len() * 2);
     for (w, &i) in idx.iter().enumerate() {

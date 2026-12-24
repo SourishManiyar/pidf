@@ -30,8 +30,8 @@ add a language: [localization.md](localization.md). Summary in [ROADMAP.md](../R
 - **Not counted:** error details from the engine and the operating system, which are shown in
   English inside a translated frame; there is no translated user documentation or help yet (Acrobat
   ships localized help).
-- **Script support** comes from [localization.md](localization.md), the vendored winit IME patches
-  (`vendor/README.md`) and user reports.
+- **Script support** comes from [localization.md](localization.md), the winit fork's IME patches
+  (its `PATCHES.md`) and user reports.
 - **Native review**: "community" means a native speaker contributed or corrected the catalog in a
   pull request or issue; "no" means no record of review. No catalog has had a formal review.
 - **Acrobat** ships 24 interface localizations on macOS (`.lproj`: cs, da, de, en, es, fi, fr, hu,
@@ -52,7 +52,7 @@ add a language: [localization.md](localization.md). Summary in [ROADMAP.md](../R
 | Indonesian | `id` | 2,825 (97.5%) | dialogs and tooltips; no help | Latin | no | partial | no | 3–5 |
 | Japanese | `ja` | 2,597 (89.6%) | dialogs and tooltips; no help | BIZ UDPGothic from craft-fonts; IME patched on macOS, Windows, X11, Wayland; vertical text renders but can't be edited | no | partial | yes | 4–8 |
 | German | `de` | 2,600 (89.7%) | dialogs and tooltips; no help | Latin | community, in progress (#828: terminology, clipping) | partial | yes | 2–4 |
-| Korean | `ko` | 2,825 (97.5%) | dialogs and tooltips; no help | Hangul IME patched (Microsoft and Apple Korean, `vendor/README.md` winit 3, 6, 9, 10); no Hangul UI face in craft-fonts | no | partial | yes | 6–10 |
+| Korean | `ko` | 2,825 (97.5%) | dialogs and tooltips; no help | Hangul IME patched (Microsoft and Apple Korean, winit fork W3, W6, W9, W10); no Hangul UI face in craft-fonts | no | partial | yes | 6–10 |
 | Vietnamese | `vi` | 2,851 (98.4%) | dialogs and tooltips; no help | Latin with stacked diacritics; bundled Inter covers them (fonts test) | community | partial | no | 2–4 |
 
 **Localization dimension ≈ 68%** (scored 2026-10-13, before the counts above): the mean over the

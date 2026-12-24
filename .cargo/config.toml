@@ -3,8 +3,12 @@ xtask = "run -p xtask --"
 
 # WebAssembly SIMD (every current browser has it; there's no runtime detection on wasm). The OCR
 # engine's kernels (rten-simd) and other vectorised code only use it when compiled in.
+#
+# `strip=debuginfo` overrides the release profile's `strip = "symbols"` (rustflags come last): on
+# wasm32 that would also drop the `target_features` section, which tells wasm-opt (run by Trunk)
+# that the SIMD code is allowed.
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-feature=+simd128"]
+rustflags = ["-C", "target-feature=+simd128", "-C", "strip=debuginfo"]
 
 [env]
 # The optional craft-fonts build input (crates/fonts/build.rs): the Japanese, Simplified Chinese,

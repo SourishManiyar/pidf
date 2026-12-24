@@ -463,7 +463,7 @@ impl Automation {
                 match pidf_engine::link_preview::link_preview(&doc.info, page, index) {
                     Some(preview) => preview,
                     None => {
-                        let exists = doc.info.links.iter().any(|l| l.page == page && l.index == index);
+                        let exists = doc.info.links.on_page(page).any(|l| l.index == index);
                         return Err(ToolError::InvalidArgs(if exists {
                             format!(
                                 "link {number} on page {} does not go to a page of this document; only links that link_list gives a to_page have a preview",

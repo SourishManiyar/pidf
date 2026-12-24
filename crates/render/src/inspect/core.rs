@@ -1,38 +1,21 @@
+#[cfg(test)]
+use super::Arc;
 use super::annotations::{FieldWalk, MAX_LINK_ATTACHMENT_TEXT_BYTES};
-use super::model::{Attachment, AttachmentSource, PageInfo, Portfolio, PortfolioView, Xfa};
+use super::model::{Attachment, AttachmentSource, FontInfo, PageInfo, Portfolio, PortfolioView, Xfa};
 use super::navigation::text_string;
 use super::{
-    Arc, AssertUnwindSafe, DecryptionError, Dictionary, DocInfo, Document, HashMap, HashSet, LazyStructure, LoadOptions, LoadPdfError, Object,
-    ObjectId, OnceCell, OpenError, Pdf, Structure, catch_unwind,
+    AssertUnwindSafe, DecryptionError, Dictionary, DocInfo, HashMap, HashSet, LazyStructure, LoadPdfError, Object, ObjectId, OnceCell, OpenError,
+    Pdf, Structure, as_bool, as_reference, catch_unwind,
 };
-
-/// lopdf decodes object and cross-reference streams while it loads, with no limit unless one is
-/// set: a few hundred bytes of nested FlateDecode then inflate to gigabytes. Real object and
-/// xref streams are far below this.
-const LOAD_STREAM_LIMIT: usize = 256 << 20;
-
-pub(super) fn load_options(password: Option<&str>) -> LoadOptions {
-    LoadOptions { password: password.map(str::to_owned), max_decompressed_size: Some(LOAD_STREAM_LIMIT), ..LoadOptions::default() }
-}
+use crate::ParsedPdf;
+use pidf_cos::Bytes;
 
 /// Check that `bytes` still open as the same document: the parser reads them and the page
 /// count matches. Content-only edits skip the full [`inspect`] (seconds on very large files)
 /// but must still catch an edit that produced something the viewer cannot display, so the
 /// caller can roll it back. Never panics: parser crashes are caught and reported.
-pub fn check_pages(bytes: Arc<Vec<u8>>, password: Option<&str>, expected: usize) -> Result<(), OpenError> {
-    let pdf = catch_unwind(AssertUnwindSafe(|| Pdf::new_with_password(bytes, password.unwrap_or(""))))
-        .map_err(|p| OpenError::Invalid(format!("the parser crashed: {}", crate::raster::panic_message(&p))))?
-        .map_err(|e| match e {
-            LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
-                if password.is_some() {
-                    OpenError::WrongPassword
-                } else {
-                    OpenError::NeedsPassword
-                }
-            }
-            LoadPdfError::Decryption(other) => OpenError::Unsupported(format!("encryption not supported: {other:?}")),
-            LoadPdfError::Invalid => OpenError::Invalid("no readable page tree or cross-reference data was found".into()),
-        })?;
+pub fn check_pages(bytes: impl Into<Bytes>, password: Option<&str>, expected: usize) -> Result<(), OpenError> {
+    let pdf = renderer_parse(&bytes.into(), password)?;
     let pages = catch_unwind(AssertUnwindSafe(|| pdf.pages().len()))
         .map_err(|p| OpenError::Invalid(format!("the page tree could not be read: {}", crate::raster::panic_message(&p))))?;
     if pages != expected {
@@ -41,10 +24,10 @@ pub fn check_pages(bytes: Arc<Vec<u8>>, password: Option<&str>, expected: usize)
     Ok(())
 }
 
-/// Inspect a document. Fails only if the renderer itself cannot open the file (or needs a
-/// password). Never panics: parser crashes are caught and reported.
-pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, OpenError> {
-    let pdf = catch_unwind(AssertUnwindSafe(|| Pdf::new_with_password(bytes.clone(), password.unwrap_or(""))))
+/// The renderer's parse of `bytes`, or why it can't open them. Never panics: a parser crash is
+/// reported.
+pub(super) fn renderer_parse(bytes: &Bytes, password: Option<&str>) -> Result<Pdf, OpenError> {
+    catch_unwind(AssertUnwindSafe(|| crate::raster::parse_pdf(bytes, password)))
         .map_err(|p| OpenError::Invalid(format!("the parser crashed: {}", crate::raster::panic_message(&p))))?
         .map_err(|e| match e {
             LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
@@ -56,8 +39,15 @@ pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, O
             }
             LoadPdfError::Decryption(other) => OpenError::Unsupported(format!("encryption not supported: {other:?}")),
             LoadPdfError::Invalid => OpenError::Invalid("no readable page tree or cross-reference data was found".into()),
-        })?;
-    let mut info = DocInfo { file_size: bytes.len(), pdf_version: version_label(&format!("{:?}", pdf.version())), ..Default::default() };
+        })
+}
+
+/// What the renderer reads of a document of `file_size` bytes: its version and its pages, each
+/// numbered from 1, and whether they were found by rebuilding the cross-reference data because
+/// the file's last update has no `/Prev` (`pidf-cos` rebuilds it under the same conditions and
+/// logs it).
+pub(super) fn renderer_pages(pdf: &Pdf, file_size: usize) -> Result<(DocInfo, bool), OpenError> {
+    let info = DocInfo { file_size, pdf_version: version_label(&format!("{:?}", pdf.version())), ..Default::default() };
     let pages = catch_unwind(AssertUnwindSafe(|| {
         let mut out = Vec::new();
         for (i, page) in pdf.pages().iter().enumerate() {
@@ -77,39 +67,74 @@ pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, O
         out
     }));
     match pages {
-        Ok(p) => info.pages = p,
-        Err(p) => return Err(OpenError::Invalid(format!("the page tree could not be read: {}", crate::raster::panic_message(&p)))),
+        Ok(pages) => Ok((DocInfo { pages, ..info }, pdf.rebuilt_unlinked_update())),
+        Err(p) => Err(OpenError::Invalid(format!("the page tree could not be read: {}", crate::raster::panic_message(&p)))),
     }
-    // Never silent: the pages of a file whose last update has no `/Prev` were found by rebuilding
-    // its cross-reference data (`pidf-cos` rebuilds it under the same conditions and logs it).
-    let unlinked = pdf.rebuilt_unlinked_update();
-    let options = load_options(password);
+}
+
+/// Inspect a document. Fails only if the renderer itself cannot open the file (or needs a
+/// password). Never panics: parser crashes are caught and reported.
+pub fn inspect(bytes: impl Into<Bytes>, password: Option<&str>) -> Result<DocInfo, OpenError> {
+    inspect_with_cos(bytes, None, password)
+}
+
+/// [`inspect`], reading the structure through `cos`, these bytes already open as a
+/// [`pidf_cos::Document`] (the editor's), instead of opening them again: nothing is parsed twice,
+/// and the objects inspection reads are the editor's own, shared. Inspection still decodes no
+/// more than its own limit from any object stream ([`crate::structure::INSPECT_STREAM_LIMIT`]).
+pub fn inspect_with_cos(bytes: impl Into<Bytes>, cos: Option<&pidf_cos::Document>, password: Option<&str>) -> Result<DocInfo, OpenError> {
+    let bytes = bytes.into();
+    let pdf = renderer_parse(&bytes, password)?;
+    let (mut info, unlinked) = renderer_pages(&pdf, bytes.len())?;
     // Geometry no longer needs the renderer parser. Do not overlap its allocations with
-    // structural inspection, including the compatibility fallback for damaged files.
+    // structural inspection.
     drop(pdf);
-    inspect_structure(&mut info, |tmp| {
-        // The lazy reader first; lopdf's repair/tolerance path when it can't expose the same
-        // page tree or an object a panel needs. No partial result is published.
-        let lazy = catch_unwind(AssertUnwindSafe(|| {
-            let doc = LazyStructure::new(bytes.clone(), password).ok()?;
-            let mut t = DocInfo { pages: tmp.pages.clone(), ..Default::default() };
-            let inspector = Inspector::new(&doc);
-            if inspector.page_index.len() != t.pages.len() {
-                return None;
-            }
-            inspector.fill(&mut t);
-            (!doc.failed()).then_some(t)
-        }))
-        .ok()
-        .flatten();
-        if let Some(t) = lazy {
-            *tmp = t;
-            return Ok(());
+    inspect_structure(&mut info, |tmp| read_structure(tmp, cos, &bytes, password));
+    finish(info, unlinked)
+}
+
+/// [`inspect_with_cos`] for a document about to be shown: also the renderer's parse of `bytes`,
+/// to hand to the render pool that shows them ([`crate::RenderPool::with_parsed`]), so they are
+/// parsed once for inspection and display together.
+///
+/// The parse is not held while the structure is read, unless it is sure to be handed on. With
+/// `cos` (the editor's document) the structure is read first, then the renderer parses; a page
+/// tree that disagrees with the renderer's is read again against its pages. Without `cos` there
+/// is no editor, so nothing is drawn into a display copy and these very bytes are shown: the
+/// parse comes first, as in [`inspect`], and is kept.
+pub fn inspect_for_rendering(
+    bytes: impl Into<Bytes>,
+    cos: Option<&pidf_cos::Document>,
+    password: Option<&str>,
+) -> Result<(DocInfo, ParsedPdf), OpenError> {
+    let bytes = bytes.into();
+    let mut structure = DocInfo::default();
+    if cos.is_some() {
+        // With no pages yet, the structure labels one placeholder for each page it reads.
+        inspect_structure(&mut structure, |tmp| read_structure(tmp, cos, &bytes, password));
+    }
+    let pdf = renderer_parse(&bytes, password)?;
+    let (mut info, unlinked) = renderer_pages(&pdf, bytes.len())?;
+    if cos.is_some() && structure.pages.len() == info.pages.len() {
+        for (page, read) in info.pages.iter_mut().zip(&mut structure.pages) {
+            page.label = std::mem::take(&mut read.label);
         }
-        let doc = Document::load_mem_with_options(&bytes, options).map_err(|e| e.to_string())?;
-        Inspector::new(&doc).fill(tmp);
-        Ok(())
-    });
+        structure.pages = std::mem::take(&mut info.pages);
+        structure.file_size = info.file_size;
+        structure.pdf_version = std::mem::take(&mut info.pdf_version);
+        info = structure;
+    } else {
+        // Without `cos`, or when the two page trees disagree (a damaged file): read against the
+        // renderer's pages, as `inspect` does.
+        inspect_structure(&mut info, |tmp| read_structure(tmp, cos, &bytes, password));
+    }
+    let info = finish(info, unlinked)?;
+    Ok((info, ParsedPdf::new(pdf, bytes, password)))
+}
+
+/// `info` as inspection returns it: an error when the renderer found no pages, and the note on a
+/// file whose pages were found by rebuilding its cross-reference data.
+pub(super) fn finish(mut info: DocInfo, unlinked: bool) -> Result<DocInfo, OpenError> {
     if info.pages.is_empty() {
         return Err(OpenError::Invalid("the document has no pages".into()));
     }
@@ -119,29 +144,75 @@ pub fn inspect(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<DocInfo, O
     Ok(info)
 }
 
+/// Fill `info` from the document's structure: through `cos` when the document is open, else
+/// opening `bytes`. When `info` has no pages yet, it gets one placeholder for each page of the
+/// page tree, to label. Whatever can be read is read, as the eager reader it replaces did: an
+/// unreadable catalog leaves the document information, and a page tree that disagrees with the
+/// renderer's still gives bookmarks, fields and attachments. What can't be read is a warning.
+pub(super) fn read_structure(info: &mut DocInfo, cos: Option<&pidf_cos::Document>, bytes: &Bytes, password: Option<&str>) -> Result<(), String> {
+    let doc = match cos {
+        Some(cos) => LazyStructure::from_document(cos),
+        None => LazyStructure::new(bytes.clone(), password)?,
+    };
+    let inspector = Inspector::new(&doc);
+    if info.pages.is_empty() {
+        info.pages =
+            (1..=inspector.page_ids.len()).map(|n| PageInfo { width: 0.0, height: 0.0, label: n.to_string(), crop: [0.0; 4], rotation: 0 }).collect();
+    }
+    inspector.fill(info);
+    if let Some(why) = doc.unreadable_root() {
+        info.warnings.push(format!("Some document structure (bookmarks, comments, fields) could not be read: {why}."));
+    }
+    if doc.failed() {
+        let unreadable = doc.unreadable_objects();
+        let first = unreadable.first().map_or_else(|| "an object could not be read".to_owned(), Clone::clone);
+        let more = match unreadable.len() {
+            0 | 1 => String::new(),
+            n => format!(" (and {} more)", n - 1),
+        };
+        info.warnings.push(format!("Some document structure is missing from the panels: {first}{more}."));
+    }
+    Ok(())
+}
+
+/// The fonts of `doc`, an open document (the editor's, with its edits), as [`inspect`] lists
+/// them, without parsing the file again or reading the rest of the structure. Never panics.
+pub fn inspect_fonts(doc: &pidf_cos::Document) -> Result<Vec<FontInfo>, OpenError> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let structure = LazyStructure::from_document(doc);
+        let mut fonts = Vec::new();
+        Inspector::without_destinations(&structure).fonts(&mut fonts);
+        fonts
+    }))
+    .map_err(|p| OpenError::Invalid(format!("font inspection crashed: {}", crate::raster::panic_message(&p))))
+}
+
 /// The warning for a file whose pages were found by rebuilding its cross-reference data because its
 /// last update has no `/Prev` (ISO 32000-2 §7.5.6, §7.5.8.2).
 const UNLINKED_UPDATE: &str =
     "This file's last update has no link (/Prev) to its earlier revisions; its pages were found by rebuilding the cross-reference data.";
 
-// Commit auxiliary metadata only after inspection succeeds; renderer geometry is the fallback.
+/// Read the structure into `info` with `fill`, committed only if all of it succeeds: on an error
+/// or a crash `info` keeps the renderer's pages, numbered from 1, and says why the rest is
+/// missing. `fill` gets `info`'s pages (moved, not copied) and may label them, nothing else.
 pub(super) fn inspect_structure(info: &mut DocInfo, fill: impl FnOnce(&mut DocInfo) -> Result<(), String>) {
-    let structure = catch_unwind(AssertUnwindSafe(|| {
-        let mut tmp = DocInfo { pages: info.pages.clone(), ..Default::default() };
-        fill(&mut tmp)?;
-        Ok::<_, String>(tmp)
-    }));
-    match structure {
-        Ok(Ok(mut filled)) => {
-            filled.file_size = info.file_size;
-            filled.pdf_version = std::mem::take(&mut info.pdf_version);
-            *info = filled;
+    let mut tmp = DocInfo { pages: std::mem::take(&mut info.pages), ..Default::default() };
+    let structure = catch_unwind(AssertUnwindSafe(|| fill(&mut tmp)));
+    let failed = match structure {
+        Ok(Ok(())) => {
+            tmp.file_size = info.file_size;
+            tmp.pdf_version = std::mem::take(&mut info.pdf_version);
+            *info = tmp;
+            return;
         }
-        Ok(Err(e)) => info.warnings.push(format!("Some document structure (bookmarks, comments, fields) could not be read: {e}")),
-        Err(p) => {
-            info.warnings.push(format!("Document structure inspection crashed and was skipped: {}", crate::raster::panic_message(&p)));
-        }
+        Ok(Err(e)) => format!("Some document structure (bookmarks, comments, fields) could not be read: {e}"),
+        Err(p) => format!("Document structure inspection crashed and was skipped: {}", crate::raster::panic_message(&p)),
+    };
+    info.pages = std::mem::take(&mut tmp.pages);
+    for (i, page) in info.pages.iter_mut().enumerate() {
+        page.label = (i + 1).to_string();
     }
+    info.warnings.push(failed);
 }
 
 pub(super) struct Inspector<'a> {
@@ -170,10 +241,12 @@ pub(super) struct Inspector<'a> {
 pub(super) const MAX_FIELD_TEXT_BYTES: usize = 64 << 20;
 
 impl<'a> Inspector<'a> {
-    pub(super) fn new(doc: &'a dyn Structure) -> Self {
+    /// An inspector without the named destinations, which [`Self::new`] reads: for a reader
+    /// that follows no destination (the font list, attachments).
+    pub(super) fn without_destinations(doc: &'a dyn Structure) -> Self {
         let page_ids = doc.page_ids();
         let page_index = page_ids.iter().copied().enumerate().map(|(index, id)| (id, index)).collect();
-        let mut me = Self {
+        Self {
             doc,
             page_ids,
             page_index,
@@ -182,10 +255,14 @@ impl<'a> Inspector<'a> {
             field_text: MAX_FIELD_TEXT_BYTES.into(),
             field_actions: false.into(),
             parent_widgets: OnceCell::new(),
-        };
+        }
+    }
+
+    pub(super) fn new(doc: &'a dyn Structure) -> Self {
+        let mut me = Self::without_destinations(doc);
         let mut named = HashMap::new();
         if let Some(tree) =
-            doc.catalog().ok().and_then(|c| c.get(b"Names").ok()).and_then(|o| me.dict(o)).and_then(|n| n.get(b"Dests").ok()).and_then(|o| me.dict(o))
+            doc.catalog().and_then(|c| c.get(b"Names")).and_then(|o| me.dict(o)).and_then(|n| n.get(b"Dests")).and_then(|o| me.dict(o))
         {
             let mut key_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
             me.name_tree_raw(tree, &mut HashSet::new(), 0, &mut named, &mut key_budget);
@@ -198,9 +275,8 @@ impl<'a> Inspector<'a> {
     /// page labels, bookmarks, annotations, transitions, form fields, layers, fonts, attachments
     /// (and, for a PDF portfolio, how it presents them), JavaScript and the opening destination.
     pub(super) fn fill(&self, info: &mut DocInfo) {
-        // lopdf drops /Encrypt from the trailer once it has decrypted the file.
         info.encrypted = self.doc.encrypted();
-        if let Some(d) = self.doc.trailer().get(b"Info").ok().and_then(|o| self.dict(o)) {
+        if let Some(d) = self.doc.trailer().get(b"Info").and_then(|o| self.dict(o)) {
             info.title = self.text(d, b"Title");
             info.author = self.text(d, b"Author");
             info.subject = self.text(d, b"Subject");
@@ -216,8 +292,8 @@ impl<'a> Inspector<'a> {
                 .iter()
                 .filter(|(k, _)| !STANDARD.contains(&k.as_slice()))
                 .filter_map(|(k, v)| match self.resolve(v) {
-                    Object::String(bytes, _) => {
-                        let v = text_string(bytes).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
+                    Object::String(s) => {
+                        let v = text_string(&s.bytes).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
                         (!v.is_empty()).then(|| (String::from_utf8_lossy(k).into_owned(), v))
                     }
                     _ => None,
@@ -225,36 +301,35 @@ impl<'a> Inspector<'a> {
                 .take(256)
                 .collect();
         }
-        let Ok(catalog) = self.doc.catalog() else { return };
+        let Some(catalog) = self.doc.catalog() else { return };
         info.tagged = catalog
             .get(b"MarkInfo")
-            .ok()
             .and_then(|o| self.dict(o))
-            .and_then(|m| m.get(b"Marked").ok())
+            .and_then(|m| m.get(b"Marked"))
             // Any value may be written as an indirect reference, `/Marked 9 0 R` included, so the
             // flag is resolved before it is read as a boolean (#3671).
             .map(|o| self.resolve(o))
-            .and_then(|o| o.as_bool().ok())
+            .and_then(as_bool)
             .unwrap_or(false);
         match self.page_labels(catalog, &mut info.pages) {
             Ok(notes) => info.warnings.extend(notes.into_iter().map(|note| format!("Page labels: {note}."))),
             Err(reason) => info.warnings.push(format!("Page labels were skipped: {reason}; using physical page numbers.")),
         }
-        info.uri_base = catalog.get(b"URI").ok().and_then(|o| self.dict(o)).and_then(|d| match d.get(b"Base").map(|o| self.resolve(o)) {
-            Ok(Object::String(bytes, _)) if bytes.len() <= crate::MAX_URI_BASE_BYTES => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        info.uri_base = catalog.get(b"URI").and_then(|o| self.dict(o)).and_then(|d| match d.get(b"Base").map(|o| self.resolve(o)) {
+            Some(Object::String(s)) if s.bytes.len() <= crate::MAX_URI_BASE_BYTES => std::str::from_utf8(&s.bytes).ok().map(str::to_owned),
             _ => None,
         });
         let mut text_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
-        if let Some(first) = catalog.get(b"Outlines").ok().and_then(|o| self.dict(o)).and_then(|d| d.get(b"First").ok()) {
+        if let Some(first) = catalog.get(b"Outlines").and_then(|o| self.dict(o)).and_then(|d| d.get(b"First")) {
             (info.outline, info.outline_more) = self.outline_window(first, &mut text_budget);
         }
         self.annotations(info, &mut text_budget);
         self.transitions(info);
         let mut walk = FieldWalk::default();
-        if let Some(form) = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o))
-            && let Ok(fields) = form.get(b"Fields").and_then(|o| self.resolve(o).as_array())
+        if let Some(form) = catalog.get(b"AcroForm").and_then(|o| self.dict(o))
+            && let Some(fields) = form.get(b"Fields").and_then(|o| self.resolve(o).as_array())
         {
-            walk.roots = fields.iter().filter_map(|f| if let Object::Reference(id) = f { Some(*id) } else { None }).collect();
+            walk.roots = fields.iter().filter_map(as_reference).collect();
             for f in fields {
                 self.field(f, None, &mut info.fields, &mut walk, 0);
             }
@@ -262,25 +337,24 @@ impl<'a> Inspector<'a> {
         // Widgets no `/Fields` entry reaches are fields too (Acrobat and the browsers fill them);
         // each is adopted through its topmost unlisted `/Parent`, so a split field stays one.
         for &pid in &self.page_ids {
-            let Ok(page_dict) = self.doc.get_dictionary(pid) else { continue };
-            let Ok(Object::Array(annots)) = page_dict.get(b"Annots").map(|o| self.resolve(o)) else { continue };
+            let Some(page_dict) = self.doc.get_dictionary(pid) else { continue };
+            let Some(Object::Array(annots)) = page_dict.get(b"Annots").map(|o| self.resolve(o)) else { continue };
             for a in annots {
                 let Some(d) = self.dict(a) else { continue };
-                if self.name(d, b"Subtype").as_deref() != Some("Widget")
-                    || (d.get(b"FT").is_err() && d.get(b"T").is_err() && d.get(b"Parent").is_err())
-                {
+                if self.name(d, b"Subtype").as_deref() != Some("Widget") || (!d.contains(b"FT") && !d.contains(b"T") && !d.contains(b"Parent")) {
                     continue;
                 }
-                if let Object::Reference(id) = a
-                    && let Some(root) = self.unlisted_field(*id, &walk.seen)
+                if let Some(id) = as_reference(a)
+                    && let Some(root) = self.unlisted_field(id, &walk.seen)
                 {
-                    self.field(&Object::Reference(root), None, &mut info.fields, &mut walk, 0);
+                    let root_obj = Object::Ref(pidf_cos::ObjRef::new(root.0, root.1));
+                    self.field(&root_obj, None, &mut info.fields, &mut walk, 0);
                 }
             }
         }
         info.has_javascript |= info.fields.iter().any(|f| f.has_actions) || self.field_actions.get();
-        let needs_rendering = catalog.get(b"NeedsRendering").ok().and_then(|o| self.resolve(o).as_bool().ok()).unwrap_or(false);
-        if let Some(xfa) = catalog.get(b"AcroForm").ok().and_then(|o| self.dict(o)).and_then(|form| form.get(b"XFA").ok()) {
+        let needs_rendering = catalog.get(b"NeedsRendering").and_then(|o| as_bool(self.resolve(o))).unwrap_or(false);
+        if let Some(xfa) = catalog.get(b"AcroForm").and_then(|o| self.dict(o)).and_then(|form| form.get(b"XFA")) {
             // A form with no fields is taken to be laid out from its template, unless its
             // configuration says it is a static form (#3180): Designer writes
             // `<dynamicRender>forbidden</dynamicRender>` for one, whose pages are the form.
@@ -291,8 +365,8 @@ impl<'a> Inspector<'a> {
         info.layer_groups = self.layer_groups(catalog);
         info.layer_order = self.layer_order(catalog, &info.layers);
         self.fonts(&mut info.fonts);
-        if let Some(names) = catalog.get(b"Names").ok().and_then(|o| self.dict(o)) {
-            if let Some(ef) = names.get(b"EmbeddedFiles").ok().and_then(|o| self.dict(o)) {
+        if let Some(names) = catalog.get(b"Names").and_then(|o| self.dict(o)) {
+            if let Some(ef) = names.get(b"EmbeddedFiles").and_then(|o| self.dict(o)) {
                 let mut seen = HashSet::new();
                 for (name, spec) in self.name_tree(ef, &mut seen, 0, &mut text_budget) {
                     // The key is kept a second time when it is also the name.
@@ -300,16 +374,16 @@ impl<'a> Inspector<'a> {
                     info.attachments.push(self.attachment(spec, AttachmentSource::Document { key: name.clone() }, &mut text_budget, fallback));
                 }
             }
-            info.has_javascript |= names.get(b"JavaScript").is_ok();
+            info.has_javascript |= names.contains(b"JavaScript");
         }
-        info.portfolio = catalog.get(b"Collection").ok().and_then(|o| self.dict(o)).map(|c| self.portfolio(c, &info.attachments));
-        if let Ok(action) = catalog.get(b"OpenAction")
+        info.portfolio = catalog.get(b"Collection").and_then(|o| self.dict(o)).map(|c| self.portfolio(c, &info.attachments));
+        if let Some(action) = catalog.get(b"OpenAction")
             && let Some(dict) = self.dict(action)
-            && dict.get(b"S").ok().and_then(|o| self.resolve(o).as_name().ok()) == Some(&b"JavaScript"[..])
+            && dict.get(b"S").and_then(|o| self.resolve(o).as_name()) == Some(&b"JavaScript"[..])
         {
             info.has_javascript = true;
         }
-        info.open_dest = catalog.get(b"OpenAction").ok().and_then(|o| self.open_dest(o));
+        info.open_dest = catalog.get(b"OpenAction").and_then(|o| self.open_dest(o));
     }
 
     /// A portfolio's collection dictionary (Table 153). `/D` names the initial document's key in
@@ -322,8 +396,8 @@ impl<'a> Inspector<'a> {
             _ => PortfolioView::Details,
         };
         let initial = match collection.get(b"D").map(|o| self.resolve(o)) {
-            Ok(Object::String(bytes, _)) => {
-                let name = text_string(bytes);
+            Some(Object::String(s)) => {
+                let name = text_string(&s.bytes);
                 attachments.iter().position(|a| matches!(&a.source, AttachmentSource::Document { key } if *key == name))
             }
             _ => None,
@@ -332,22 +406,24 @@ impl<'a> Inspector<'a> {
     }
 
     /// The object a reference points at, or `o` itself for a direct object or a broken reference.
-    pub(super) fn resolve(&self, o: &'a Object) -> &'a Object {
+    pub(super) fn resolve<'b>(&self, o: &'b Object) -> &'b Object
+    where
+        'a: 'b,
+    {
         self.doc.dereference(o).map(|(_, o)| o).unwrap_or(o)
     }
 
     /// The object a reference ends at after following any chain of references; `None` for a
     /// direct object or a broken reference.
     pub(super) fn resolved_id(&self, o: &Object) -> Option<ObjectId> {
-        self.doc.dereference(o).ok().and_then(|(id, _)| id)
+        self.doc.dereference(o).and_then(|(id, _)| id)
     }
 
-    pub(super) fn dict(&self, o: &'a Object) -> Option<&'a Dictionary> {
-        match self.resolve(o) {
-            Object::Dictionary(d) => Some(d),
-            Object::Stream(s) => Some(&s.dict),
-            _ => None,
-        }
+    pub(super) fn dict<'b>(&self, o: &'b Object) -> Option<&'b Dictionary>
+    where
+        'a: 'b,
+    {
+        self.resolve(o).as_dict()
     }
 
     pub(super) fn text(&self, d: &Dictionary, key: &[u8]) -> Option<String> {
@@ -356,13 +432,13 @@ impl<'a> Inspector<'a> {
             && self.name(d, b"Subtype").as_deref() == Some("FreeText")
             && self.name(d, b"IT").as_deref() == Some("FreeTextTypeWriter")
         {
-            match self.resolve(d.get(key).ok()?) {
-                Object::String(bytes, _) => text_string(bytes).trim_matches('\0').to_owned(),
+            match self.resolve(d.get(key)?) {
+                Object::String(s) => text_string(&s.bytes).trim_matches('\0').to_owned(),
                 Object::Name(bytes) => String::from_utf8_lossy(bytes).trim_matches('\0').to_owned(),
                 _ => return None,
             }
         } else {
-            trimmed_text(self.resolve(d.get(key).ok()?))?
+            trimmed_text(self.resolve(d.get(key)?))?
         };
         (!s.trim().is_empty()).then_some(s)
     }
@@ -399,9 +475,13 @@ impl<'a> Inspector<'a> {
     /// [`Self::budgeted_text`], but `Err` when the text is there and does not fit `budget`
     /// (against `Ok(None)`: no text, or none that trims to anything).
     pub(super) fn budgeted_text_within(&self, d: &Dictionary, key: &[u8], budget: &mut usize) -> Result<Option<String>, ()> {
-        let Ok(o) = d.get(key) else { return Ok(None) };
+        let Some(o) = d.get(key) else { return Ok(None) };
         let o = self.resolve(o);
-        let (Object::String(bytes, _) | Object::Name(bytes)) = o else { return Ok(None) };
+        let bytes = match o {
+            Object::String(s) => s.bytes.as_slice(),
+            Object::Name(n) => n.as_slice(),
+            _ => return Ok(None),
+        };
         let text = spend(bytes, budget, |_| trimmed_text(o).unwrap_or_default()).ok_or(())?;
         Ok((!text.is_empty()).then_some(text))
     }
@@ -415,14 +495,14 @@ impl<'a> Inspector<'a> {
     }
 
     pub(super) fn name(&self, d: &Dictionary, key: &[u8]) -> Option<String> {
-        self.resolve(d.get(key).ok()?).as_name().ok().map(|n| String::from_utf8_lossy(n).into_owned())
+        self.resolve(d.get(key)?).as_name().map(|n| String::from_utf8_lossy(n).into_owned())
     }
 }
 
 /// A string or name value as text, without surrounding NULs and white space.
 fn trimmed_text(o: &Object) -> Option<String> {
     let s = match o {
-        Object::String(bytes, _) => text_string(bytes),
+        Object::String(s) => text_string(&s.bytes),
         Object::Name(n) => String::from_utf8_lossy(n).into_owned(),
         _ => return None,
     };
@@ -566,5 +646,63 @@ mod unlinked_update_tests {
         assert_eq!(linked.pages.len(), 3);
         assert!(linked.warnings.is_empty(), "{:?}", linked.warnings);
         assert!(!pidf_cos::Document::open(bytes).expect("cos opens it").rebuilt_unlinked_update());
+    }
+}
+
+#[cfg(test)]
+mod for_rendering_tests {
+    use super::super::tests::ATTACHMENTS;
+    use super::*;
+    use crate::{RenderConfig, RenderPool, RenderRequest};
+
+    /// Inspecting for display shows what `inspect` shows, through an open document or without
+    /// one, for every damaged file of the fixture regression test: among them one whose page trees
+    /// disagree (read again against the renderer's pages) and one whose catalog can't be read.
+    #[test]
+    fn inspecting_for_rendering_shows_what_inspect_shows() {
+        for f in super::super::fixture_regression::fixtures() {
+            let bytes = Arc::new(f.bytes);
+            let expected = format!("{:?}", inspect(bytes.clone(), f.password).expect("inspects"));
+            let cos = pidf_cos::Document::open_with_password(bytes.clone(), f.password).ok();
+            for cos in [cos.as_ref(), None] {
+                let (info, _) = inspect_for_rendering(bytes.clone(), cos, f.password).expect("inspects");
+                assert_eq!(format!("{info:?}"), expected, "{}, through an open document: {}", f.name, cos.is_some());
+            }
+        }
+    }
+
+    /// The renderer's parse made while inspecting is the render pool's when the pool shows the
+    /// same bytes with the same password, and only then.
+    #[test]
+    fn the_inspection_parse_starts_a_pool_of_the_same_bytes() {
+        let bytes = Arc::new(ATTACHMENTS.to_vec());
+        let cos = pidf_cos::Document::open(bytes.clone()).expect("opens");
+        let (_, parsed) = inspect_for_rendering(bytes.clone(), Some(&cos), None).expect("inspects");
+        let render = |pool: &RenderPool| {
+            pool.set_queue(vec![RenderRequest { page: 0, scale: 1.0, ..Default::default() }]);
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(page) = pool.try_recv() {
+                    assert!(page.error.is_none(), "{:?}", page.error);
+                    return page.rgba;
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(30), "the page never rendered");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let handed = RenderPool::with_parsed(bytes.clone(), 2, RenderConfig::default(), Some(parsed.clone()));
+        let pixels = render(&handed);
+        assert_eq!(handed.stats().parser_builds, 0, "the pool parses nothing");
+        // Equal bytes in another allocation, or another password, are not what was parsed.
+        let other_bytes = RenderPool::with_parsed(Arc::new(ATTACHMENTS.to_vec()), 2, RenderConfig::default(), Some(parsed.clone()));
+        assert_eq!(render(&other_bytes), pixels);
+        assert_eq!(other_bytes.stats().parser_builds, 1);
+        let config = RenderConfig { password: Some(Arc::from("other")), ..RenderConfig::default() };
+        let other_password = RenderPool::with_parsed(bytes.clone(), 2, config, Some(parsed.clone()));
+        assert_eq!(render(&other_password), pixels);
+        assert_eq!(other_password.stats().parser_builds, 1);
+        let inline = crate::PageRenderer::with_parsed(bytes.clone(), RenderConfig::default(), Some(&parsed));
+        assert_eq!(inline.stats().parser_builds, 0);
+        assert_eq!(render(&RenderPool::new(bytes, 2, RenderConfig::default())), pixels, "a pool that parses draws the same");
     }
 }

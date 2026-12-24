@@ -1,4 +1,5 @@
 use super::{DocInfo, DocView, Fit, GAP, MARGIN, PT, PageLayout, Pos2, Rect, SIDE, SavedDisplay, Vec2, device_pixels, pos2, vec2};
+use std::sync::Arc;
 
 /// The page grid's zoom range and the step of its buttons and keys.
 pub const GRID_ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.5..=3.0;
@@ -382,6 +383,44 @@ impl DocView {
         self.zoom = self.zoom.clamp(0.08, 64.0);
     }
 
+    /// What [`Self::cached_layout`] depends on, besides `info`'s pages: the document's edit
+    /// generation (which a document opened again in its place changes too) and its page count.
+    fn layout_key(&self, info: &DocInfo, doc_generation: u64, avail_w: f32, ppp: f32) -> LayoutKey {
+        // The page shown sizes the content in single-page view and a full-screen spread
+        // (`content_width`).
+        let shows_one = (self.layout == PageLayout::Single && !self.continuous) || self.presentation.is_some();
+        LayoutKey {
+            doc_generation,
+            page_count: info.pages.len(),
+            zoom: self.zoom.to_bits(),
+            rotation: self.rotation,
+            layout: self.layout,
+            cover: self.cover,
+            continuous: self.continuous,
+            show_page_gaps: self.show_page_gaps,
+            fills_screen: self.fills_screen(),
+            current_for_width: shows_one.then_some(self.current),
+            ppp: ppp.to_bits(),
+            avail_w: avail_w.to_bits(),
+        }
+    }
+
+    /// The scroll content's width and the pages' layout ([`Self::content_width`],
+    /// [`Self::layout_rows`]), worked out again only when something they depend on changed:
+    /// both walk every page, every frame.
+    pub(super) fn cached_layout(&mut self, info: &DocInfo, doc_generation: u64, avail_w: f32, ppp: f32) -> CachedLayout {
+        let key = self.layout_key(info, doc_generation, avail_w, ppp);
+        if let Some(cached) = self.layout_cache.as_ref().filter(|c| c.key == key) {
+            return cached.clone();
+        }
+        let content_w = self.content_width(info, avail_w);
+        let (rects, row_bounds) = self.layout_rows(info, content_w, ppp);
+        let all_union = rects.iter().copied().reduce(Rect::union);
+        let cached = CachedLayout { key, content_w, rects: rects.into(), row_bounds: row_bounds.into(), all_union };
+        self.layout_cache = Some(cached.clone());
+        cached
+    }
+
     /// Width of the scroll content. Single-page view sizes it to the page it shows, so a
     /// wider page elsewhere in the document can't push the shown one off-centre.
     pub(super) fn content_width(&self, info: &DocInfo, avail_w: f32) -> f32 {
@@ -405,7 +444,14 @@ impl DocView {
     }
 
     /// Page rects in content coordinates (origin at the scroll content's top-left).
+    #[cfg(test)]
     pub(super) fn layout(&self, info: &DocInfo, content_w: f32, ppp: f32) -> Vec<Rect> {
+        self.layout_rows(info, content_w, ppp).0
+    }
+
+    /// Page rects in content coordinates (origin at the scroll content's top-left), and each
+    /// page's row bounds ([`CachedLayout::row_bounds`]).
+    pub(super) fn layout_rows(&self, info: &DocInfo, content_w: f32, ppp: f32) -> (Vec<Rect>, Vec<(f32, f32)>) {
         let s = self.zoom * PT;
         let gap = self.page_gap();
         let page_size = |p: &pidf_render::PageInfo| {
@@ -419,6 +465,7 @@ impl DocView {
             }
         };
         let mut rects = Vec::with_capacity(info.pages.len());
+        let mut row_bounds = Vec::with_capacity(info.pages.len());
         let mut y = self.margin();
         let side = self.side();
         match self.layout {
@@ -426,6 +473,7 @@ impl DocView {
                 for p in &info.pages {
                     let size = page_size(p);
                     rects.push(Rect::from_min_size(pos2(((content_w - size.x) / 2.0).max(side), y), size));
+                    row_bounds.push((y, y + size.y));
                     y += size.y + gap;
                 }
             }
@@ -443,14 +491,60 @@ impl DocView {
                     let mut x = if self.cover && ri == 0 { (content_w / 2.0 + gap / 2.0).max(side) } else { ((content_w - row_w) / 2.0).max(side) };
                     for size in sizes {
                         rects.push(Rect::from_min_size(pos2(x, y + (row_h - size.y) / 2.0), size));
+                        row_bounds.push((y, y + row_h));
                         x += size.x + gap;
                     }
                     y += row_h + gap;
                 }
             }
         }
-        rects
+        (rects, row_bounds)
     }
+}
+
+/// What a [`CachedLayout`] was worked out for ([`DocView::cached_layout`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LayoutKey {
+    doc_generation: u64,
+    page_count: usize,
+    zoom: u32,
+    rotation: u16,
+    layout: PageLayout,
+    cover: bool,
+    continuous: bool,
+    show_page_gaps: bool,
+    fills_screen: bool,
+    /// The current page, where it sizes the content (single-page view, full screen).
+    current_for_width: Option<usize>,
+    ppp: u32,
+    avail_w: u32,
+}
+
+/// The pages' layout for one [`LayoutKey`], shared by the frames that keep it.
+#[derive(Clone)]
+pub(super) struct CachedLayout {
+    key: LayoutKey,
+    pub(super) content_w: f32,
+    pub(super) rects: Arc<[Rect]>,
+    /// Each page's row, `(top, bottom)` in content coordinates: a page's own extent in
+    /// single-page view, the height of its spread in two-page view. Both ends only grow from
+    /// page to page, so [`visible_page_range`] can search them, which the rects of a spread's
+    /// pages of different heights don't allow.
+    pub(super) row_bounds: Arc<[(f32, f32)]>,
+    /// The union of every page's rect; `None` for a document without pages.
+    pub(super) all_union: Option<Rect>,
+}
+
+/// The pages whose rows (`row_bounds`, [`CachedLayout::row_bounds`]) reach into the band from
+/// `top` to `bottom` (content coordinates), as a range: every page in a row that overlaps it.
+/// All of them when either end isn't a number.
+pub(super) fn visible_page_range(row_bounds: &[(f32, f32)], top: f32, bottom: f32) -> std::ops::Range<usize> {
+    if top.is_nan() || bottom.is_nan() {
+        return 0..row_bounds.len();
+    }
+    let start = row_bounds.partition_point(|&(_, b)| b < top);
+    let end = row_bounds.partition_point(|&(t, _)| t <= bottom);
+    start..end.max(start)
 }
 
 /// The scroll offset that puts `point` (content coordinates) at `rel` in the viewport, kept within

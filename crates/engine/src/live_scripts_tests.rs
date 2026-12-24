@@ -96,7 +96,7 @@ fn page_actions_start_timers_that_turn_an_animations_frames_without_changing_the
     assert_eq!(printed(&s, id, 0, 100, 150), RED, "printing and export draw the document");
     assert_eq!(s.next_timer(id), Some(1200.0));
     let doc = s.get(id).unwrap();
-    assert!(Arc::ptr_eq(&doc.bytes, &bytes) && !doc.dirty && doc.undo_depth() == 0, "the frames turn in the view, not in the document");
+    assert!(doc.bytes.same(&bytes) && !doc.dirty && doc.undo_depth() == 0, "the frames turn in the view, not in the document");
     // An interval that fell behind runs once and counts on from now.
     assert_eq!(s.run_timers(id, 1450.0).ran, 1);
     assert_eq!(shown(&s, id, 0, 100, 150), BLUE);

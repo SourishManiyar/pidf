@@ -1,18 +1,26 @@
 use super::reader::find;
 use super::state::{Credentials, Slot};
 use super::xref::XrefIndex;
-use super::{Arc, BTreeMap, CosError, Dict, Document, HashSet, ObjRef, Object};
+use super::{Arc, BTreeMap, CosError, Dict, Document, HashSet, ObjRef, Object, Source};
 
 /// More objects than `/Encrypt` and `/ID` refer to in any file, so that one which refers to the page
 /// tree, say, doesn't have a whole document read to open it.
 const MAX_ENCRYPT_MEMBERS: usize = 64;
+
+std::thread_local! {
+    /// Documents opened on this thread ([`Document::opens_on_this_thread`]).
+    static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Documents opened in this process, on any thread ([`Document::opens_total`]).
+static OPENS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Document {
     /// A new document with an empty page tree (for split / extract / combine). It has no
     /// original bytes, so saving always writes a full file.
     pub fn new_empty() -> Self {
         let mut doc = Document {
-            data: Arc::new(Vec::new()),
+            data: Source::whole(Arc::new(Vec::new())),
             endstreams: Arc::default(),
             source_identity: Arc::new(()),
             entries: Arc::new(XrefIndex::empty()),
@@ -26,6 +34,7 @@ impl Document {
             objstms: Arc::default(),
             unreadable: Arc::default(),
             jbig2_globals: Arc::default(),
+            written: Arc::default(),
             stream_limit: crate::object::MAX_DECODED,
             overlay: BTreeMap::new(),
             next_num: 1,
@@ -56,13 +65,13 @@ impl Document {
 
     /// Parse a document. Damaged cross-reference data is reconstructed; see `repair_log`.
     /// Encrypted documents open only if their user password is empty; see `open_with_password`.
-    pub fn open(data: Arc<Vec<u8>>) -> Result<Self, CosError> {
+    pub fn open(data: impl Into<crate::Bytes>) -> Result<Self, CosError> {
         Self::open_with_password(data, None)
     }
 
     /// Parse a document, authenticating encrypted ones with `password` (owner or user; `None`
     /// tries the empty password). Fails with `NeedsPassword` / `WrongPassword` as appropriate.
-    pub fn open_with_password(data: Arc<Vec<u8>>, password: Option<&str>) -> Result<Self, CosError> {
+    pub fn open_with_password(data: impl Into<crate::Bytes>, password: Option<&str>) -> Result<Self, CosError> {
         Self::open_with_stream_limit(data, password, crate::object::MAX_DECODED)
     }
 
@@ -70,8 +79,26 @@ impl Document {
     /// Inspection can use this without changing the editing reader's default limit. Such a
     /// document is read-only: objects in a larger object stream read as missing, so the
     /// writers refuse to save it ([`CosError::ReadOnlyLimit`]).
-    pub fn open_with_stream_limit(data: Arc<Vec<u8>>, password: Option<&str>, stream_limit: usize) -> Result<Self, CosError> {
-        Self::open_as(data, Credentials::Password(password), stream_limit)
+    pub fn open_with_stream_limit(data: impl Into<crate::Bytes>, password: Option<&str>, stream_limit: usize) -> Result<Self, CosError> {
+        Self::open_as(Source::of(data.into()), Credentials::Password(password), stream_limit)
+    }
+
+    /// This document, read within a tighter decompression bound for object streams, as
+    /// [`Self::open_with_stream_limit`] would open it: for a reader such as inspection that must
+    /// not decode more than its own limit, through a document that is already open. The bytes,
+    /// the cross-reference index and the edits are shared, nothing is parsed again. With a
+    /// limit below this document's, the copy is read-only and keeps its own object caches and
+    /// list of unreadable objects, so an object stream it may not decode is never kept, or
+    /// reported, as unreadable for this document. A limit at or above this one's changes nothing.
+    pub fn with_stream_limit(&self, stream_limit: usize) -> Self {
+        let mut view = self.clone();
+        if stream_limit < self.stream_limit {
+            view.stream_limit = stream_limit;
+            view.cache = Arc::default();
+            view.objstms = Arc::default();
+            view.unreadable = Arc::default();
+        }
+        view
     }
 
     /// Open `data`, an earlier revision of this file (the bytes a signature covers) or another
@@ -79,15 +106,48 @@ impl Document {
     /// `/Encrypt` dictionary and `/ID` as this document, whose file key is then reused, so no
     /// password is needed or kept; unencrypted data opens as [`open`](Self::open) does. Data
     /// encrypted differently fails with `NeedsPassword`.
-    pub fn open_with_same_credentials(&self, data: Arc<Vec<u8>>) -> Result<Self, CosError> {
+    pub fn open_with_same_credentials(&self, data: impl Into<crate::Bytes>) -> Result<Self, CosError> {
         let credentials = match &self.security {
             Some(handler) => Credentials::Handler { handler, id0: self.first_id() },
             None => Credentials::Password(None),
         };
-        Self::open_as(data, credentials, self.stream_limit)
+        Self::open_as(Source::of(data.into()), credentials, self.stream_limit)
     }
 
-    fn open_as(data: Arc<Vec<u8>>, credentials: Credentials<'_>, stream_limit: usize) -> Result<Self, CosError> {
+    /// [`Self::open_with_same_credentials`] of the first `len` bytes of `buf` (the revision a
+    /// signature covers, inside the file's own bytes), without copying them. Every read stays
+    /// within those bytes: an offset, cross-reference section, object or stream of the revision
+    /// that points past `len` reads as it would in a copy of them that ends there, never as the
+    /// bytes a later revision appended. `bytes()` of the result is `buf` (shared), `source()`
+    /// the `len` bytes. Fails with `Syntax` when `len` is past the end of `buf`.
+    pub fn open_prefix_with_same_credentials(&self, buf: Arc<Vec<u8>>, len: usize) -> Result<Self, CosError> {
+        let available = buf.len();
+        let source = Source::prefix(buf, len)
+            .ok_or_else(|| CosError::Syntax { offset: available, detail: format!("a revision of {len} bytes is past the end of the file") })?;
+        let credentials = match &self.security {
+            Some(handler) => Credentials::Handler { handler, id0: self.first_id() },
+            None => Credentials::Password(None),
+        };
+        Self::open_as(source, credentials, self.stream_limit)
+    }
+
+    /// How many documents have been opened (parsed from bytes) on this thread, for tests and
+    /// diagnostics: a copy or a view of an open document ([`Self::with_stream_limit`]) is not
+    /// one.
+    pub fn opens_on_this_thread() -> u64 {
+        OPENS.try_with(std::cell::Cell::get).unwrap_or(0)
+    }
+
+    /// [`Self::opens_on_this_thread`], counted on every thread of the process: for timing
+    /// work that runs on a background thread (diagnostics and benchmarks).
+    pub fn opens_total() -> u64 {
+        OPENS_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn open_as(data: Source, credentials: Credentials<'_>, stream_limit: usize) -> Result<Self, CosError> {
+        // Not counted on a thread that is exiting: the count is only ever read on a live one.
+        let _ = OPENS.try_with(|n| n.set(n.get().saturating_add(1)));
+        OPENS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Viewers accept files whose header is missing or damaged as long as the body looks
         // like PDF; so do we (a note goes to the repair log).
         let header = find(&data, b"%PDF-", 0, 1024);
@@ -115,6 +175,7 @@ impl Document {
             objstms: Arc::default(),
             unreadable: Arc::default(),
             jbig2_globals: Arc::default(),
+            written: Arc::default(),
             stream_limit: stream_limit.min(crate::object::MAX_DECODED),
             overlay: BTreeMap::new(),
             next_num: 1,
@@ -402,6 +463,23 @@ impl Document {
 
     /// The handler used to write: the new one after `set_encryption` / `remove_encryption`,
     /// otherwise the one the document was opened with.
+    /// The handler [`Self::output_security`] gives, shared: what the writer keys serialized objects by.
+    pub(crate) fn output_security_shared(&self) -> Option<&Arc<pidf_crypt::SecurityHandler>> {
+        if self.encryption_changed { self.out_security.as_ref() } else { self.security.as_ref() }
+    }
+
+    /// Forget what incremental writes serialized, as a document just opened has (tests compare
+    /// with what serializing everything gives).
+    #[cfg(test)]
+    pub(crate) fn forget_written(&mut self) {
+        self.written = Arc::default();
+    }
+
+    /// What incremental writes of this document and its clones have serialized.
+    pub(crate) fn written(&self) -> &std::sync::Mutex<crate::writer::Written> {
+        &self.written
+    }
+
     pub(crate) fn output_security(&self) -> (Option<&pidf_crypt::SecurityHandler>, Option<u32>) {
         if self.encryption_changed { (self.out_security.as_deref(), self.out_encrypt_num) } else { (self.security.as_deref(), self.encrypt_num) }
     }

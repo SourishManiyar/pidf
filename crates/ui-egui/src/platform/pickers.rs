@@ -377,6 +377,8 @@ mod tests {
             recovered: None,
             then: None,
             display_override: None,
+            from_attachment: None,
+            from_portfolio: false,
             ready: None,
         });
         let got = Arc::new(Mutex::new(Vec::new()));

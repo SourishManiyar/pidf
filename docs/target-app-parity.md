@@ -72,7 +72,7 @@ never been measured side by side with Acrobat, and the first public releases (0.
   against a menu dump, so it can miss features; that risk is one of the gaps.
 - **Ready for real work by judgement, from evidence:** the code (152k lines of Rust in `crates/`,
   `apps/` and `xtask`, 1,765 tests, 184 registered commands, 141 automation tools); the vendored
-  renderer's patch list (`vendor/README.md`); user reports on GitHub (245 open, 107 closed issues on
+  renderer's patch ledgers (`vendor/*/PATCHES.md`); user reports on GitHub (245 open, 107 closed issues on
   2026-10-10); release packaging (`.github/workflows/release.yml`); and knowledge of Acrobat Pro's
   feature set from Adobe's public documentation.
 - **Not measured, and the largest uncertainty:** no side-by-side comparison of rendering, text

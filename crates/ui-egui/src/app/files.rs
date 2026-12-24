@@ -94,6 +94,46 @@ impl PiDFApp {
     }
 
     pub(super) fn open_bytes_with_focus(&mut self, name: &str, path: Option<String>, bytes: Vec<u8>, activate: bool) -> Result<(), String> {
+        self.open_bytes_with_origin(name, path, bytes, activate, None, false)
+    }
+
+    /// [`Self::open_bytes_with_focus`], for a document opened from attachment `from_attachment`
+    /// (its document and name), whose tab then belongs to that attachment, or presented by a
+    /// portfolio (`from_portfolio`), a portfolio inside which waits for the reader.
+    ///
+    /// Once the window is live the bytes are prepared by the background open worker (F-19), as
+    /// a file named by path is: a large file no longer holds the window while it parses, and the
+    /// tab is added when it is ready ([`Self::poll_pending_opens`]), its password asked for
+    /// then. Before the first frame (files opened at startup), with `run_inline` (tests and
+    /// workflows that need the result at once) and on the web, which has no threads, it opens
+    /// here, as before. An open that fails leaves no tab either way.
+    fn open_bytes_with_origin(
+        &mut self,
+        name: &str,
+        path: Option<String>,
+        bytes: Vec<u8>,
+        activate: bool,
+        from_attachment: Option<(DocId, String)>,
+        from_portfolio: bool,
+    ) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.ctx.is_some() && !self.run_inline {
+            return self
+                .schedule_open(OpenRequest {
+                    name: name.to_string(),
+                    path,
+                    stamp: None,
+                    input: open_worker::Input::Bytes(std::sync::Arc::new(bytes)),
+                    password: None,
+                    activate,
+                    after_open: None,
+                    recovered: None,
+                    then: None,
+                    from_attachment,
+                    from_portfolio,
+                })
+                .map(|_| ());
+        }
         // Files opened before the first frame (the ones named at startup) are drawn once, in the
         // interface language, rather than in English and again when the frame applies it.
         self.apply_status_captions(i18n::Lang::from_pref(&self.language));
@@ -105,7 +145,30 @@ impl PiDFApp {
             }
             return r;
         }
-        self.try_open(name, path, std::sync::Arc::new(bytes), None, activate)
+        // Opened here, a portfolio inside waits for the reader through `present_portfolios`:
+        // `from_portfolio` matters only to a background open.
+        let _ = from_portfolio;
+        let before = self.views.len();
+        let opened = self.try_open(name, path, std::sync::Arc::new(bytes), None, activate);
+        // Opening here adds the tab at once, unless a password is asked for first.
+        if opened.is_ok()
+            && let Some(origin) = from_attachment
+            && self.views.len() > before
+            && let Some(view) = self.views.last_mut()
+        {
+            view.from_attachment = Some(origin);
+        }
+        opened
+    }
+
+    /// Whether documents are being opened in the background: prepared by the open worker, or
+    /// waiting for room in its queue. For tests and the control channel, which wait for an open
+    /// to finish before going on; always `false` on the web, where opens finish at once.
+    pub fn opens_pending(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return !self.pending_opens.is_empty() || !self.deferred_opens.is_empty();
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 
     /// Hand `request` to the background open worker (started on first use); the result arrives
@@ -156,6 +219,8 @@ impl PiDFApp {
             recovered: request.recovered,
             then: request.then,
             display_override: None,
+            from_attachment: request.from_attachment,
+            from_portfolio: request.from_portfolio,
             ready: None,
         });
         Ok(token)
@@ -254,26 +319,53 @@ impl PiDFApp {
             open_worker::ResultKind::Failed(reason) => {
                 self.notify_fmt("Couldn't open {name}: {reason}", &[("name", &pending.name), ("reason", &reason)]);
             }
-            open_worker::ResultKind::Conversion(bytes) => match self.open_converted(&pending.name, &bytes) {
-                Some(Ok(())) => {
-                    if let Some(command) = pending.then {
-                        self.execute(command);
-                    }
+            // A file opened in the background (a startup file once the user has started working)
+            // leaves the tab in front where it is, converted or not.
+            open_worker::ResultKind::Conversion(bytes) => {
+                let active = self.active;
+                let opened = self.open_converted(&pending.name, &bytes);
+                if !pending.activate {
+                    self.active = active;
                 }
-                Some(Err(error)) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
-                None => {}
-            },
-            open_worker::ResultKind::Converted(created) => match self.open_converted_pdf(&pending.name, created) {
-                Ok(()) => {
-                    if let Some(command) = pending.then {
-                        self.execute(command);
+                match opened {
+                    Some(Ok(())) => {
+                        if let Some(command) = pending.then {
+                            self.execute(command);
+                        }
                     }
+                    Some(Err(error)) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
+                    None => {}
                 }
-                Err(error) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
-            },
+            }
+            open_worker::ResultKind::Converted(created) => {
+                let active = self.active;
+                let opened = self.open_converted_pdf(&pending.name, created);
+                if !pending.activate {
+                    self.active = active;
+                }
+                match opened {
+                    Ok(()) => {
+                        if let Some(command) = pending.then {
+                            self.execute(command);
+                        }
+                    }
+                    Err(error) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &pending.name), ("e", &error)]),
+                }
+            }
             open_worker::ResultKind::Prepared { bytes, result } => match *result {
                 Ok(prepared) => match self.finish_open(&pending.name, pending.path.clone(), bytes.len(), prepared, pending.activate) {
                     Ok(id) => {
+                        if let Some(origin) = pending.from_attachment
+                            && let Some(view) = self.views.iter_mut().find(|v| v.id == id)
+                        {
+                            view.from_attachment = Some(origin);
+                        }
+                        // A portfolio's initial document that is a portfolio itself presents
+                        // nothing on its own: it waits for the reader, as opened at once
+                        // (`present_portfolios`).
+                        if pending.from_portfolio && self.portfolio_initial.as_ref().is_some_and(|(doc, _)| *doc == id) {
+                            self.portfolio_initial = None;
+                        }
                         if pending.path.is_some() {
                             self.watch.known_as(id, pending.stamp);
                         }
@@ -521,7 +613,7 @@ impl PiDFApp {
     pub fn attachment_action(&mut self, doc: DocId, index: usize, open: bool) {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
-        let data = pidf_render::attachment_data(&d.bytes, d.password.as_deref(), &att);
+        let data = d.attachment_data(&att);
         #[cfg(not(target_arch = "wasm32"))]
         let source = d.path.clone();
         match (data, open) {
@@ -537,16 +629,14 @@ impl PiDFApp {
                     self.active = Some(i);
                     return;
                 }
-                let before = self.views.len();
-                match self.open_bytes(&name, None, bytes) {
-                    // Opening bytes adds their tab at once (unless a password is asked for first).
-                    Ok(()) if self.views.len() > before => {
-                        if let Some(v) = self.views.last_mut() {
-                            v.from_attachment = Some(origin);
-                        }
-                    }
-                    Ok(()) => {}
-                    Err(e) => self.notify_fmt("Couldn't open {name}: {e}", &[("name", &att.name), ("e", &e.to_string())]),
+                // Asked for again while it is still being opened: that open makes its one tab.
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.pending_opens.iter().any(|p| p.from_attachment.as_ref() == Some(&origin)) {
+                    return;
+                }
+                self.startup_superseded = true;
+                if let Err(e) = self.open_bytes_with_origin(&name, None, bytes, true, Some(origin), false) {
+                    self.notify_fmt("Couldn't open {name}: {e}", &[("name", &att.name), ("e", &e.to_string())]);
                 }
             }
             (Ok(bytes), _) => {
@@ -641,11 +731,13 @@ impl PiDFApp {
     fn open_portfolio_initial(&mut self, doc: DocId, index: usize) {
         let Some(d) = self.session.get(doc) else { return };
         let Some(att) = d.info.attachments.get(index).cloned() else { return };
-        let Ok(bytes) = pidf_render::attachment_data(&d.bytes, d.password.as_deref(), &att) else { return };
+        let Ok(bytes) = d.attachment_data(&att) else { return };
         if pidf_engine::source_kind(&att.name, &bytes) != Some(pidf_engine::SourceKind::Pdf) {
             return;
         }
-        if let Err(e) = self.open_bytes(&crate::files::attachment_file_name(&att.name), None, bytes) {
+        // Opened in front, as `open_bytes` does; once it is open a portfolio inside it waits.
+        self.startup_superseded = true;
+        if let Err(e) = self.open_bytes_with_origin(&crate::files::attachment_file_name(&att.name), None, bytes, true, None, true) {
             self.notify_fmt("Couldn't open {name}: {e}", &[("name", &att.name), ("e", &e.to_string())]);
         }
     }
@@ -701,6 +793,8 @@ impl PiDFApp {
                 after_open: p.after_open.clone(),
                 recovered: p.recovered.clone(),
                 then: p.then,
+                from_attachment: None,
+                from_portfolio: false,
             });
             if let Ok(token) = &result
                 && let Some(pending) = self.pending_opens.iter_mut().find(|pending| pending.token == *token)
@@ -997,6 +1091,8 @@ impl PiDFApp {
                 after_open,
                 recovered: None,
                 then,
+                from_attachment: None,
+                from_portfolio: false,
             }) {
                 Ok(token) => {
                     if let Some(pending) = self.pending_opens.iter_mut().find(|pending| pending.token == token) {
@@ -1090,9 +1186,21 @@ impl PiDFApp {
         }
     }
 
-    pub fn close_tab(&mut self, index: usize) {
+    pub fn close_tab(&mut self, mut index: usize) {
         if index >= self.views.len() {
             return;
+        }
+        // A save of the document running on a worker ends first: closing never cuts it off, and
+        // never drops what it is writing. The tab is found again afterwards, wherever it is.
+        if let Some(view) = self.views.get(index)
+            && self.saving_document(view.id)
+        {
+            let (id, key) = (view.id, view.view_key());
+            self.wait_for_save(id);
+            match self.tab_with_key(key) {
+                Some(i) => index = i,
+                None => return,
+            }
         }
         self.remember_view(index);
         let view = self.views.remove(index);
@@ -1140,3 +1248,6 @@ impl PiDFApp {
 fn looks_like_pdf(bytes: &[u8]) -> bool {
     bytes.get(..1024).unwrap_or(bytes).windows(5).any(|w| w == b"%PDF-")
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod open_tests;

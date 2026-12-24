@@ -36,7 +36,7 @@ fn document() -> Arc<Vec<u8>> {
     d.trailer_mut().set(b"Root".to_vec(), Object::Ref(root));
     Arc::new(pidf_cos::write_full(&d, &SaveOptions::default()).unwrap())
 }
-fn pixels(bytes: Arc<Vec<u8>>) -> Vec<u8> {
+fn pixels(bytes: impl Into<pidf_cos::Bytes>) -> Vec<u8> {
     let mut renderer = PageRenderer::new(bytes, Default::default());
     let p = renderer.render(RenderRequest { page: 0, scale: 2.0, ..Default::default() });
     assert!(p.error.is_none(), "{:?}", p.error);

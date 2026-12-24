@@ -174,8 +174,8 @@ mod tests {
     }
 
     #[test]
-    fn the_fixture_is_a_pdf_lopdf_reads() {
-        let doc = lopdf::Document::load_mem(&fixture_pdf()).unwrap();
+    fn the_fixture_is_a_pdf_pidf_cos_reads() {
+        let doc = crate::pdfdoc::Document::load_mem(&fixture_pdf()).unwrap();
         assert_eq!(doc.get_pages().len(), 3);
     }
 }

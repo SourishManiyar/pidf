@@ -15,4 +15,5 @@ mod private_image_resize;
 mod private_text_glyphs;
 mod reference_blocks;
 mod reference_graph;
+mod rsa_native;
 mod xfa_repeat;

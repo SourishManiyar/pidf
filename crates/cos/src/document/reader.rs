@@ -732,15 +732,19 @@ impl Document {
             Some((c.name(b"Type") == Some(b"Catalog") || c.contains(b"Pages"), at))
         };
         let mut trailer: Option<((bool, usize), Dict)> = None;
+        // The last trailer dictionary with no usable /Root: when no trailer has one, the catalog
+        // found by scanning goes into this one, which keeps its /Info, /ID and /Encrypt.
+        let mut rootless: Option<(usize, Dict)> = None;
         let mut from = 0;
         while let Some(p) = find(&data, b"trailer", from, data.len()) {
             from = p + 7;
             let mut lx = Lexer::new(&data, from);
-            if let Ok(Object::Dict(d)) = lx.object()
-                && let Some(r) = rank(p, &d)
-                && trailer.as_ref().is_none_or(|(best, _)| r > *best)
-            {
-                trailer = Some((r, d));
+            if let Ok(Object::Dict(d)) = lx.object() {
+                match rank(p, &d) {
+                    Some(r) if trailer.as_ref().is_none_or(|(best, _)| r > *best) => trailer = Some((r, d)),
+                    Some(_) => {}
+                    None => rootless = Some((p, d)),
+                }
             }
         }
         for at in xref_streams {
@@ -749,10 +753,13 @@ impl Document {
             }
             if let Ok((_, Object::Stream(s))) = parse_indirect_shared(&data, at, &|_| None, &self.endstreams)
                 && s.dict.name(b"Type") == Some(b"XRef")
-                && let Some(r) = rank(at, &s.dict)
-                && trailer.as_ref().is_none_or(|(best, _)| r > *best)
             {
-                trailer = Some((r, s.dict));
+                match rank(at, &s.dict) {
+                    Some(r) if trailer.as_ref().is_none_or(|(best, _)| r > *best) => trailer = Some((r, s.dict)),
+                    Some(_) => {}
+                    None if rootless.as_ref().is_none_or(|(p, _)| at > *p) => rootless = Some((at, s.dict)),
+                    None => {}
+                }
             }
         }
         let trailer = match trailer {
@@ -764,8 +771,13 @@ impl Document {
                     .into_iter()
                     .find(|n| matches!(self.try_get(*n).as_deref(), Ok(Object::Dict(d)) if d.name(b"Type") == Some(b"Catalog")));
                 let Some(c) = catalog else { return Err(CosError::Syntax { offset: 0, detail: "no document catalog found".into() }) };
-                let mut t = Dict::new();
-                t.set(b"Root".to_vec(), Object::Ref(ObjRef::new(c, self.generation(c))));
+                let root = ObjRef::new(c, self.generation(c));
+                let mut t = rootless.map(|(_, t)| t).unwrap_or_default();
+                log.push(format!(
+                    "no trailer names a usable document catalog (/Root); object {} {} was found by scanning",
+                    root.num, root.generation
+                ));
+                t.set(b"Root".to_vec(), Object::Ref(root));
                 t
             }
         };

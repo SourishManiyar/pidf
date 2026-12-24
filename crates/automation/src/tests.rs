@@ -107,7 +107,7 @@ fn strict_text_collection_refuses_partial_results_but_keeps_successful_pages() {
 fn search_keeps_matches_around_failed_pages_and_continuations() {
     let mut a = Automation::new();
     let id = search_document(&mut a, 16);
-    let mut extract = |bytes: &Arc<Vec<u8>>, password, pages: &[usize]| {
+    let mut extract = |bytes: &pidf_cos::Bytes, password, pages: &[usize]| {
         extract_parallel(bytes, password, pages)
             .into_iter()
             .map(|(p, result)| (p, if [2, 6].contains(&p) { Err(format!("synthetic page {} failure", p + 1)) } else { result }))
@@ -176,7 +176,7 @@ fn stop_at_limit_ends_at_a_lone_match_without_reading_the_distant_tail() {
     // #5328: "Page 1" is only on page 1 (every other readable page reads "Page 2"), and the last
     // page fails, so only a search that runs on to the end hears about it.
     let requested = std::cell::RefCell::new(Vec::new());
-    let mut extract = |bytes: &Arc<Vec<u8>>, password: Option<Arc<str>>, pages: &[usize]| {
+    let mut extract = |bytes: &pidf_cos::Bytes, password: Option<Arc<str>>, pages: &[usize]| {
         requested.borrow_mut().extend_from_slice(pages);
         let filler = extract_parallel(bytes, password.clone(), &[1]).remove(0).1;
         let first = extract_parallel(bytes, password, &[0]).remove(0).1;
@@ -777,7 +777,7 @@ fn text_glyph_details_returns_whole_pages_within_one_glyph_budget() {
 fn replace_all_reports_a_page_whose_text_cannot_be_read() {
     let mut a = Automation::new();
     let id = search_document(&mut a, 3);
-    let mut extract = |bytes: &Arc<Vec<u8>>, password, pages: &[usize]| {
+    let mut extract = |bytes: &pidf_cos::Bytes, password, pages: &[usize]| {
         extract_parallel(bytes, password, pages)
             .into_iter()
             .map(|(p, result)| (p, if p == 1 { Err("synthetic page 2 failure".to_owned()) } else { result }))

@@ -94,7 +94,7 @@ pub struct Automation {
     /// The read and write folders of `--automation-read-root` / `--automation-write-root`.
     roots: Option<Arc<file_access::AutomationRoots>>,
     /// Synchronous renderers, rebuilt when a document's working bytes change.
-    renderers: HashMap<DocId, (Arc<Vec<u8>>, PageRenderer)>,
+    renderers: HashMap<DocId, (pidf_cos::Bytes, PageRenderer)>,
     /// Extracted page text, under one memory budget across all open documents.
     texts: TextCache,
     /// The paragraphs of the last `text_paragraphs` listing of each page, so a paragraph number

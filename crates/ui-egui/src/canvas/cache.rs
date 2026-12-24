@@ -71,6 +71,43 @@ const MAX_CACHED_PAGES: usize = 24;
 /// `MAX_CACHED_PAGES` so raster tuning never silently retunes text memory.
 pub(super) const MAX_CACHED_TEXT_PAGES: usize = 24;
 
+/// While a search is on, text layers are kept up to [`search_text_budget`] bytes, at this much
+/// for each page of the document. Measured on the text fixtures (132 typeset pages), a page's
+/// text takes 123 KB on average and 234 KB at most (70 bytes a glyph), so at 256 KiB a page every
+/// page of a document up to the cap stays while the reader refines the query: a refinement
+/// searches what is kept, and nothing is extracted again.
+const SEARCH_TEXT_BYTES_PER_PAGE: usize = 256 * 1024;
+
+/// The least a search keeps (a short document's dense pages may run past their share).
+const MIN_SEARCH_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most a search keeps: 512 of the densest pages measured, about 1,000 typical ones. Past
+/// it, the pages farthest from the reader go first; they were searched already, so they aren't
+/// asked for again for the same query ([`Find::searched_pages`]), and the Search panel keeps its
+/// excerpts of them ([`Find::excerpts`]). Only a changed query reads them again. Before the
+/// arena, a search kept every page's text without a cap, at about 124 bytes a glyph.
+const MAX_SEARCH_TEXT_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a search budget in place of [`search_text_budget`]'s.
+    pub(super) static SEARCH_TEXT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes of text layers a search keeps on a document of `pages` pages.
+pub(super) fn search_text_budget(pages: usize) -> usize {
+    #[cfg(test)]
+    if let Some(budget) = SEARCH_TEXT_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
+    pages.saturating_mul(SEARCH_TEXT_BYTES_PER_PAGE).clamp(MIN_SEARCH_TEXT_BYTES, MAX_SEARCH_TEXT_BYTES)
+}
+
+/// The bytes a text layer holds.
+fn text_bytes(text: &PageText) -> usize {
+    std::mem::size_of::<PageText>().saturating_add(text.heap_bytes())
+}
+
 pub(super) fn rgba_bytes(width: usize, height: usize) -> usize {
     width.saturating_mul(height).saturating_mul(4)
 }
@@ -210,7 +247,7 @@ impl DocView {
         // took over stays in control. `document_changed` clamps `current`; if the view no longer
         // sits where the automatic choice left it, `follow_page` ends it.
         if let Some(f) = self.find.as_mut() {
-            f.matches.clear();
+            f.forget_searched();
             f.current = None;
         }
     }
@@ -242,6 +279,10 @@ impl DocView {
         self.slow_pages.remove(&page);
         self.texts.remove(&page);
         self.text_failed.remove(&page);
+        // Searched again once its new text comes.
+        if let Some(f) = self.find.as_mut() {
+            f.forget_page(page);
+        }
         self.errors.remove(&page);
         self.cut_pages.remove(&page);
         self.warned_pages.remove(&page);
@@ -316,7 +357,7 @@ impl DocView {
         let (_, links) = self.text_links.get(&page)?;
         let page_info = info.pages.get(page)?;
         let (index, hit) = links.iter().enumerate().find(|(_, l)| l.contains(x, y))?;
-        let covered = info.links.iter().any(|l| l.page == page && hit.covered_by(page_info, l.rect));
+        let covered = info.links.on_page(page).any(|l| hit.covered_by(page_info, l.rect));
         (!covered).then_some((index, hit))
     }
 
@@ -366,6 +407,12 @@ impl DocView {
 
     /// Only the displayed document owns raster textures. Tabs keep their document and view
     /// state, but do not each retain a separate full application texture allowance.
+    ///
+    /// Called every frame for a document no view on screen shows (a hidden tab), never for the
+    /// active tab or a document in either pane of split view (`finish_render_frame`). Its pool
+    /// also lets go of its decoded images and font caches, keeping its threads and its parse:
+    /// showing the tab again parses nothing, and images are decoded again as pages need them
+    /// ([`RenderPool::release_caches`], once per hiding).
     pub(crate) fn suspend_rendering(&mut self, pool: &RenderPool) {
         let queued = !self.last_queue.is_empty();
         self.release_rasters();
@@ -377,6 +424,7 @@ impl DocView {
         if !pool.is_inline() {
             while pool.try_recv().is_some() {}
         }
+        pool.release_caches();
     }
 
     /// The view's half of [`DocView::suspend_rendering`]: its rasters and its demand go, and its
@@ -556,30 +604,49 @@ impl DocView {
         queue
     }
 
-    /// Drop text layers nothing can still need. Every visited page's text used to stay
-    /// cached for the session. Keep visible, selected and matched pages plus the nearest
-    /// prefetch window; evicted pages re-extract on revisit. (Count window only: unlike
-    /// rasters there is no byte budget here.) While a search is active keep everything:
-    /// demand still wants every page, so evicting would re-request evicted pages each
-    /// frame and churn the workers. Failures are never evicted either: they cost nothing
-    /// to remember, and evicting one would re-request and re-fail it every frame.
+    /// Drop text layers nothing can still need. Every visited page's text used to stay cached
+    /// for the session. Keep visible and selected pages, then the pages nearest the current one:
+    /// [`MAX_CACHED_TEXT_PAGES`] of them, or while a search is on, as many as fit in
+    /// [`search_text_budget`] (matched pages first, and the current match's page before them, as
+    /// going to it centres it by its glyphs). A page the search has read and let go is not asked
+    /// for again for the same query (`plan_renders`). Failures are never evicted either: they
+    /// cost nothing to remember, and evicting one would re-request and re-fail it every frame.
+    /// Runs as each frame begins, so a frame's arrivals (at most a frame's batch of results) can
+    /// pass the budget until the next one.
     fn retain_text_layers(&mut self) {
-        if self.texts.len() <= MAX_CACHED_TEXT_PAGES {
+        let searching = self.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty());
+        let budget = search_text_budget(self.page_sizes.len());
+        if !searching && self.texts.len() <= MAX_CACHED_TEXT_PAGES {
             return;
         }
-        if self.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty()) {
+        if searching && self.texts.values().fold(0usize, |sum, t| sum.saturating_add(text_bytes(t))) <= budget {
             return;
         }
         let mut keep: HashSet<usize> = self.frame_visible.clone();
         if let Some(s) = self.selection {
             keep.extend(s.pages());
         }
-        if let Some(f) = self.find.as_ref() {
-            keep.extend(f.matches.iter().map(|(p, _)| *p));
-        }
         let mut rest: Vec<usize> = self.texts.keys().filter(|p| !keep.contains(*p)).copied().collect();
         rest.sort_by_key(|p| p.abs_diff(self.current));
-        keep.extend(rest.into_iter().take(MAX_CACHED_TEXT_PAGES));
+        if !searching {
+            if let Some(f) = self.find.as_ref() {
+                keep.extend(f.matches.iter().map(|(p, _)| *p));
+            }
+            keep.extend(rest.into_iter().take(MAX_CACHED_TEXT_PAGES));
+        } else {
+            let current_match = self.find.as_ref().and_then(|f| f.current.and_then(|c| f.matches.get(c))).map(|(p, _)| *p);
+            let matched: HashSet<usize> = self.find.as_ref().map(|f| f.matches.iter().map(|(p, _)| *p).collect()).unwrap_or_default();
+            // Stable: nearest first within each rank.
+            rest.sort_by_key(|p| (Some(*p) != current_match, !matched.contains(p)));
+            let mut used = keep.iter().filter_map(|p| self.texts.get(p)).fold(0usize, |sum, t| sum.saturating_add(text_bytes(t)));
+            for p in rest {
+                let bytes = self.texts.get(&p).map_or(0, |t| text_bytes(t));
+                if used.saturating_add(bytes) <= budget {
+                    used = used.saturating_add(bytes);
+                    keep.insert(p);
+                }
+            }
+        }
         self.texts.retain(|p, _| keep.contains(p));
     }
 
@@ -599,12 +666,9 @@ impl DocView {
             pool.set_queue(queue.clone());
             self.last_queue = queue;
         }
-        if !self.hold_rasters {
-            self.receive(ctx, pool);
-        }
-        if !self.last_queue.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
-        }
+        install_repaint_callback(ctx, pool);
+        let more = !self.hold_rasters && receive_batch(pool, |r| self.receive_result(ctx, r));
+        schedule_render_repaint(ctx, pool, !self.last_queue.is_empty(), more);
     }
 
     /// [`DocView::finish_render_frame`] for several views of one document on screen at once (split
@@ -643,36 +707,42 @@ impl DocView {
         if changed {
             pool.set_queue(union);
         }
+        install_repaint_callback(ctx, pool);
         // A result can go to both views, so one view holding its rasters holds them for both.
-        if !group.iter().any(|&i| views.get(i).is_some_and(|v| v.hold_rasters)) {
-            receive_batch(pool, |r| {
-                let wanting: Vec<usize> =
-                    group.iter().copied().filter(|&i| views.get(i).is_some_and(|v| v.last_queue.contains(&r.request))).collect();
-                let Some((&last, rest)) = wanting.split_last() else { return 0 };
-                let mut uploaded = 0usize;
-                for &i in rest {
-                    if let Some(view) = views.get_mut(i) {
-                        uploaded = uploaded.saturating_add(view.receive_result(ctx, copy_result(&r)));
-                    }
-                }
-                if let Some(view) = views.get_mut(last) {
-                    uploaded = uploaded.saturating_add(view.receive_result(ctx, r));
-                }
-                uploaded
-            });
-        }
-        if group.iter().any(|&i| views.get(i).is_some_and(|v| !v.last_queue.is_empty())) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
-        }
+        let more = !group.iter().any(|&i| views.get(i).is_some_and(|v| v.hold_rasters))
+            && receive_batch(pool, |r| Self::receive_in_views(ctx, views, group, r));
+        schedule_render_repaint(ctx, pool, group.iter().any(|&i| views.get(i).is_some_and(|v| !v.last_queue.is_empty())), more);
     }
 
     /// Pull a bounded batch of current results into textures. Demand is committed first, so
     /// offscreen results and obsolete scale/configuration tags never allocate a ColorImage.
     pub fn receive(&mut self, ctx: &egui::Context, pool: &RenderPool) {
-        receive_batch(pool, |r| self.receive_result(ctx, r));
+        let _more = receive_batch(pool, |r| self.receive_result(ctx, r));
     }
 
-    pub(super) fn receive_result(&mut self, ctx: &egui::Context, r: pidf_render::RenderedPage) -> usize {
+    /// Hand a result to each view in `group` (split view) that asked for it: a raster is
+    /// uploaded once, by the first view to take it, and the others show that texture. A view that
+    /// refuses it (its texture budget) leaves the pixels to the next. The bytes uploaded.
+    pub(super) fn receive_in_views(ctx: &egui::Context, views: &mut [DocView], group: &[usize], mut r: pidf_render::RenderedPage) -> usize {
+        let mut shared = None;
+        let mut uploaded = 0usize;
+        for &i in group {
+            if let Some(view) = views.get_mut(i) {
+                uploaded = uploaded.saturating_add(view.receive_shared(ctx, &mut r, &mut shared));
+            }
+        }
+        uploaded
+    }
+
+    pub(super) fn receive_result(&mut self, ctx: &egui::Context, mut r: pidf_render::RenderedPage) -> usize {
+        self.receive_shared(ctx, &mut r, &mut None)
+    }
+
+    /// [`DocView::receive_result`] for a result that may go to several views of the document
+    /// (split view): the first view to take a raster uploads it and leaves its texture in
+    /// `shared`, and the others show that texture instead of uploading the pixels again. The
+    /// bytes this view uploaded.
+    fn receive_shared(&mut self, ctx: &egui::Context, r: &mut pidf_render::RenderedPage, shared: &mut Option<TextureHandle>) -> usize {
         if !self.last_queue.contains(&r.request) {
             return 0;
         }
@@ -696,18 +766,19 @@ impl DocView {
             }
         }
         if r.request.kind == RequestKind::Text {
-            match r.text {
+            match r.text.clone() {
                 Some(t) => {
                     self.texts.insert(r.request.page, t);
                     self.refresh_find_page(r.request.page);
                 }
                 None => {
-                    log::warn!("page {} text: {}", r.request.page + 1, r.error.unwrap_or_default());
+                    log::warn!("page {} text: {}", r.request.page + 1, r.error.as_deref().unwrap_or_default());
                     self.text_failed.insert(r.request.page);
                     if let Some(f) = self.find.as_mut() {
                         let previous = f.current.and_then(|c| f.matches.get(c).cloned());
                         let follow = f.follow_page(self.current);
-                        f.matches.retain(|(p, _)| *p != r.request.page);
+                        f.set_page_matches(r.request.page, Vec::new());
+                        f.forget_page(r.request.page);
                         match follow {
                             // An automatic choice keeps following its anchor; a failure never
                             // flashes, so the view stays exactly where it was.
@@ -722,9 +793,9 @@ impl DocView {
             }
             return 0;
         }
-        if let Some(e) = r.error {
+        if let Some(e) = &r.error {
             log::warn!("page {}: {e}", r.request.page + 1);
-            self.errors.insert(r.request.page, e);
+            self.errors.insert(r.request.page, e.clone());
             return 0;
         }
         // Even current demand may have been sized with obsolete geometry or a different
@@ -738,16 +809,26 @@ impl DocView {
         if r.millis >= SLOW_MILLIS {
             self.slow_pages.insert(r.request.page);
         }
-        let page = r.request.page;
+        let (request, page, width) = (r.request, r.request.page, r.width);
         let bytes = rgba_bytes(r.width as usize, r.height as usize);
-        if bytes != r.rgba.len() || !self.admit_texture(r.request, bytes) {
+        // Once another view has uploaded the raster, its pixels are in that texture.
+        if (shared.is_none() && bytes != r.rgba.len()) || !self.admit_texture(request, bytes) {
             return 0;
         }
-        // The length was checked above, so the renderer's buffer becomes the texture data as is.
-        let img = texture_image([r.width as usize, r.height as usize], r.rgba);
-        if let Some(t) = r.request.tile {
-            let key = (page, r.request.tag, t.x, t.y);
-            let tex = ctx.load_texture(format!("tile-{:?}-{page}-{}-{}", self.id, t.x, t.y), img, TextureOptions::LINEAR);
+        let mut uploaded = 0;
+        let mut texture = |name: String, gray: bool| match shared {
+            Some(tex) => tex.clone(),
+            None => {
+                // The length was checked above, so the renderer's buffer becomes the texture data
+                // as is.
+                let img = texture_image([r.width as usize, r.height as usize], std::mem::take(&mut r.rgba));
+                uploaded = bytes;
+                shared.insert(ctx.load_texture(name, if gray { grayscale(img) } else { img }, TextureOptions::LINEAR)).clone()
+            }
+        };
+        if let Some(t) = request.tile {
+            let key = (page, request.tag, t.x, t.y);
+            let tex = texture(format!("tile-{:?}-{page}-{}-{}", self.id, t.x, t.y), false);
             self.tiles.insert(key, tex);
             self.stale_tiles.remove(&key);
             if !self.stale_tiles.iter().any(|k| k.0 == page) {
@@ -757,23 +838,19 @@ impl DocView {
             if !self.page_out_of_date(page) {
                 self.text_background.page_received(page);
             }
-        } else if r.request.tag & PRINT_TAG != 0 {
-            let tex = ctx.load_texture(
-                format!("print-{:?}-{page}", self.id),
-                if r.request.tag & GRAYSCALE_TAG != 0 { grayscale(img) } else { img },
-                TextureOptions::LINEAR,
-            );
-            self.print_pages.insert(page, (r.request.tag, tex));
-        } else if r.request.tag & GRID_TAG != 0 {
-            let tex = ctx.load_texture(format!("grid-{:?}-{page}", self.id), img, TextureOptions::LINEAR);
-            self.grid_pages.insert(page, (r.width, tex));
-        } else if r.request.tag & THUMB_TAG != 0 {
-            let tex = ctx.load_texture(format!("thumb-{:?}-{page}", self.id), img, TextureOptions::LINEAR);
-            self.thumbs.insert(page, PageTex { tag: r.request.tag, tex });
+        } else if request.tag & PRINT_TAG != 0 {
+            let tex = texture(format!("print-{:?}-{page}", self.id), request.tag & GRAYSCALE_TAG != 0);
+            self.print_pages.insert(page, (request.tag, tex));
+        } else if request.tag & GRID_TAG != 0 {
+            let tex = texture(format!("grid-{:?}-{page}", self.id), false);
+            self.grid_pages.insert(page, (width, tex));
+        } else if request.tag & THUMB_TAG != 0 {
+            let tex = texture(format!("thumb-{:?}-{page}", self.id), false);
+            self.thumbs.insert(page, PageTex { tag: request.tag, tex });
             self.stale_thumbs.remove(&page);
         } else {
-            let tex = ctx.load_texture(format!("page-{:?}-{page}", self.id), img, TextureOptions::LINEAR);
-            self.pages.insert(page, PageTex { tag: r.request.tag, tex });
+            let tex = texture(format!("page-{:?}-{page}", self.id), false);
+            self.pages.insert(page, PageTex { tag: request.tag, tex });
             self.signature_drag.page_received(page);
             self.move_background.page_received(page);
             if !self.page_out_of_date(page) {
@@ -785,7 +862,7 @@ impl DocView {
                 self.forms.unbaked.retain(|(_, p)| *p != page);
             }
         }
-        bytes
+        uploaded
     }
 
     /// Check real dimensions before conversion, including stale textures kept during edits.
@@ -878,39 +955,56 @@ impl DocView {
 /// Take a bounded batch of finished renders from `pool` and hand each to `receive`, which
 /// returns the bytes it uploaded: at most a few results, one frame's upload allowance, and 4 ms
 /// a frame.
-fn receive_batch(pool: &RenderPool, mut receive: impl FnMut(pidf_render::RenderedPage) -> usize) {
+/// Takes at most a frame's worth of results from `pool`; whether it stopped at that limit rather
+/// than for want of results, so that more may be waiting.
+fn receive_batch(pool: &RenderPool, mut receive: impl FnMut(pidf_render::RenderedPage) -> usize) -> bool {
     let budget = if pool.is_inline() { 1 } else { RESULTS_PER_FRAME };
     let mut uploaded = 0usize;
     #[cfg(not(target_arch = "wasm32"))]
     let started = std::time::Instant::now();
     for _ in 0..budget {
-        let Some(r) = pool.try_recv() else { break };
+        let Some(r) = pool.try_recv() else { return false };
         uploaded = uploaded.saturating_add(receive(r));
         // One whole-page upload may exceed the frame allowance; it must still progress.
         if uploaded >= UPLOAD_BYTES_PER_FRAME {
-            break;
+            return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if started.elapsed() >= std::time::Duration::from_millis(4) {
-            break;
+            return true;
         }
     }
+    true
 }
 
-/// A copy of a render result, for a second view of the document that asked for the same request
-/// (split view). Not `Clone` on purpose: page rasters are large, and this is the one place they
-/// are copied.
-fn copy_result(r: &pidf_render::RenderedPage) -> pidf_render::RenderedPage {
-    pidf_render::RenderedPage {
-        request: r.request,
-        width: r.width,
-        height: r.height,
-        rgba: r.rgba.clone(),
-        error: r.error.clone(),
-        text: r.text.clone(),
-        glyphs: r.glyphs.clone(),
-        warnings: r.warnings.clone(),
-        millis: r.millis,
+/// How long a view waiting for renders goes without a frame at most (F-07). Finished renders
+/// wake the UI themselves ([`install_repaint_callback`]), so no frame is needed for them. But
+/// while pages wait, a frame now and then is: the watchdog that gives up on a stuck render runs
+/// only when the UI takes results (`RenderPool::try_recv`), and the "Still rendering" notice
+/// (after 6 s of waiting, `draw_page`) is drawn only by a frame. Without this, a page that took
+/// 20 s showed the notice only when it finished, and a stuck render was never given up on. At
+/// 1 s the notice comes at most a second late; the 30 ms polling it replaces ran about 33 frames
+/// a second for as long as any page waited.
+pub(crate) const PENDING_REPAINT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Has `pool` ask for a frame whenever a result is ready (once per pool). The notification holds
+/// only the egui context, never a view: after the document's view is closed, a late one asks for
+/// one frame, which finds no pool to take from.
+fn install_repaint_callback(ctx: &egui::Context, pool: &RenderPool) {
+    pool.ensure_on_ready(|| {
+        let ctx = ctx.clone();
+        Arc::new(move || ctx.request_repaint())
+    });
+}
+
+/// Asks for the frames rendering needs: at once when results may be left over (`more`) or the
+/// pool renders on this thread (inline, as on the web, one page a frame, so no notification ever
+/// comes); otherwise, while pages are `waiting`, [`PENDING_REPAINT`] after this one. Idle, none.
+fn schedule_render_repaint(ctx: &egui::Context, pool: &RenderPool, waiting: bool, more: bool) {
+    if more || (waiting && pool.is_inline()) {
+        ctx.request_repaint();
+    } else if waiting {
+        ctx.request_repaint_after(PENDING_REPAINT);
     }
 }
 

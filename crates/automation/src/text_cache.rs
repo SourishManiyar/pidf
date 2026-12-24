@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
 use pidf_engine::DocId;
-use pidf_render::{PageText, TextGlyph};
+use pidf_render::PageText;
 
 const BYTE_BUDGET: usize = 64 * 1024 * 1024;
 // Also bound bookkeeping for documents with thousands of empty pages.
@@ -12,7 +12,8 @@ const PAGE_BUDGET: usize = 4096;
 type Key = (DocId, usize);
 
 struct Cached {
-    version: Weak<Vec<u8>>,
+    /// The document's working bytes the text is of: the buffer (weak) and the part of it.
+    version: (Weak<Vec<u8>>, std::ops::Range<usize>),
     text: Arc<PageText>,
     bytes: usize,
     stamp: u64,
@@ -37,11 +38,17 @@ impl TextCache {
         Self { pages: HashMap::new(), order: BTreeMap::new(), clock: 0, bytes: 0, budget }
     }
 
-    pub(super) fn prepare(&mut self, id: DocId, bytes: &Arc<Vec<u8>>) {
-        let version = Arc::downgrade(bytes);
+    pub(super) fn prepare(&mut self, id: DocId, bytes: &pidf_cos::Bytes) {
+        let version = Arc::downgrade(bytes.buffer());
         // At most PAGE_BUDGET entries, independent of the document's page count. Weak pointers
-        // distinguish revisions without keeping an obsolete PDF byte buffer alive.
-        let stale: Vec<_> = self.pages.iter().filter(|(key, page)| key.0 == id && !page.version.ptr_eq(&version)).map(|(key, _)| *key).collect();
+        // distinguish revisions without keeping an obsolete PDF byte buffer alive. A working file
+        // may be the first part of a larger buffer, so the part counts too.
+        let stale: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|(key, page)| key.0 == id && !(page.version.0.ptr_eq(&version) && page.version.1 == bytes.range()))
+            .map(|(key, _)| *key)
+            .collect();
         for key in stale {
             self.remove_page(key);
         }
@@ -81,7 +88,7 @@ impl TextCache {
         Some(entry.text.clone())
     }
 
-    pub(super) fn insert(&mut self, id: DocId, page: usize, version: &Arc<Vec<u8>>, text: Arc<PageText>) {
+    pub(super) fn insert(&mut self, id: DocId, page: usize, version: &pidf_cos::Bytes, text: Arc<PageText>) {
         let bytes = retained_bytes(&text);
         self.remove_page((id, page));
         // An oversized page is usable by this call, but never retained by the cache.
@@ -93,7 +100,7 @@ impl TextCache {
             self.remove_page(*key);
         }
         let stamp = self.stamp();
-        self.pages.insert((id, page), Cached { version: Arc::downgrade(version), text, bytes, stamp });
+        self.pages.insert((id, page), Cached { version: (Arc::downgrade(version.buffer()), version.range()), text, bytes, stamp });
         self.order.insert(stamp, (id, page));
         self.bytes += bytes;
     }
@@ -111,12 +118,7 @@ impl TextCache {
 
 // Estimate owned allocations, including spare capacity; bookkeeping has its own page-count cap.
 fn retained_bytes(text: &PageText) -> usize {
-    let arrays = std::mem::size_of::<PageText>()
-        .saturating_add(2 * std::mem::size_of::<usize>())
-        .saturating_add(text.glyphs.capacity().saturating_mul(std::mem::size_of::<TextGlyph>()))
-        .saturating_add(text.line_of.capacity().saturating_mul(std::mem::size_of::<u32>()))
-        .saturating_add(text.space_before.capacity().saturating_mul(std::mem::size_of::<bool>()));
-    text.glyphs.iter().fold(arrays, |sum, glyph| sum.saturating_add(glyph.text.capacity()))
+    std::mem::size_of::<PageText>().saturating_add(2 * std::mem::size_of::<usize>()).saturating_add(text.heap_bytes())
 }
 
 #[cfg(test)]
@@ -126,16 +128,15 @@ mod tests {
     #[test]
     fn budget_counts_owned_capacity_and_lru_is_shared_across_documents() {
         let mut text = PageText::default();
+        text.text.reserve(1000);
         text.glyphs.reserve(32);
         text.line_of.reserve(48);
         text.space_before.reserve(64);
-        let mut word = String::with_capacity(1000);
-        word.push('a');
-        text.glyphs.push(TextGlyph { text: word, rect: [0.0; 4], quad: [[0.0; 2]; 4], direction: [1.0, 0.0] });
+        text.push_glyph("a", [0.0; 4], [[0.0; 2]; 4], [1.0, 0.0], 0, false);
         let cost = retained_bytes(&text);
-        assert!(cost >= 32 * std::mem::size_of::<TextGlyph>() + 48 * 4 + 64 + 1000);
+        assert!(cost >= 32 * std::mem::size_of::<pidf_render::TextGlyph>() + 48 * 4 + 64 + 1000);
         let text = Arc::new(text);
-        let version = Arc::new(vec![1]);
+        let version = pidf_cos::Bytes::from(vec![1]);
         let mut cache = TextCache::new(cost * 2);
         cache.insert(DocId(1), 0, &version, text.clone());
         cache.insert(DocId(2), 0, &version, text.clone());
@@ -145,19 +146,27 @@ mod tests {
         assert_eq!(cache.bytes, 2 * cost);
         cache.insert(DocId(1), 0, &version, text.clone());
         assert_eq!(cache.bytes, 2 * cost, "replacement does not double-count");
-        let next_version = Arc::new(vec![1]);
+        let next_version = pidf_cos::Bytes::from(vec![1]);
         cache.prepare(DocId(1), &next_version);
         assert!(cache.get(DocId(1), 0).is_none(), "equal bytes in a new Arc are a new version");
+        // A working file inside a larger buffer (its display copy's) is a version of its own.
+        let shared = Arc::new(vec![1, 2]);
+        let whole = pidf_cos::Bytes::from(shared.clone());
+        cache.insert(DocId(1), 0, &whole, text.clone());
+        cache.prepare(DocId(1), &whole);
+        assert!(cache.get(DocId(1), 0).is_some(), "the same bytes");
+        cache.prepare(DocId(1), &pidf_cos::Bytes::prefix(shared, 1).unwrap());
+        assert!(cache.get(DocId(1), 0).is_none(), "the first part of the same buffer is other bytes");
         assert_eq!(cache.bytes, cost);
         cache.remove(&DocId(3));
         assert_eq!((cache.bytes, cache.len(), cache.order.len()), (0, 0, 0));
-        assert_eq!(Arc::strong_count(&version), 1, "the cache never retains a PDF byte buffer");
+        assert_eq!(Arc::strong_count(version.buffer()), 1, "the cache never retains a PDF byte buffer");
     }
 
     #[test]
     fn oversized_pages_bypass_cache_and_empty_pages_have_a_bookkeeping_limit() {
         let text = Arc::new(PageText::default());
-        let version = Arc::new(vec![]);
+        let version = pidf_cos::Bytes::from(Vec::new());
         let cost = retained_bytes(&text);
         let mut tiny = TextCache::new(cost - 1);
         tiny.insert(DocId(1), 0, &version, text.clone());

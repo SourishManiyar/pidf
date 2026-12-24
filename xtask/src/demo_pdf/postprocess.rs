@@ -1,7 +1,7 @@
 //! Post-processing of Chrome's PDF: everything a browser cannot emit.
 
+use crate::pdfdoc::{Dictionary, Document, Object, ObjectId, Put, dictionary, literal, plain_stream, stream};
 use anyhow::{Context, Result, bail};
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 
 use super::annots::{Annotator, Kind, Rect, embedded_file};
 use super::form::{self, FormInputs};
@@ -61,13 +61,13 @@ pub fn enhance(doc: &mut Document, now: Stamp) -> Result<Summary> {
             seen.push(uri.clone());
             let kind_str = uri[MARKER_PREFIX.len()..].split('/').next().unwrap_or_default();
             let kind = Kind::from_marker(kind_str).with_context(|| format!("unknown annotation marker {uri} on page {}", index + 1))?;
-            let struct_parent = doc.get_dictionary(id)?.get(b"StructParent").ok().cloned();
+            let struct_parent = doc.get_dictionary(id)?.get(b"StructParent").cloned();
             let built = annotator.build(doc, page, id, kind, r);
             let mut dict = built.dict;
             if let Some(sp) = struct_parent {
-                dict.set("StructParent", sp);
+                dict.put("StructParent", sp);
             }
-            doc.objects.insert(id, Object::Dictionary(dict));
+            doc.objects.insert(id, Object::Dict(dict));
             keep.push(id);
             annotation_count += 1 + built.extra.len();
             extra.extend(built.extra);
@@ -107,7 +107,7 @@ pub fn enhance(doc: &mut Document, now: Stamp) -> Result<Summary> {
     add_watermark(doc, pages[PAGE_REVIEW], ocg_draft, &fonts)?;
 
     // 3. Appended AcroForm page.
-    let pages_root = doc.catalog()?.get(b"Pages")?.as_reference()?;
+    let pages_root = doc.catalog()?.reference(b"Pages").context("the catalog has no /Pages")?;
     let form_page = form::build(
         doc,
         &mut annotator,
@@ -115,9 +115,12 @@ pub fn enhance(doc: &mut Document, now: Stamp) -> Result<Summary> {
     );
     {
         let root = doc.get_dictionary_mut(pages_root)?;
-        let count = root.get(b"Count")?.as_i64()?;
-        root.get_mut(b"Kids")?.as_array_mut()?.push(Object::Reference(form_page.page));
-        root.set("Count", count + 1);
+        let count = root.int(b"Count").context("the page tree has no /Count")?;
+        match root.get_mut(b"Kids") {
+            Some(Object::Array(kids)) => kids.push(Object::Ref(form_page.page)),
+            _ => bail!("the page tree's /Kids is not an array"),
+        }
+        root.put("Count", count + 1);
     }
     annotation_count += 3; // two links and a note (the rest are widgets)
     let field_count = form_page.fields.len();
@@ -132,25 +135,25 @@ pub fn enhance(doc: &mut Document, now: Stamp) -> Result<Summary> {
     // 5. Embedded file, metadata and catalog entries.
     let csv = include_str!("../../../assets/demo/showcase-data.csv");
     let csv_spec = embedded_file(doc, "showcase-data.csv", "text/csv", csv.as_bytes(), "Sample data behind the charts on page 7", &now);
-    doc.get_dictionary_mut(csv_spec)?.set("AFRelationship", "Data");
+    doc.get_dictionary_mut(csv_spec)?.put("AFRelationship", "Data");
     add_embedded_file_name(doc, "showcase-data.csv", csv_spec)?;
 
     let producer = producer(doc);
     let info = doc.add_object(info_dict(&producer, &now));
-    doc.trailer.set("Info", info);
-    let xmp_stream = Stream::new(dictionary! { "Type" => "Metadata", "Subtype" => "XML" }, xmp(&producer, &now).into_bytes());
-    let xmp = doc.add_object(xmp_stream.with_compression(false));
+    doc.trailer.put("Info", info);
+    // Uncompressed, so the metadata stays readable as text.
+    let xmp = doc.add_object(plain_stream(dictionary! { "Type" => "Metadata", "Subtype" => "XML" }, xmp(&producer, &now).into_bytes()));
 
     let catalog = doc.catalog_mut()?;
-    catalog.set("Metadata", xmp);
-    catalog.set("AcroForm", acroform);
-    catalog.set("PageMode", "UseOutlines");
-    catalog.set("ViewerPreferences", dictionary! { "DisplayDocTitle" => true });
-    catalog.set("AF", vec![Object::Reference(csv_spec)]);
-    if !catalog.has(b"Lang") {
-        catalog.set("Lang", Object::string_literal("en-US"));
+    catalog.put("Metadata", xmp);
+    catalog.put("AcroForm", acroform);
+    catalog.put("PageMode", "UseOutlines");
+    catalog.put("ViewerPreferences", dictionary! { "DisplayDocTitle" => true });
+    catalog.put("AF", vec![Object::Ref(csv_spec)]);
+    if !catalog.contains(b"Lang") {
+        catalog.put("Lang", literal("en-US"));
     }
-    catalog.set(
+    catalog.put(
         "PageLabels",
         dictionary! {
             "Nums" => vec![
@@ -160,20 +163,20 @@ pub fn enhance(doc: &mut Document, now: Stamp) -> Result<Summary> {
             ],
         },
     );
-    catalog.set(
+    catalog.put(
         "OCProperties",
         dictionary! {
-            "OCGs" => vec![Object::Reference(ocg_draft), Object::Reference(ocg_notes)],
+            "OCGs" => vec![Object::Ref(ocg_draft), Object::Ref(ocg_notes)],
             "D" => dictionary! {
                 "Name" => text("Showcase layers"),
                 "Creator" => text(CREATOR),
                 "BaseState" => "ON",
-                "ON" => vec![Object::Reference(ocg_draft)],
-                "OFF" => vec![Object::Reference(ocg_notes)],
-                "Order" => vec![Object::Reference(ocg_draft), Object::Reference(ocg_notes)],
+                "ON" => vec![Object::Ref(ocg_draft)],
+                "OFF" => vec![Object::Ref(ocg_notes)],
+                "Order" => vec![Object::Ref(ocg_draft), Object::Ref(ocg_notes)],
                 "AS" => vec![
-                    dictionary! { "Event" => "Print", "Category" => vec![name("Print")], "OCGs" => vec![Object::Reference(ocg_notes)] }.into(),
-                    dictionary! { "Event" => "View", "Category" => vec![name("View")], "OCGs" => vec![Object::Reference(ocg_notes)] }.into(),
+                    dictionary! { "Event" => "Print", "Category" => vec![name("Print")], "OCGs" => vec![Object::Ref(ocg_notes)] }.into(),
+                    dictionary! { "Event" => "View", "Category" => vec![name("View")], "OCGs" => vec![Object::Ref(ocg_notes)] }.into(),
                 ],
             },
         },
@@ -185,25 +188,27 @@ pub fn enhance(doc: &mut Document, now: Stamp) -> Result<Summary> {
 /// If `id` is one of Chrome's link annotations pointing at a marker URI, return it with its rect.
 fn marker_link(doc: &Document, id: ObjectId) -> Option<(String, Rect)> {
     let dict = doc.get_dictionary(id).ok()?;
-    if dict.get(b"Subtype").and_then(Object::as_name).ok()? != b"Link" {
+    if dict.name(b"Subtype")? != b"Link" {
         return None;
     }
-    let action = dict.get_deref(b"A", doc).and_then(Object::as_dict).ok()?;
-    let uri = action.get_deref(b"URI", doc).and_then(Object::as_str).ok()?;
+    let action = doc.dict_of(dict.get(b"A")?)?;
+    let uri = &doc.deref(action.get(b"URI")?).as_string()?.bytes;
     let uri = String::from_utf8_lossy(uri).into_owned();
     if !uri.starts_with(MARKER_PREFIX) {
         return None;
     }
-    let r = Rect::from_obj(dict.get(b"Rect").ok()?)?;
+    let r = Rect::from_obj(dict.get(b"Rect")?)?;
     Some((uri, r))
 }
 
 fn page_annots(doc: &Document, page: ObjectId) -> Result<Vec<ObjectId>> {
     let dict = doc.get_dictionary(page)?;
-    let Ok(obj) = dict.get_deref(b"Annots", doc) else {
-        return Ok(Vec::new());
+    let obj = match dict.get(b"Annots").map(|a| doc.deref(a)) {
+        None | Some(Object::Null) => return Ok(Vec::new()),
+        Some(obj) => obj,
     };
-    Ok(obj.as_array()?.iter().filter_map(|o| o.as_reference().ok()).collect())
+    let items = obj.as_array().with_context(|| format!("page {page}: /Annots is not an array"))?;
+    Ok(items.iter().filter_map(Object::as_ref).collect())
 }
 
 fn set_page_annots(doc: &mut Document, page: ObjectId, annots: Vec<ObjectId>) -> Result<()> {
@@ -211,49 +216,54 @@ fn set_page_annots(doc: &mut Document, page: ObjectId, annots: Vec<ObjectId>) ->
     if annots.is_empty() {
         dict.remove(b"Annots");
     } else {
-        dict.set("Annots", annots.into_iter().map(Object::Reference).collect::<Vec<_>>());
-        dict.set("Tabs", "S");
+        dict.put("Annots", annots.into_iter().map(Object::Ref).collect::<Vec<_>>());
+        dict.put("Tabs", "S");
     }
     Ok(())
 }
 
 /// Mutable access to a page's own `/Resources` dictionary (direct or indirect).
 fn resources_mut(doc: &mut Document, page: ObjectId) -> Result<&mut Dictionary> {
-    match doc.get_dictionary(page)?.get(b"Resources").ok().cloned() {
-        Some(Object::Reference(id)) => Ok(doc.get_dictionary_mut(id)?),
-        Some(Object::Dictionary(_)) => Ok(doc.get_dictionary_mut(page)?.get_mut(b"Resources")?.as_dict_mut()?),
-        _ => {
-            let page_dict = doc.get_dictionary_mut(page)?;
-            page_dict.set("Resources", Dictionary::new());
-            Ok(page_dict.get_mut(b"Resources")?.as_dict_mut()?)
-        }
+    if let Some(Object::Ref(id)) = doc.get_dictionary(page)?.get(b"Resources").cloned() {
+        return doc.get_dictionary_mut(id);
+    }
+    let page_dict = doc.get_dictionary_mut(page)?;
+    if !matches!(page_dict.get(b"Resources"), Some(Object::Dict(_))) {
+        page_dict.put("Resources", Dictionary::new());
+    }
+    match page_dict.get_mut(b"Resources") {
+        Some(Object::Dict(d)) => Ok(d),
+        _ => bail!("page {page}: /Resources is not a dictionary"),
     }
 }
 
 /// Insert `key => value` into the `category` sub-dictionary of a page's resources.
 fn add_resource(doc: &mut Document, page: ObjectId, category: &str, key: &str, value: Object) -> Result<()> {
     let indirect = match resources_mut(doc, page)?.get(category.as_bytes()) {
-        Ok(Object::Reference(id)) => Some(*id),
+        Some(Object::Ref(id)) => Some(*id),
         _ => None,
     };
     let sub = match indirect {
         Some(id) => doc.get_dictionary_mut(id)?,
         None => {
             let res = resources_mut(doc, page)?;
-            if !res.has(category.as_bytes()) {
-                res.set(category, Dictionary::new());
+            if !res.contains(category.as_bytes()) {
+                res.put(category, Dictionary::new());
             }
-            res.get_mut(category.as_bytes())?.as_dict_mut()?
+            match res.get_mut(category.as_bytes()) {
+                Some(Object::Dict(d)) => d,
+                _ => bail!("page {page}: /{category} is not a dictionary"),
+            }
         }
     };
-    sub.set(key, value);
+    sub.put(key, value);
     Ok(())
 }
 
 /// Wrap the page's existing content in q/Q and append a diagonal "DRAFT" on layer `ocg`.
 fn add_watermark(doc: &mut Document, page: ObjectId, ocg: ObjectId, fonts: &Fonts) -> Result<()> {
-    add_resource(doc, page, "Properties", "PCDraft", Object::Reference(ocg))?;
-    add_resource(doc, page, "Font", "PCDraftFont", Object::Reference(fonts.id(Font::HelvBold)))?;
+    add_resource(doc, page, "Properties", "PCDraft", Object::Ref(ocg))?;
+    add_resource(doc, page, "Font", "PCDraftFont", Object::Ref(fonts.id(Font::HelvBold)))?;
     add_resource(doc, page, "ExtGState", "PCDraftGS", dictionary! { "Type" => "ExtGState", "ca" => 0.09, "CA" => 0.09 }.into())?;
 
     let size = 150.0f32;
@@ -271,33 +281,28 @@ fn add_watermark(doc: &mut Document, page: ObjectId, ocg: ObjectId, fonts: &Font
     c.raw(&format!("BT /PCDraftFont {size} Tf {cos:.4} {sin:.4} {:.4} {cos:.4} {x:.2} {y:.2} Tm (DRAFT) Tj ET", -sin));
     c.raw("EMC EMC").restore();
 
-    let open = doc.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
-    let close = doc.add_object(Stream::new(Dictionary::new(), c.into_bytes()));
-    let mut contents = vec![Object::Reference(open)];
+    let open = doc.add_object(stream(Dictionary::new(), b"q\n"));
+    let close = doc.add_object(stream(Dictionary::new(), c.into_bytes()));
+    let mut contents = vec![Object::Ref(open)];
     let page_dict = doc.get_dictionary(page)?;
-    match page_dict.get(b"Contents")? {
-        Object::Reference(id) => match doc.get_object(*id)? {
+    match page_dict.get(b"Contents").context("the page has no /Contents")? {
+        Object::Ref(id) => match doc.get_object(*id)? {
             Object::Array(items) => contents.extend(items.iter().cloned()),
-            _ => contents.push(Object::Reference(*id)),
+            _ => contents.push(Object::Ref(*id)),
         },
         Object::Array(items) => contents.extend(items.iter().cloned()),
         other => bail!("unexpected /Contents {other:?}"),
     }
-    contents.push(Object::Reference(close));
-    doc.get_dictionary_mut(page)?.set("Contents", contents);
+    contents.push(Object::Ref(close));
+    doc.get_dictionary_mut(page)?.put("Contents", contents);
     Ok(())
 }
 
 /// Keep Chrome's heading-based outline (tidying its titles) and add the form
 /// page next to the other chapters; if Chrome produced none, build one.
 fn extend_outline(doc: &mut Document, pages: &[ObjectId], form_page: ObjectId) -> Result<String> {
-    let dest = |page: ObjectId, top: i64| -> Object { vec![Object::Reference(page), name("XYZ"), 0.into(), top.into(), Object::Null].into() };
-    let existing = doc
-        .catalog()?
-        .get(b"Outlines")
-        .and_then(Object::as_reference)
-        .ok()
-        .filter(|id| doc.get_dictionary(*id).map(|d| d.has(b"First")).unwrap_or(false));
+    let dest = |page: ObjectId, top: i64| -> Object { vec![Object::Ref(page), name("XYZ"), 0.into(), top.into(), Object::Null].into() };
+    let existing = doc.catalog()?.reference(b"Outlines").filter(|id| doc.get_dictionary(*id).is_ok_and(|d| d.contains(b"First")));
 
     let (chapter_parent, description) = match existing {
         Some(root) => {
@@ -306,13 +311,13 @@ fn extend_outline(doc: &mut Document, pages: &[ObjectId], form_page: ObjectId) -
             let mut parent = root;
             for id in items {
                 let dict = doc.get_dictionary_mut(id)?;
-                let title = decode_text(dict.get(b"Title").and_then(Object::as_str).unwrap_or_default());
+                let title = decode_text(dict.get(b"Title").and_then(Object::as_string).map(|s| s.bytes.as_slice()).unwrap_or_default());
                 if title == "Review & Markup" {
-                    parent = dict.get(b"Parent").and_then(Object::as_reference).unwrap_or(root);
+                    parent = dict.reference(b"Parent").unwrap_or(root);
                 }
                 let tidy = tidy_title(&title);
                 if tidy != title {
-                    dict.set("Title", text(&tidy));
+                    dict.put("Title", text(&tidy));
                 }
             }
             (parent, "Chrome headings (tidied) + form page")
@@ -336,7 +341,7 @@ fn extend_outline(doc: &mut Document, pages: &[ObjectId], form_page: ObjectId) -
             for (index, title) in chapters.into_iter().enumerate() {
                 append_outline_item(doc, root, title, dest(pages[index], 792), None)?;
             }
-            doc.catalog_mut()?.set("Outlines", root);
+            doc.catalog_mut()?.put("Outlines", root);
             (root, "built by xtask (Chrome emitted none)")
         }
     };
@@ -345,14 +350,14 @@ fn extend_outline(doc: &mut Document, pages: &[ObjectId], form_page: ObjectId) -
     for (title, top) in [("Contact", 620), ("Preferences", 426), ("Actions & signature", 240)] {
         append_outline_item(doc, form_item, title, dest(form_page, top), None)?;
     }
-    let root = doc.catalog()?.get(b"Outlines")?.as_reference()?;
+    let root = doc.catalog()?.reference(b"Outlines").context("the catalog has no /Outlines")?;
     let total = count_outline(doc, root);
     Ok(format!("{description}, {total} entries"))
 }
 
 /// Every outline item below `node`, depth first.
 fn collect_outline(doc: &Document, node: ObjectId, out: &mut Vec<ObjectId>) {
-    let next = |id: ObjectId, key: &[u8]| doc.get_dictionary(id).ok().and_then(|d| d.get(key).and_then(Object::as_reference).ok());
+    let next = |id: ObjectId, key: &[u8]| doc.get_dictionary(id).ok().and_then(|d| d.reference(key));
     let mut cur = next(node, b"First");
     while let Some(id) = cur {
         out.push(id);
@@ -406,64 +411,67 @@ fn tidy_title(title: &str) -> String {
 /// Append a child item to outline node `parent`, updating First/Last and the
 /// /Count of every open ancestor.
 fn append_outline_item(doc: &mut Document, parent: ObjectId, title: &str, dest: Object, color: Option<Object>) -> Result<ObjectId> {
-    let last = doc.get_dictionary(parent)?.get(b"Last").and_then(Object::as_reference).ok();
+    let last = doc.get_dictionary(parent)?.reference(b"Last");
     let mut item = dictionary! { "Title" => text(title), "Parent" => parent, "Dest" => dest };
     if let Some(color) = color {
-        item.set("C", color);
-        item.set("F", 2); // bold
+        item.put("C", color);
+        item.put("F", 2); // bold
     }
     if let Some(last) = last {
-        item.set("Prev", last);
+        item.put("Prev", last);
     }
     let id = doc.add_object(item);
     if let Some(last) = last {
-        doc.get_dictionary_mut(last)?.set("Next", id);
+        doc.get_dictionary_mut(last)?.put("Next", id);
     }
     let p = doc.get_dictionary_mut(parent)?;
     if last.is_none() {
-        p.set("First", id);
+        p.put("First", id);
     }
-    p.set("Last", id);
+    p.put("Last", id);
 
     // Open nodes count visible descendants (positive); a closed node's negative
     // count grows in magnitude and hides the change from its ancestors.
     let mut node = Some(parent);
     while let Some(n) = node {
         let d = doc.get_dictionary_mut(n)?;
-        let count = d.get(b"Count").and_then(Object::as_i64).unwrap_or(0);
+        let count = d.int(b"Count").unwrap_or(0);
         if count < 0 {
-            d.set("Count", count - 1);
+            d.put("Count", count - 1);
             break;
         }
-        d.set("Count", count + 1);
-        node = d.get(b"Parent").and_then(Object::as_reference).ok();
+        d.put("Count", count + 1);
+        node = d.reference(b"Parent");
     }
     Ok(id)
 }
 
 fn count_outline(doc: &Document, node: ObjectId) -> usize {
     let mut n = 0;
-    let mut cur = doc.get_dictionary(node).ok().and_then(|d| d.get(b"First").and_then(Object::as_reference).ok());
+    let mut cur = doc.get_dictionary(node).ok().and_then(|d| d.reference(b"First"));
     while let Some(id) = cur {
         n += 1 + count_outline(doc, id);
-        cur = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Next").and_then(Object::as_reference).ok());
+        cur = doc.get_dictionary(id).ok().and_then(|d| d.reference(b"Next"));
     }
     n
 }
 
 fn add_embedded_file_name(doc: &mut Document, file_name: &str, spec: ObjectId) -> Result<()> {
-    let names_ref = doc.catalog()?.get(b"Names").and_then(Object::as_reference).ok();
+    let names_ref = doc.catalog()?.reference(b"Names");
     let names: &mut Dictionary = match names_ref {
         Some(id) => doc.get_dictionary_mut(id)?,
         None => {
             let catalog = doc.catalog_mut()?;
-            if !catalog.has(b"Names") {
-                catalog.set("Names", Dictionary::new());
+            if !catalog.contains(b"Names") {
+                catalog.put("Names", Dictionary::new());
             }
-            catalog.get_mut(b"Names")?.as_dict_mut()?
+            match catalog.get_mut(b"Names") {
+                Some(Object::Dict(d)) => d,
+                _ => bail!("the catalog's /Names is not a dictionary"),
+            }
         }
     };
-    names.set("EmbeddedFiles", dictionary! { "Names" => vec![Object::string_literal(file_name), Object::Reference(spec)] });
+    names.put("EmbeddedFiles", dictionary! { "Names" => vec![literal(file_name), Object::Ref(spec)] });
     Ok(())
 }
 
@@ -471,13 +479,13 @@ fn add_embedded_file_name(doc: &mut Document, file_name: &str, spec: ObjectId) -
 fn producer(doc: &Document) -> String {
     let chrome = doc
         .trailer
-        .get_deref(b"Info", doc)
-        .and_then(Object::as_dict)
+        .get(b"Info")
+        .and_then(|info| doc.dict_of(info))
         .and_then(|d| d.get(b"Producer"))
-        .and_then(Object::as_str)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .unwrap_or_else(|_| "Chrome".into());
-    format!("{chrome}; lopdf 0.45 via pidf xtask")
+        .and_then(|p| doc.deref(p).as_string())
+        .map(|s| String::from_utf8_lossy(&s.bytes).into_owned())
+        .unwrap_or_else(|| "Chrome".into());
+    format!("{chrome}; pidf-cos via pidf xtask")
 }
 
 fn info_dict(producer: &str, now: &Stamp) -> Dictionary {
@@ -488,8 +496,8 @@ fn info_dict(producer: &str, now: &Stamp) -> Dictionary {
         "Keywords" => text(&KEYWORDS.join(", ")),
         "Creator" => text(CREATOR),
         "Producer" => text(producer),
-        "CreationDate" => Object::string_literal(now.pdf.clone()),
-        "ModDate" => Object::string_literal(now.pdf.clone()),
+        "CreationDate" => literal(now.pdf.clone()),
+        "ModDate" => literal(now.pdf.clone()),
     }
 }
 

@@ -18,12 +18,17 @@ pub struct Document {
     pub id: DocId,
     pub name: String,
     pub path: Option<String>,
-    /// The working file: what Save writes.
-    pub bytes: Arc<Vec<u8>>,
+    /// The working file: what Save writes. Its own buffer, or the first part of the display
+    /// copy's (`display`), which then holds the working file followed by an update that draws
+    /// for display only, so an edit copies the file once rather than twice
+    /// ([`pidf_cos::write_incremental_with_display`]). Read it as a slice, never through
+    /// [`pidf_cos::Bytes::buffer`], which may hold more.
+    pub bytes: pidf_cos::Bytes,
     /// What is displayed (the page view, `page_render`, page images): `bytes`, plus what is drawn
     /// for display only ([`display_bytes`]): appearances for comments that have none, and the
-    /// states of named-layer signatures. Never saved.
-    pub display: Arc<Vec<u8>>,
+    /// states of named-layer signatures. Never saved. Either `bytes` itself or a buffer of its
+    /// own, which may begin with `bytes`.
+    pub display: pidf_cos::Bytes,
     pub info: DocInfo,
     pub renderer: RenderPool,
     /// The password the document was opened with (needed to read attachments, etc.).
@@ -35,6 +40,8 @@ pub struct Document {
     /// The generation last handed out by `autosave_snapshots`, or another one when storing that
     /// snapshot failed (`autosave_failed`), so it is due again.
     pub(crate) snapshot_generation: u64,
+    /// A save of it runs ([`crate::Session::begin_save`]): it is read-only until it ends.
+    pub(crate) saving: bool,
     /// Why the document cannot be edited (e.g. encryption), if so.
     pub read_only_reason: Option<String>,
     /// Interactive form fields of the current state (empty without a form).
@@ -248,6 +255,16 @@ pub(crate) fn undrawn_notices(prev: &pidf_cos::Document, next: &pidf_cos::Docume
 }
 
 impl Document {
+    /// The decoded bytes of the attachment `att`, read through the open document (no copy of the
+    /// file, no second parse); a document opened without one (read-only) reads them from its
+    /// file, as it opened.
+    pub fn attachment_data(&self, att: &pidf_render::Attachment) -> Result<Vec<u8>, String> {
+        match &self.editor {
+            Some(editor) => pidf_render::attachment_data_from(&editor.cos, att),
+            None => pidf_render::attachment_data(&self.bytes, self.password.as_deref(), att),
+        }
+    }
+
     /// The places the last edit's applied redactions left that still hold the removed text
     /// ([`EditNotice::RedactionElsewhere`]), or `None` when there are none or the last edit
     /// applied none.
@@ -306,6 +323,12 @@ impl Document {
         self.editor.as_ref().and_then(|e| pidf_edit::page_images(&e.cos, page).ok()).unwrap_or_default()
     }
 
+    /// Edit a PDF: the images `page` draws (0-based), as one shared slice, for callers that keep
+    /// them across frames and hand them out without copying (Edit text & images).
+    pub fn page_images_shared(&self, page: usize) -> Arc<[pidf_edit::PageImage]> {
+        Arc::from(self.page_images(page))
+    }
+
     /// Mixed editable objects on one page. Source inventories are zero-based and added items
     /// appear once. Rectangles are user-space points, independent of the viewer's zoom.
     pub fn editable_objects(&self, page: usize) -> Result<Vec<EditableObject>, String> {
@@ -354,7 +377,13 @@ impl Document {
 
     /// Edit a PDF ▸ Edit text: the paragraphs on `page` (0-based).
     pub fn text_blocks(&self, page: usize) -> Vec<pidf_edit::TextBlock> {
-        self.editor.as_ref().and_then(|e| e.text_blocks(page).ok()).map(|b| b.as_ref().clone()).unwrap_or_default()
+        self.text_blocks_shared(page).to_vec()
+    }
+
+    /// Edit a PDF ▸ Edit text: the paragraphs on `page` (0-based), as the editor's cached shared
+    /// slice: no copy when the page is unchanged since they were last read.
+    pub fn text_blocks_shared(&self, page: usize) -> Arc<[pidf_edit::TextBlock]> {
+        self.editor.as_ref().and_then(|e| e.text_blocks(page).ok()).unwrap_or_else(|| Arc::from([]))
     }
 
     /// Saved measurement annotations, calculated from their geometry and PDF scales, plus
@@ -541,6 +570,12 @@ impl Document {
         self.editor.as_ref().map(|e| pidf_organize::initial_view(&e.cos)).unwrap_or_default()
     }
 
+    /// A save of this document is running ([`crate::Session::begin_save`]): it can't be changed
+    /// until the save ends.
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
     /// Signed: at least one signature field holds a signature.
     pub fn is_signed(&self) -> bool {
         self.signatures.iter().any(|s| s.signed)
@@ -574,7 +609,7 @@ impl Document {
 
     /// What Undo would undo, in parts, for an interface that says it in another language.
     pub fn undo_label(&self) -> Option<&Label> {
-        self.editor.as_ref().and_then(|e| e.undo.last()).map(|(l, ..)| l)
+        self.editor.as_ref().and_then(|e| e.undo.back()).map(|(l, ..)| l)
     }
 
     /// What Redo would redo, in parts.
@@ -822,7 +857,7 @@ impl Document {
     /// The file as last opened or saved, without unsaved edits: what an incremental save appends
     /// to. This stays that file when undo has restored an older snapshot.
     pub fn saved_bytes(&self) -> Arc<Vec<u8>> {
-        self.editor.as_ref().map_or_else(|| self.bytes.clone(), |e| e.saved.clone())
+        self.editor.as_ref().map_or_else(|| own_buffer(&self.bytes), |e| e.saved.clone())
     }
 
     /// Notes about damage repaired while opening (Document Properties ▸ Advanced, notices).
@@ -860,44 +895,100 @@ pub(crate) fn is_placeholder_title(title: &str) -> bool {
 /// copy that cannot be written takes its marks with it.
 pub(crate) fn display_bytes(
     editor: Option<&mut Editor>,
-    bytes: &Arc<Vec<u8>>,
+    bytes: &pidf_cos::Bytes,
     signatures: &mut [SignatureInfo],
     captions: &StatusCaptions,
-) -> Arc<Vec<u8>> {
+) -> pidf_cos::Bytes {
+    display_bytes_then(editor, bytes, signatures, captions, || {})
+}
+
+/// [`display_bytes`], calling `before_copy` once a copy is to be written, before it is: a caller
+/// holding something only the working file's bytes can use (the renderer's parse of them, on
+/// open) lets go of it there, so it isn't held while the copy is made.
+pub(crate) fn display_bytes_then(
+    editor: Option<&mut Editor>,
+    bytes: &pidf_cos::Bytes,
+    signatures: &mut [SignatureInfo],
+    captions: &StatusCaptions,
+    before_copy: impl FnOnce(),
+) -> pidf_cos::Bytes {
+    display_bytes_shown(editor, bytes, signatures, captions, before_copy).0
+}
+
+/// [`display_bytes_then`], with the document the displayed bytes were written from (the display
+/// copy's, or the editor's when its working file `bytes` is what is displayed): what a render
+/// pool of them compares with the next one to keep its decoded images (`RenderPool::with_basis`).
+/// `None` without an editor.
+pub(crate) fn display_bytes_shown(
+    editor: Option<&mut Editor>,
+    bytes: &pidf_cos::Bytes,
+    signatures: &mut [SignatureInfo],
+    captions: &StatusCaptions,
+    before_copy: impl FnOnce(),
+) -> (pidf_cos::Bytes, Option<pidf_cos::Document>) {
+    let working = editor.as_ref().map(|e| e.cos.clone());
+    match display_copy(editor, signatures, captions, before_copy) {
+        Some((display, shown)) => (display, Some(shown)),
+        None => (bytes.clone(), working),
+    }
+}
+
+/// [`display_bytes_then`] without the working file's bytes: `None` where the working file is what
+/// is displayed (no copy is needed, or it couldn't be written); else the copy and the document it
+/// was written from.
+fn display_copy(
+    editor: Option<&mut Editor>,
+    signatures: &mut [SignatureInfo],
+    captions: &StatusCaptions,
+    before_copy: impl FnOnce(),
+) -> Option<(pidf_cos::Bytes, pidf_cos::Document)> {
     for sig in signatures.iter_mut() {
         sig.verdict_shown = false;
     }
-    let Some(e) = editor else { return bytes.clone() };
+    let e = editor?;
+    let display = display_document(e, signatures, captions)?;
+    before_copy();
+    written_display_copy(e, &display, signatures).map(|bytes| (bytes, display))
+}
+
+/// What the display copy is, as a document: the editor's with appearances drawn for comments and
+/// fields that have none, and the signature states drawn; `None` when nothing is drawn, so the
+/// working file is what is displayed. Signatures whose state is drawn come back marked.
+fn display_document(e: &mut Editor, signatures: &mut [SignatureInfo], captions: &StatusCaptions) -> Option<pidf_cos::Document> {
     let comments = pidf_annot::with_missing_appearances_cached(&e.cos, &mut e.appearances);
     let fields = pidf_forms::with_field_appearances_cached(comments.as_ref().unwrap_or(&e.cos), &mut e.field_appearances);
     if let Some(mut display) = fields.or(comments) {
         // Written whether or not a signature changed: the copy exists for the comments and fields.
         let _ = pidf_sign::show_status_layers(&mut display, signatures, captions);
-        return write_display_copy(e, bytes, &display, signatures);
+        return Some(display);
     }
     // No comment or field needed an appearance, so there is no copy yet: build one only when a
     // signature's state would change it.
     if !pidf_sign::has_status_layers(&e.cos, signatures) {
-        return bytes.clone();
+        return None;
     }
     let mut display = e.cos.clone();
-    if !pidf_sign::show_status_layers(&mut display, signatures, captions) {
-        return bytes.clone();
-    }
-    write_display_copy(e, bytes, &display, signatures)
+    pidf_sign::show_status_layers(&mut display, signatures, captions).then_some(display)
 }
 
 /// Write the display copy, or keep the working file when it cannot be written. The page then
 /// shows the file's own artwork, so the marks are cleared. Losing the copy is a repair, so it is
-/// logged, once however many refreshes lose it again.
+/// logged, once however many refreshes lose it again. (Refreshes use [`written_display_copy`];
+/// this form, with the working file to fall back on, is kept for its tests.)
+#[cfg(test)]
 pub(crate) fn write_display_copy(
     e: &mut Editor,
-    bytes: &Arc<Vec<u8>>,
+    bytes: &pidf_cos::Bytes,
     display: &pidf_cos::Document,
     signatures: &mut [SignatureInfo],
-) -> Arc<Vec<u8>> {
+) -> pidf_cos::Bytes {
+    written_display_copy(e, display, signatures).unwrap_or_else(|| bytes.clone())
+}
+
+/// [`write_display_copy`], `None` for "keep the working file".
+fn written_display_copy(e: &mut Editor, display: &pidf_cos::Document, signatures: &mut [SignatureInfo]) -> Option<pidf_cos::Bytes> {
     match write_incremental(display, &SaveOptions::default()) {
-        Ok(written) => Arc::new(written),
+        Ok(written) => Some(written.into()),
         Err(err) => {
             for sig in signatures.iter_mut() {
                 sig.verdict_shown = false;
@@ -906,9 +997,162 @@ pub(crate) fn write_display_copy(
             if !e.cos.repair_log().contains(&line) {
                 e.cos.note_repair(line);
             }
-            bytes.clone()
+            None
         }
     }
+}
+
+/// The working file of an edit's refresh (`editor`'s document written incrementally, or its bytes
+/// when it has no unsaved change) and what is displayed ([`display_bytes`]), with the signatures
+/// `signatures_of` reads from the working file.
+///
+/// An unsigned document's display copy depends only on its objects, so both are written as one
+/// file, the working file followed by the display copy's own update, where it can be
+/// ([`pidf_cos::write_incremental_with_display`]): the working bytes are then the first part of
+/// the display copy's buffer, and an edit copies the file once (perf audit A1 step 5). Where it
+/// can't (a full save is needed, say), the two are written as before: the working file on a
+/// scoped thread while this one writes the display copy (A1 step 3), joined before this returns.
+/// A signed document draws signature states read from the working file, so its two writes go one
+/// after the other. Each write is guarded (AGENTS.md §4): a panic is an error.
+pub(crate) fn working_and_display(
+    editor: &mut Editor,
+    signed: bool,
+    signatures_of: impl FnOnce(&pidf_cos::Document, &pidf_cos::Bytes) -> Vec<SignatureInfo>,
+    captions: &StatusCaptions,
+) -> Result<Refreshed, EditError> {
+    // Test hook, read here: the write may run on another thread.
+    #[cfg(test)]
+    let panic_in_write = crate::take_refresh_write_panic();
+    let working = |cos: &pidf_cos::Document| -> Result<pidf_cos::Bytes, EditError> {
+        if !cos.is_modified() {
+            return Ok(cos.source_bytes());
+        }
+        #[cfg(test)]
+        assert!(!panic_in_write, "injected panic writing the working file");
+        write_incremental(cos, &SaveOptions::default()).map(pidf_cos::Bytes::from).map_err(|e| EditError::Write(e.to_string()))
+    };
+    let guarded = |cos: &pidf_cos::Document| {
+        guard(|| working(cos)).unwrap_or_else(|m| Err(EditError::Write(format!("writing the file failed unexpectedly ({m})"))))
+    };
+    if signed || !editor.cos.is_modified() {
+        let bytes = guarded(&editor.cos)?;
+        let mut signatures = if signed { signatures_of(&editor.cos, &bytes) } else { Vec::new() };
+        let (display, shown) = display_bytes_shown(Some(editor), &bytes, &mut signatures, captions, || {});
+        return Ok(Refreshed { bytes, display, signatures, shown });
+    }
+    // An unsigned document: no signature to read from the working file, so nothing to draw that
+    // depends on it.
+    let Some(shown) = display_document(editor, &mut [], captions) else {
+        let bytes = guarded(&editor.cos)?;
+        return Ok(Refreshed { display: bytes.clone(), bytes, signatures: Vec::new(), shown: Some(editor.cos.clone()) });
+    };
+    if let Some((bytes, display)) = written_together(
+        &editor.cos,
+        &shown,
+        #[cfg(test)]
+        panic_in_write,
+    )? {
+        return Ok(Refreshed { bytes, display, signatures: Vec::new(), shown: Some(shown) });
+    }
+    // The document the displayed bytes were written from: the copy's, or the working file's when
+    // the copy couldn't be written.
+    let shown_by = |copy: &Option<pidf_cos::Bytes>, working: &pidf_cos::Document| if copy.is_some() { shown.clone() } else { working.clone() };
+    if cfg!(target_arch = "wasm32") {
+        let bytes = guarded(&editor.cos)?;
+        let copy = written_display_copy(editor, &shown, &mut []);
+        let basis = shown_by(&copy, &editor.cos);
+        let display = copy.unwrap_or_else(|| bytes.clone());
+        return Ok(Refreshed { bytes, display, signatures: Vec::new(), shown: Some(basis) });
+    }
+    let cos = editor.cos.clone();
+    let (bytes, display) = std::thread::scope(|scope| {
+        let writer = std::thread::Builder::new().name("pidf-refresh-write".into()).spawn_scoped(scope, move || {
+            #[cfg(test)]
+            crate::record_refresh_write_off_thread();
+            guarded(&cos)
+        });
+        let display = written_display_copy(editor, &shown, &mut []);
+        let bytes = match writer {
+            Ok(handle) => {
+                handle.join().unwrap_or_else(|p| Err(EditError::Write(format!("writing the file failed unexpectedly ({})", panic_text(&p)))))
+            }
+            // No thread to be had: write here, after the copy.
+            Err(_) => guarded(&editor.cos),
+        };
+        (bytes, display)
+    });
+    let bytes = bytes?;
+    let basis = shown_by(&display, &editor.cos);
+    let display = display.unwrap_or_else(|| bytes.clone());
+    Ok(Refreshed { bytes, display, signatures: Vec::new(), shown: Some(basis) })
+}
+
+/// The working file of `cos` and its display copy `shown` (a copy of `cos` with more edits),
+/// written as one file ([`pidf_cos::write_incremental_with_display`]): the working bytes are the
+/// first part of the display copy's buffer. `None` when they can't be written that way, or the
+/// write failed: the caller writes them apart, and reports what goes wrong then. A panic is an
+/// error (AGENTS.md §4).
+pub(crate) fn written_together(
+    cos: &pidf_cos::Document,
+    shown: &pidf_cos::Document,
+    #[cfg(test)] panic_in_write: bool,
+) -> Result<Option<(pidf_cos::Bytes, pidf_cos::Bytes)>, EditError> {
+    let written = guard(|| {
+        #[cfg(test)]
+        assert!(!panic_in_write, "injected panic writing the working file");
+        pidf_cos::write_incremental_with_display(cos, shown)
+    })
+    .map_err(|m| EditError::Write(format!("writing the file failed unexpectedly ({m})")))?;
+    let Ok(Some(written)) = written else { return Ok(None) };
+    let buffer = Arc::new(written.file);
+    let Some(bytes) = pidf_cos::Bytes::prefix(buffer.clone(), written.working_len) else { return Ok(None) };
+    #[cfg(test)]
+    crate::record_refresh_written_together();
+    Ok(Some((bytes, buffer.into())))
+}
+
+/// [`written_together`] for a refresh that draws no signature state: the editor's display
+/// document, and the two written as one file, with that document.
+pub(crate) fn working_and_display_together(
+    e: &mut Editor,
+    captions: &StatusCaptions,
+) -> Option<(pidf_cos::Bytes, pidf_cos::Bytes, pidf_cos::Document)> {
+    if !e.cos.is_modified() {
+        return None;
+    }
+    let shown = display_document(e, &mut [], captions)?;
+    let (bytes, display) = written_together(
+        &e.cos,
+        &shown,
+        #[cfg(test)]
+        false,
+    )
+    .ok()
+    .flatten()?;
+    Some((bytes, display, shown))
+}
+
+/// `bytes` in a buffer of exactly them: their own when they are all of it, else a copy. For
+/// what must hold a file on its own (a saved file), never for the working file of an edit.
+pub(crate) fn own_buffer(bytes: &pidf_cos::Bytes) -> Arc<Vec<u8>> {
+    bytes.owned_buffer()
+}
+
+/// What [`working_and_display`] wrote.
+pub(crate) struct Refreshed {
+    /// The working file.
+    pub(crate) bytes: pidf_cos::Bytes,
+    /// What is displayed: the display copy, or the working file.
+    pub(crate) display: pidf_cos::Bytes,
+    /// The signatures, read from the working file (none for an unsigned document).
+    pub(crate) signatures: Vec<SignatureInfo>,
+    /// The document `display` was written from, for its render pool (`RenderPool::with_basis`).
+    pub(crate) shown: Option<pidf_cos::Document>,
+}
+
+/// A panic's message, for an error.
+fn panic_text(p: &Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<&str>().map(ToString::to_string).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown panic".into())
 }
 
 /// `doc` as the reader shows it: comments without an appearance stream drawn
@@ -1056,8 +1300,9 @@ pub(crate) fn shown_under_redactions(
     }
     let bytes = Arc::new(write_incremental(&shown, &SaveOptions::default()).map_err(|e| EditError::Write(e.to_string()))?);
     // Page geometry comes from the document as it is now written: a page moved earlier in the batch
-    // brings its own size and rotation with it.
-    let pages = pidf_render::inspect(bytes.clone(), password).map_err(|e| EditError::Write(e.to_string()))?.pages;
+    // brings its own size and rotation with it. `shown` is what was written: inspection reads it
+    // rather than opening the bytes again.
+    let pages = pidf_render::inspect_with_cos(bytes.clone(), Some(&shown), password).map_err(|e| EditError::Write(e.to_string()))?.pages;
     // The model counts one entry per `/Kids` entry; the renderer one per page it draws. If they
     // disagree, a mark's index could land on another page's text, and the check cannot confirm
     // the redaction.
@@ -1072,7 +1317,7 @@ pub(crate) fn shown_under_redactions(
         // A page that cannot be read back cannot be confirmed clean.
         let (Some(info), Some(text)) = (pages.get(pi), renderer.render(request).text) else { return Err(RedactError::Unreadable(pi + 1).into()) };
         let rects = rects_of.get(&pi).cloned().unwrap_or_default();
-        for glyph in text.glyphs.iter().filter(|g| !g.text.trim().is_empty()) {
+        for glyph in text.glyphs.iter().filter(|g| !text.glyph_text(g).trim().is_empty()) {
             let [x0, y0, x1, y1] = info.view_rect_to_user(glyph.rect).map(f64::from);
             let area = (x1 - x0) * (y1 - y0);
             if area.is_nan() || area <= 0.0 {

@@ -420,13 +420,16 @@ pub fn parse_indirect(data: &[u8], offset: usize, resolve_length: &dyn Fn(ObjRef
 /// [`parse_indirect`] for a document's own bytes: stream data points into `data` instead of
 /// being copied out of it.
 /// `endstreams` is the document's [`EndstreamIndex`] for `data`.
+///
+/// Read only within `data` as a slice (a prefix's end bounds it): a stream's data is a view of
+/// the shared buffer within that range.
 pub(crate) fn parse_indirect_shared(
-    data: &Arc<Vec<u8>>,
+    data: &crate::document::Source,
     offset: usize,
     resolve_length: &dyn Fn(ObjRef) -> Option<i64>,
     endstreams: &EndstreamIndex,
 ) -> Result<(ObjRef, Object), CosError> {
-    parse_indirect_in(data, Some(data), offset, resolve_length, Some(endstreams))
+    parse_indirect_in(data, Some(data.buf()), offset, resolve_length, Some(endstreams))
 }
 
 /// Where `endstream` occurs in a document's bytes, found once, the first time a stream's
@@ -516,7 +519,10 @@ fn parse_indirect_in(
         };
         let range = start..start + len;
         let raw = match shared {
-            Some(buf) => Bytes::view(buf, range),
+            // Within `data`, not merely within `buf`: `data` may be a prefix of `buf` (an earlier
+            // revision), and a stream of it must never take in bytes a later revision appended.
+            Some(buf) if range.end <= data.len() => Bytes::view(buf, range),
+            Some(_) => None,
             None => data.get(range).map(|r| Bytes::from(r.to_vec())),
         }
         .ok_or_else(|| CosError::Syntax { offset: start, detail: "stream data past the end of the file".into() })?;

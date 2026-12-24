@@ -635,6 +635,7 @@ impl<'a> ImageXObject<'a> {
             MAX_DECODED_IMAGE_BYTES,
             decoded_mask_size,
             &self.warning_sink,
+            || self.decode_deps(),
             |sink| decode_mask(&self.reporting_to(sink), target_dimension),
         )
     }
@@ -660,6 +661,7 @@ impl<'a> ImageXObject<'a> {
             MAX_DECODED_IMAGE_BYTES,
             decoded_raster_size,
             &self.warning_sink,
+            || self.decode_deps(),
             |sink| decode_raster(&self.reporting_to(sink), target_dimension),
         )
     }
@@ -678,9 +680,19 @@ impl<'a> ImageXObject<'a> {
         }
         let dict = self.stream.dict();
         let bytes = dict.data();
+        // PiDF patch (112): an indirect object in the parse's bytes is keyed by where it lies in
+        // them, which the next parse of an edited document shares for the objects the edit left
+        // alone; anything else by where it lies in memory, for this parse only. So is an image
+        // drawn in a default colour space: `default_space` keys that space by its own bytes, not
+        // by the objects it refers to, which an edit could change alone.
+        let in_file = dict
+            .obj_id()
+            .filter(|_| self.default_space.is_none())
+            .and_then(|_| cache.offset_in_data(bytes));
         Some(DecodedImageKey {
             mask_output,
-            dict_at: bytes.as_ptr() as usize,
+            in_file: in_file.is_some(),
+            dict_at: in_file.unwrap_or(bytes.as_ptr() as usize),
             dict_len: bytes.len(),
             dict_hash: self.stream.cache_key(),
             obj: dict.obj_id().map(|id| (id.obj_number, id.gen_number)),
@@ -747,12 +759,12 @@ impl<'a> ImageXObject<'a> {
         // size; a size larger than the intermediate comes from the full mask.
         let between = (self.width.min(SOFT_MASK_INTERMEDIATE), self.height.min(SOFT_MASK_INTERMEDIATE));
         if to == between || to.0 > between.0 || to.1 > between.1 {
-            return cache.get_or_insert_with(key(to), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, &self.warning_sink, |sink| {
+            return cache.get_or_insert_with(key(to), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, &self.warning_sink, || self.decode_deps(), |sink| {
                 from_full(&self.reporting_to(sink), to)
             });
         }
-        cache.get_or_insert_with(key(to), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, &self.warning_sink, |sink| {
-            let mid = cache.get_or_insert_with(key(between), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, sink, |sink| {
+        cache.get_or_insert_with(key(to), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, &self.warning_sink, || self.decode_deps(), |sink| {
+            let mid = cache.get_or_insert_with(key(between), MAX_DECODED_IMAGE_BYTES, decoded_mask_size, sink, || self.decode_deps(), |sink| {
                 from_full(&self.reporting_to(sink), between)
             })?;
             Some(DecodedMask { luma: shrink_luma_within(mid.luma, to)? })
@@ -792,6 +804,24 @@ impl<'a> ImageXObject<'a> {
             warning_sink: sink.clone(),
             ..self.clone()
         }
+    }
+
+    /// PiDF patch (112): every indirect object a decode of this image can read, as (number,
+    /// generation), its own first: the objects its dictionary refers to, and theirs in turn
+    /// (`/SMask` and `/Mask`, `/ColorSpace` and the ICC profile, lookup table, functions and
+    /// alternate spaces in it, `/Decode`, `/DecodeParms` and its JBIG2 globals, an indirect
+    /// `/Length`, …). All a decode reads of the document is its own stream and what its
+    /// dictionary reaches; a default colour space, which the resources give, isn't keyed in the
+    /// file (`decode_key`). `None` when the image isn't an indirect object, or its dictionary
+    /// reaches more than [`MAX_DEP_ITEMS`] entries or [`MAX_DEP_DEPTH`] levels: its cache entry
+    /// is then this parse's only.
+    pub(crate) fn decode_deps(&self) -> Option<Vec<(i32, i32)>> {
+        let dict = self.stream.dict();
+        let id = dict.obj_id()?;
+        let mut deps = vec![(id.obj_number, id.gen_number)];
+        let mut budget = MAX_DEP_ITEMS;
+        deps_in_dict(&dict, &mut deps, &mut budget, 0)?;
+        Some(deps)
     }
 
     pub(crate) fn width(&self) -> u32 {
@@ -876,8 +906,8 @@ fn shrink_luma(luma: LumaData, to: (u32, u32)) -> Option<LumaData> {
             }
         }
     }
-    let data = sums.iter().zip(&counts).map(|(&sum, &count)| if count == 0 { 0 } else { (sum / u64::from(count)) as u8 }).collect();
-    Some(LumaData { data, width: to.0, height: to.1, ..luma })
+    let data: Vec<u8> = sums.iter().zip(&counts).map(|(&sum, &count)| if count == 0 { 0 } else { (sum / u64::from(count)) as u8 }).collect();
+    Some(LumaData { data: data.into(), width: to.0, height: to.1, ..luma })
 }
 
 /// PiDF patch (82): `luma` averaged down to `to`, but never to more samples than it has on a
@@ -1098,7 +1128,7 @@ fn decode_mask(
 
     Some(DecodedMask {
         luma: LumaData {
-            data,
+            data: data.into(),
             width: ctx.width,
             height,
             interpolate: obj.interpolate,
@@ -1148,25 +1178,13 @@ fn decode_raster(
         }
 
         if ctx.color_space.is_device_gray() {
-            Some(ImageData::Luma(LumaData {
-                data: core::mem::take(&mut ctx.decoded.data).into_owned(),
-                width: ctx.width,
-                height,
-                interpolate: obj.interpolate,
-                scale_factors: ctx.scale_factors,
-            }))
+            Some(Pixels::Luma(core::mem::take(&mut ctx.decoded.data).into_owned()))
         } else {
             let mut output_buf = vec![0; ctx.width as usize * height as usize * 3];
             ctx.color_space
                 .convert_u8(&ctx.decoded.data, &mut output_buf)?;
 
-            Some(ImageData::Rgb(RgbData {
-                data: output_buf,
-                width: ctx.width,
-                height,
-                interpolate: obj.interpolate,
-                scale_factors: ctx.scale_factors,
-            }))
+            Some(Pixels::Rgb(output_buf))
         }
     } else {
         let components = get_components(
@@ -1178,17 +1196,15 @@ fn decode_raster(
         )?;
 
         // PiDF patch (28): an image with few possible pixel values converts each of them once.
-        let mut rgb_data = if let Some(rgb) = rgb_via_lookup(
+        let mut rgb_data = if let Some((rgb, rows)) = rgb_via_lookup(
             &components,
             ctx.width,
             height,
-            ctx.scale_factors,
             &ctx.color_space,
             ctx.bits_per_component,
             &ctx.decode_arr,
-            obj.interpolate,
         ) {
-            height = rgb.height;
+            height = rows;
             Some(rgb)
         } else {
             let mut f32_data = apply_decode_array(
@@ -1200,14 +1216,7 @@ fn decode_raster(
 
             fix_image_length(&mut f32_data, ctx.width, &mut height, 0.0, &ctx.color_space)?;
 
-            get_rgb_data(
-                &f32_data,
-                ctx.width,
-                height,
-                ctx.scale_factors,
-                &ctx.color_space,
-                obj.interpolate,
-            )
+            get_rgb_data(&f32_data, ctx.width, height, &ctx.color_space)
         };
 
         if let Some(transfer_function) = &obj.transfer_function
@@ -1223,12 +1232,12 @@ fn decode_raster(
 
             match transfer_function {
                 ActiveTransferFunction::Single(s) => {
-                    for data in &mut rgb_data.data {
+                    for data in rgb_data.iter_mut() {
                         *data = apply_single(*data, s);
                     }
                 }
                 ActiveTransferFunction::Four(f) => {
-                    for data in rgb_data.data.chunks_exact_mut(3) {
+                    for data in rgb_data.chunks_exact_mut(3) {
                         data[0] = apply_single(data[0], &f[0]);
                         data[1] = apply_single(data[1], &f[1]);
                         data[2] = apply_single(data[2], &f[2]);
@@ -1237,10 +1246,14 @@ fn decode_raster(
             }
         }
 
-        rgb_data.map(ImageData::Rgb)
+        rgb_data.map(Pixels::Rgb)
     };
 
-    let mut image = image_data?;
+    // PiDF patch (109): the pixels stay owned (`Pixels`) until the matte is taken out below, and
+    // are shared (`Arc<[u8]>`) only once they are final.
+    let mut pixels = image_data?;
+    // The image's own rows: `resolve_alpha` below may change `height` for the mask's.
+    let image_height = height;
 
     // PiDF patch (73): whether the mask, decoded below or kept failed by the decoded-image
     // cache, was left out for the page's allowance or a decoder's limit: only those report
@@ -1261,7 +1274,7 @@ fn decode_raster(
         && alpha.width == ctx.width
         && alpha.height == height
     {
-        unpremultiply(&mut image, &alpha.data, &matte_rgb);
+        unpremultiply(&mut pixels, &alpha.data, &matte_rgb);
 
         Some(alpha)
     } else {
@@ -1270,7 +1283,7 @@ fn decode_raster(
         resolve_alpha(
             obj,
             &mut ctx.decoded,
-            Some(&image),
+            Some(&pixels),
             &ctx.color_space,
             ctx.bits_per_component,
             ctx.width,
@@ -1293,7 +1306,21 @@ fn decode_raster(
         return None;
     }
 
+    let (width, height, interpolate, scale_factors) = (ctx.width, image_height, obj.interpolate, ctx.scale_factors);
+    let image = match pixels {
+        Pixels::Luma(data) => ImageData::Luma(LumaData { data: data.into(), width, height, interpolate, scale_factors }),
+        Pixels::Rgb(data) => ImageData::Rgb(RgbData { data: data.into(), width, height, interpolate, scale_factors }),
+    };
+
     Some(DecodedRaster { image, alpha })
+}
+
+/// PiDF patch (109): a raster image's pixels while `decode_raster` works on them, owned, so the
+/// transfer function and the matte's unpremultiplying change them in place; `ImageData` shares
+/// them once they are final. Gray samples, or RGB triples.
+enum Pixels {
+    Luma(Vec<u8>),
+    Rgb(Vec<u8>),
 }
 
 fn decode_mask_bytes(
@@ -1349,10 +1376,81 @@ fn decode_mask_bytes(
     Some(data)
 }
 
+/// PiDF patch (112): the most dictionary entries and array items [`ImageXObject::decode_deps`]
+/// visits, and how deep it follows references.
+const MAX_DEP_ITEMS: usize = 512;
+const MAX_DEP_DEPTH: u32 = 8;
+
+/// PiDF patch (112): note `r` among `deps`; whether it is new there (and so is to be followed).
+fn note_dep(deps: &mut Vec<(i32, i32)>, r: hayro_syntax::object::ObjRef) -> bool {
+    let id = (r.obj_number, r.gen_number);
+    if deps.contains(&id) {
+        return false;
+    }
+    deps.push(id);
+    true
+}
+
+/// PiDF patch (112): the references `object` holds, and theirs, into `deps`.
+fn deps_in_object(object: &Object<'_>, deps: &mut Vec<(i32, i32)>, budget: &mut usize, depth: u32) -> Option<()> {
+    match object {
+        Object::Dict(dict) => deps_in_dict(dict, deps, budget, depth.checked_add(1)?),
+        Object::Stream(stream) => deps_in_dict(&stream.dict(), deps, budget, depth.checked_add(1)?),
+        Object::Array(array) => deps_in_array(array, deps, budget, depth.checked_add(1)?),
+        _ => Some(()),
+    }
+}
+
+/// PiDF patch (112): [`deps_in_object`] for a dictionary. A reference to an object that isn't
+/// there is noted (an edit that adds it changes it) and not followed.
+fn deps_in_dict(dict: &Dict<'_>, deps: &mut Vec<(i32, i32)>, budget: &mut usize, depth: u32) -> Option<()> {
+    if depth > MAX_DEP_DEPTH {
+        return None;
+    }
+    for (name, entry) in dict.entries() {
+        *budget = budget.checked_sub(1)?;
+        match entry {
+            hayro_syntax::object::MaybeRef::Ref(r) => {
+                if note_dep(deps, r)
+                    && let Some(object) = dict.get::<Object<'_>>(name.deref())
+                {
+                    deps_in_object(&object, deps, budget, depth)?;
+                }
+            }
+            hayro_syntax::object::MaybeRef::NotRef(object) => deps_in_object(&object, deps, budget, depth)?,
+        }
+    }
+    Some(())
+}
+
+/// PiDF patch (112): [`deps_in_object`] for an array: its items as written, each resolved by a
+/// second iterator in step with the first (both read an unreadable item as null, patch 46).
+fn deps_in_array(array: &Array<'_>, deps: &mut Vec<(i32, i32)>, budget: &mut usize, depth: u32) -> Option<()> {
+    if depth > MAX_DEP_DEPTH {
+        return None;
+    }
+    let mut resolved = array.flex_iter();
+    for item in array.raw_iter() {
+        *budget = budget.checked_sub(1)?;
+        let object = resolved.next::<Object<'_>>();
+        match item {
+            hayro_syntax::object::MaybeRef::Ref(r) => {
+                if note_dep(deps, r)
+                    && let Some(object) = object
+                {
+                    deps_in_object(&object, deps, budget, depth)?;
+                }
+            }
+            hayro_syntax::object::MaybeRef::NotRef(object) => deps_in_object(&object, deps, budget, depth)?,
+        }
+    }
+    Some(())
+}
+
 fn resolve_alpha(
     obj: &ImageXObject<'_>,
     decoded: &mut FilterResult<'_>,
-    image_data: Option<&ImageData>,
+    image_data: Option<&Pixels>,
     color_space: &ColorSpace,
     bits_per_component: u8,
     width: u32,
@@ -1369,7 +1467,7 @@ fn resolve_alpha(
             fix_image_length(&mut data, width, height, 0, &ColorSpace::device_gray())?;
 
             Some(LumaData {
-                data,
+                data: data.into(),
                 width,
                 height: *height,
                 interpolate: obj.interpolate,
@@ -1392,7 +1490,7 @@ fn resolve_alpha(
 
         // TODO: Make this less ugly.
         let raw_data = match image_data {
-            Some(ImageData::Luma(d)) => &d.data,
+            Some(Pixels::Luma(d)) => d,
             _ => decoded.data.as_ref(),
         };
 
@@ -1413,7 +1511,7 @@ fn resolve_alpha(
         fix_image_length(&mut mask_data, width, height, 0, &ColorSpace::device_gray())?;
 
         Some(LumaData {
-            data: mask_data,
+            data: mask_data.into(),
             width,
             height: *height,
             interpolate: obj.interpolate,
@@ -1450,10 +1548,10 @@ fn resolve_matte(
     Some((alpha, matte_rgb))
 }
 
-fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
+fn unpremultiply(image: &mut Pixels, alpha: &[u8], matte_rgb: &[u8]) {
     match image {
-        ImageData::Rgb(rgb) => {
-            for (pixel, &a) in rgb.data.chunks_exact_mut(3).zip(alpha.iter()) {
+        Pixels::Rgb(rgb) => {
+            for (pixel, &a) in rgb.chunks_exact_mut(3).zip(alpha.iter()) {
                 if a == 0 {
                     continue;
                 }
@@ -1464,9 +1562,9 @@ fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
                 }
             }
         }
-        ImageData::Luma(luma) => {
+        Pixels::Luma(luma) => {
             let m = matte_rgb[0] as f32;
-            for (c, &a) in luma.data.iter_mut().zip(alpha.iter()) {
+            for (c, &a) in luma.iter_mut().zip(alpha.iter()) {
                 if a == 0 {
                     continue;
                 }
@@ -1477,14 +1575,8 @@ fn unpremultiply(image: &mut ImageData, alpha: &[u8], matte_rgb: &[u8]) {
     }
 }
 
-fn get_rgb_data(
-    decoded: &[f32],
-    width: u32,
-    height: u32,
-    scale_factors: (f32, f32),
-    cs: &ColorSpace,
-    interpolate: bool,
-) -> Option<RgbData> {
+/// PiDF patch (109): the RGB pixels alone, owned (`Pixels`).
+fn get_rgb_data(decoded: &[f32], width: u32, height: u32, cs: &ColorSpace) -> Option<Vec<u8>> {
     // To prevent a panic when calling the `chunks` method.
     if cs.num_components() == 0 {
         return None;
@@ -1493,13 +1585,7 @@ fn get_rgb_data(
     let mut output = vec![0; width as usize * height as usize * 3];
     cs.convert_f32(decoded, &mut output, false);
 
-    Some(RgbData {
-        data: output,
-        width,
-        height,
-        interpolate,
-        scale_factors,
-    })
+    Some(output)
 }
 
 impl CacheKey for ImageXObject<'_> {
@@ -1631,12 +1717,10 @@ fn rgb_via_lookup(
     components: &[u16],
     width: u32,
     height: u32,
-    scale_factors: (f32, f32),
     cs: &ColorSpace,
     bits_per_component: u8,
     decode: &[(f32, f32)],
-    interpolate: bool,
-) -> Option<RgbData> {
+) -> Option<(Vec<u8>, u32)> {
     let n = cs.num_components() as usize;
     let bpc = usize::from(bits_per_component);
     let bits = bpc.checked_mul(n)?;
@@ -1693,13 +1777,8 @@ fn rgb_via_lookup(
         let _ = cs.convert_f32(&tail, data.get_mut(whole * 3..)?, false);
     }
 
-    Some(RgbData {
-        data,
-        width,
-        height,
-        interpolate,
-        scale_factors,
-    })
+    // PiDF patch (109): the pixels, owned (`Pixels`), and the rows they make.
+    Some((data, height))
 }
 
 /// PiDF patch (28): `input`, `n` decoded samples a pixel, converted into `output` (RGB) one
@@ -1720,4 +1799,72 @@ fn convert_each(cs: &ColorSpace, input: &[f32], n: usize, output: &mut [u8]) {
 /// 2^28 pixels, the renderer's `MAX_IMAGE_PIXELS`).
 pub fn image_size_ok(width: u32, height: u32) -> bool {
     width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 1 << 28
+}
+
+/// PiDF patch (112): what an image's decode can read, as `ImageXObject::decode_deps` finds it.
+#[cfg(test)]
+mod decode_deps_tests {
+    use super::*;
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::ObjRef;
+
+    /// Objects 1–9: an image (3) whose dictionary reaches an indexed space over an ICC profile
+    /// (4, with a lookup table 5), a soft mask (6) that refers back to the image and to a missing
+    /// object (99), JBIG2 globals (7) in its decode parameters and an indirect length (8); object
+    /// 9 is not reached.
+    fn pdf() -> Pdf {
+        let objects: [(&str, &str); 9] = [
+            ("<< /Type /Catalog /Pages 2 0 R >>", ""),
+            ("<< /Type /Pages /Count 0 /Kids [] >>", ""),
+            (
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace [/Indexed [/ICCBased 4 0 R] 0 5 0 R] /SMask 6 0 R /DecodeParms << /JBIG2Globals 7 0 R >> /Decode [0 1] /Length 8 0 R >>",
+                "x",
+            ),
+            ("<< /N 3 /Length 1 >>", "p"),
+            ("<< /Length 3 >>", "abc"),
+            ("<< /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /Back 3 0 R /Gone 99 0 R /Length 1 >>", "m"),
+            ("<< /Length 1 >>", "g"),
+            ("1", ""),
+            ("<< /Unrelated true >>", ""),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, (body, data)) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\n", i + 1).as_bytes());
+            if !data.is_empty() {
+                out.extend_from_slice(format!("stream\n{data}\nendstream\n").as_bytes());
+            }
+            out.extend_from_slice(b"endobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(b"xref\n0 10\n0000000000 65535 f \n");
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size 10 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        Pdf::new(out).expect("synthetic pdf")
+    }
+
+    #[test]
+    fn every_object_the_dictionary_reaches_is_a_dependency_once() {
+        let pdf = pdf();
+        let image: Stream<'_> = pdf.xref().get(ObjRef::new(3, 0).into()).expect("the image");
+        let mut deps = vec![(3, 0)];
+        let mut budget = MAX_DEP_ITEMS;
+        assert_eq!(deps_in_dict(&image.dict(), &mut deps, &mut budget, 0), Some(()));
+        deps.sort_unstable();
+        assert_eq!(deps, [(3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (99, 0)]);
+    }
+
+    #[test]
+    fn a_dictionary_that_reaches_too_much_has_no_dependencies() {
+        let pdf = pdf();
+        let image: Stream<'_> = pdf.xref().get(ObjRef::new(3, 0).into()).expect("the image");
+        let mut deps = vec![(3, 0)];
+        let mut budget = 3;
+        assert_eq!(deps_in_dict(&image.dict(), &mut deps, &mut budget, 0), None, "past the budget");
+        let mut budget = MAX_DEP_ITEMS;
+        assert_eq!(deps_in_dict(&image.dict(), &mut deps, &mut budget, MAX_DEP_DEPTH), None, "past the depth");
+    }
 }

@@ -48,6 +48,8 @@ pub mod open_parameters;
 pub mod optimizer;
 mod page_filter;
 pub mod page_layout;
+#[cfg(test)]
+mod perf_bench;
 mod pictures;
 pub mod print_raster;
 pub mod printcheck;
@@ -164,7 +166,10 @@ pub use comments::{SummarySort, comment_kind, comment_summary, comment_type_name
 #[cfg(test)]
 use document::page_runs;
 pub use document::{Document, EditNotice, TextNotice, display_bytes_for, render_password_for};
-use document::{carry_verdict_marks, display_bytes, info_fields, recovered_render_password, same_pages, shown_under_redactions, undrawn_notices};
+use document::{
+    carry_verdict_marks, display_bytes, display_bytes_shown, info_fields, recovered_render_password, same_pages, shown_under_redactions,
+    undrawn_notices, working_and_display,
+};
 pub use edit::{BATCH_LABELS, EDIT_LABELS, Edit};
 pub use error::{EditError, SourceProblem};
 pub use fill_sign::{displayed_offset, text_box_at, typed_signature_graphic, typed_signature_shape};
@@ -176,13 +181,14 @@ pub use pictures::{MarkFile, image_dimensions};
 use pictures::{embed_image, fit_picture, mark_source, model_poster};
 use protection::unrestricted;
 pub use protection::{Changes, Printing, Protection, SecuritySummary};
-pub use session::Session;
+pub use session::{SaveJob, SavedFile, Session};
 pub use sources::{CombineSource, Combined, combine_source_check, office_to_pdf, source_page_count};
 use sources::{open_source, open_source_with};
 #[cfg(test)]
 use test_hooks::{
-    check_refresh_panic, panic_on_refresh, record_full_refresh, record_link_scan, record_marker_scan, reset_secondary_scan_counts,
-    secondary_scan_counts, take_full_refreshes,
+    break_page_tree_on_next_edit, check_refresh_panic, maybe_break_page_tree, panic_in_next_refresh_write, panic_on_refresh, record_full_refresh,
+    record_link_scan, record_marker_scan, record_refresh_write_off_thread, record_refresh_written_together, refresh_writes_off_thread,
+    refresh_written_together, reset_secondary_scan_counts, secondary_scan_counts, take_full_refreshes, take_refresh_write_panic,
 };
 use xfa_form::{
     XFA_REMOVED_PREFIX, XFA_SCRIPTS_OFF, decode_data_file, image_content_type, is_xfa_data_file, note_warnings, strip_xfa, sync_xfa_state,

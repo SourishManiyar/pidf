@@ -1,10 +1,10 @@
 //! pidf-render — page rasterization and document inspection.
 //!
 //! **Bootstrap status (see ADR-0004):** rasterization goes straight through the `hayro` crate
-//! (hayro-interpret + vello_cpu). Inspection uses the lazy `cos` reader with a read-only lopdf
-//! object adapter and retains `lopdf` loading for compatibility repairs. The renderer and that
-//! adapter are replaced by `model` and the DisplayList design in M1–M2. The public API is what the engine and UI rely on, so
-//! the swap stays internal to this crate.
+//! (hayro-interpret + vello_cpu). Inspection reads the lazy `pidf-cos` reader's objects in place,
+//! the same reader that edits and saves. The renderer is replaced by `model` and the DisplayList
+//! design in M1–M2. The public API is what the engine and UI rely on, so the swap stays internal
+//! to this crate.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -15,20 +15,24 @@ mod raster;
 mod reading;
 mod structure;
 mod system_font;
+#[cfg(test)]
+mod test_doc;
 pub mod text;
 pub mod transition;
 
 pub use inspect::{
-    Annotation, Attachment, AttachmentSource, DestView, DocInfo, Field, FieldKind, FontInfo, Layer, LayerItem, LayerOp, LayerRow, Link, LinkTarget,
-    MAX_DEST_NAME_BYTES, MAX_GROUP_DEPTH, MAX_NAMED_DESTINATIONS, NamedDestination, NamedDestinations, OutlineItem, PageInfo, PageTransition, Popup,
-    Portfolio, PortfolioView, RemoteDestination, ReviewStates, TransitionStyle, Xfa, attachment_data, check_pages, fill_group_text, group_primaries,
-    inspect, link_replies, named_destination, named_destinations, pretty_date, thread_tops,
+    Annotation, Annotations, Attachment, AttachmentSource, DestView, DocInfo, Field, FieldKind, FontInfo, Layer, LayerItem, LayerOp, LayerRow, Link,
+    LinkTarget, Links, LinksOnPage, MAX_DEST_NAME_BYTES, MAX_GROUP_DEPTH, MAX_NAMED_DESTINATIONS, NamedDestination, NamedDestinations, OutlineItem,
+    PageInfo, PageTransition, Popup, Portfolio, PortfolioView, RemoteDestination, ReviewStates, TransitionStyle, Xfa, attachment_data,
+    attachment_data_from, check_pages, fill_group_text, group_primaries, inspect, inspect_fonts, inspect_for_rendering, inspect_with_cos,
+    link_list_reads, link_replies, named_destination, named_destinations, pretty_date, thread_tops,
 };
 pub use link_area::{MAX_LINK_QUADS, MAX_URI_BASE_BYTES, link_quads, quad_contains, resolve_uri};
 pub use pixels::Pixels;
 pub use raster::{
-    MAX_PIXELS, MAX_SIDE, PRINT_TAG, PageRenderer, PoolWatch, RenderConfig, RenderPool, RenderRequest, RenderStats, RenderWarning, RenderedPage,
-    RequestKind, Retiring, Tile, device_pixels, effective_scale,
+    KeptImages, MAX_PIXELS, MAX_SIDE, PRINT_TAG, PageRenderer, ParsedPdf, PoolWatch, RenderConfig, RenderPool, RenderRequest, RenderStats,
+    RenderWarning, RenderedPage, RequestKind, Retiring, Tile, device_pixels, effective_scale, image_decodes_total, parses_on_this_thread,
+    parses_total,
 };
 pub use reading::{DARK_GAMMA_DEFAULT, DARK_GAMMA_RANGE, ReadingColors, ReadingParams};
 pub use text::{PageText, TextGlyph};

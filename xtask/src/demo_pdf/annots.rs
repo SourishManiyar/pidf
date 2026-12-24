@@ -1,6 +1,6 @@
 //! Annotations with hand-built appearance streams.
 
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
+use crate::pdfdoc::{Dictionary, Document, Object, ObjectId, Put, dictionary, literal, stream};
 
 use super::pdf::{Content, Font, Fonts, Rgb, Stamp, colors, floats, form_xobject, name, rect, text};
 
@@ -31,8 +31,8 @@ impl Rect {
     }
     /// Parse a PDF `/Rect` array.
     pub fn from_obj(obj: &Object) -> Option<Self> {
-        let a = obj.as_array().ok()?;
-        let v: Vec<f32> = a.iter().filter_map(|o| o.as_float().ok()).collect();
+        let a = obj.as_array()?;
+        let v: Vec<f32> = a.iter().filter_map(|o| o.as_f64().map(|v| v as f32)).collect();
         (v.len() == 4).then(|| Rect::new(v[0], v[1], v[2], v[3]))
     }
 }
@@ -117,15 +117,15 @@ impl Annotator {
             "T" => text(author),
             "Contents" => text(contents),
             "Subj" => text(subtype),
-            "M" => Object::string_literal(when.pdf.clone()),
-            "CreationDate" => Object::string_literal(when.pdf),
-            "NM" => Object::string_literal(format!("pidf-showcase-{:03}-{}", self.seq, subtype.to_lowercase())),
+            "M" => literal(when.pdf.clone()),
+            "CreationDate" => literal(when.pdf),
+            "NM" => literal(format!("pidf-showcase-{:03}-{}", self.seq, subtype.to_lowercase())),
         }
     }
 
     fn set_ap(&self, doc: &mut Document, dict: &mut Dictionary, r: Rect, content: Content, resources: Dictionary) {
         let id = form_xobject(doc, r.w(), r.h(), content, resources);
-        dict.set("AP", dictionary! { "N" => id });
+        dict.put("AP", dictionary! { "N" => id });
     }
 
     fn multiply_resources(&self) -> Dictionary {
@@ -166,8 +166,8 @@ impl Annotator {
         };
         let mut dict = self.base(subtype, r, color, AUTHOR, contents, page);
         // QuadPoints order used by every mainstream viewer: TL, TR, BL, BR.
-        dict.set("QuadPoints", floats(&[r.x0, r.y1, r.x1, r.y1, r.x0, r.y0, r.x1, r.y0]));
-        dict.set("CA", 1.0);
+        dict.put("QuadPoints", floats(&[r.x0, r.y1, r.x1, r.y1, r.x0, r.y0, r.x1, r.y0]));
+        dict.put("CA", 1.0);
 
         let (w, h) = (r.w(), r.h());
         let mut c = Content::new();
@@ -206,8 +206,8 @@ impl Annotator {
         let cx = (anchor.x0 + anchor.x1) / 2.0;
         let r = Rect::new(cx - 6.0, anchor.y0 + 1.0, cx + 6.0, anchor.y0 + anchor.h() * 0.62);
         let mut dict = self.base("Caret", r, colors::BLUE, AUTHOR, "Insert: \"automatically\"", page);
-        dict.set("Sy", "None");
-        dict.set("RD", floats(&[0.0, 0.0, 0.0, 0.0]));
+        dict.put("Sy", "None");
+        dict.put("RD", floats(&[0.0, 0.0, 0.0, 0.0]));
         let (w, h) = (r.w(), r.h());
         let mut c = Content::new();
         c.fill_color(colors::BLUE)
@@ -237,11 +237,11 @@ impl Annotator {
     fn sticky_note(&mut self, doc: &mut Document, page: ObjectId, self_id: ObjectId, r: Rect) -> (Dictionary, Vec<ObjectId>) {
         let r = Rect::xywh(r.x0, r.y1 - 20.0, 20.0, 20.0);
         let mut dict = self.base("Text", r, colors::GOLD, AUTHOR, "Sticky notes hold threaded discussions. This one has two replies.", page);
-        dict.set("F", 28); // Print | NoZoom | NoRotate
-        dict.set("Name", "Comment");
-        dict.set("Open", false);
+        dict.put("F", 28); // Print | NoZoom | NoRotate
+        dict.put("Name", "Comment");
+        dict.put("Open", false);
         let icon = self.note_icon(doc, r, Rgb::hex(0xffd866));
-        dict.set("AP", dictionary! { "N" => icon });
+        dict.put("AP", dictionary! { "N" => icon });
 
         let popup = doc.add_object(dictionary! {
             "Type" => "Annot",
@@ -252,7 +252,7 @@ impl Annotator {
             "Open" => false,
             "F" => 28,
         });
-        dict.set("Popup", popup);
+        dict.put("Popup", popup);
 
         let mut reply = self.base(
             "Text",
@@ -262,20 +262,20 @@ impl Annotator {
             "Agreed - and the appearance stream draws the icon, so every viewer shows the same thing.",
             page,
         );
-        reply.set("F", 28);
-        reply.set("Name", "Comment");
-        reply.set("IRT", self_id);
-        reply.set("RT", "R");
-        reply.set("AP", dictionary! { "N" => icon });
+        reply.put("F", 28);
+        reply.put("Name", "Comment");
+        reply.put("IRT", self_id);
+        reply.put("RT", "R");
+        reply.put("AP", dictionary! { "N" => icon });
         let reply_id = doc.add_object(reply);
 
         let mut state = self.base("Text", r, colors::TEAL, AUTHOR, "Accepted set by PiDF Reviewer", page);
-        state.set("F", 30); // hidden: review-state annotations are shown only in the comments list
-        state.set("Name", "Comment");
-        state.set("IRT", self_id);
-        state.set("State", Object::string_literal("Accepted"));
-        state.set("StateModel", Object::string_literal("Review"));
-        state.set("AP", dictionary! { "N" => icon });
+        state.put("F", 30); // hidden: review-state annotations are shown only in the comments list
+        state.put("Name", "Comment");
+        state.put("IRT", self_id);
+        state.put("State", literal("Accepted"));
+        state.put("StateModel", literal("Review"));
+        state.put("AP", dictionary! { "N" => icon });
         let state_id = doc.add_object(state);
 
         (dict, vec![popup, reply_id, state_id])
@@ -285,18 +285,18 @@ impl Annotator {
     pub fn simple_note(&mut self, doc: &mut Document, page: ObjectId, x: f32, y_top: f32, contents: &str) -> ObjectId {
         let r = Rect::xywh(x, y_top - 20.0, 20.0, 20.0);
         let mut dict = self.base("Text", r, colors::GOLD, AUTHOR, contents, page);
-        dict.set("F", 28);
-        dict.set("Name", "Note");
-        dict.set("Open", false);
+        dict.put("F", 28);
+        dict.put("Name", "Note");
+        dict.put("Open", false);
         let icon = self.note_icon(doc, r, Rgb::hex(0xffd866));
-        dict.set("AP", dictionary! { "N" => icon });
+        dict.put("AP", dictionary! { "N" => icon });
         let id = doc.new_object_id();
         let popup = doc.add_object(dictionary! {
             "Type" => "Annot", "Subtype" => "Popup", "Parent" => id, "P" => page,
             "Rect" => Rect::new(x - 200.0, y_top - 100.0, x - 10.0, y_top).obj(), "Open" => false, "F" => 28,
         });
-        dict.set("Popup", popup);
-        doc.objects.insert(id, Object::Dictionary(dict));
+        dict.put("Popup", popup);
+        doc.objects.insert(id, Object::Dict(dict));
         id
     }
 
@@ -304,17 +304,17 @@ impl Annotator {
         let lines = ["FreeText: typed straight onto", "the page, with a /DA and rich text."];
         let contents = lines.join(" ");
         let mut dict = self.base("FreeText", r, colors::FIELD, AUTHOR, &contents, page);
-        dict.set("DA", Object::string_literal("/Helv 9 Tf 0.086 0.129 0.231 rg"));
-        dict.set("DS", Object::string_literal("font: Helvetica,sans-serif 9.0pt; text-align:left; color:#16213B"));
-        dict.set(
+        dict.put("DA", literal("/Helv 9 Tf 0.086 0.129 0.231 rg"));
+        dict.put("DS", literal("font: Helvetica,sans-serif 9.0pt; text-align:left; color:#16213B"));
+        dict.put(
             "RC",
             text(
                 "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\"><p><b>FreeText:</b> \
                  typed straight onto the page, with a /DA and <span style=\"color:#E4572E\">rich text</span>.</p></body>",
             ),
         );
-        dict.set("Q", 0);
-        dict.set("BS", dictionary! { "W" => 1, "S" => "S" });
+        dict.put("Q", 0);
+        dict.put("BS", dictionary! { "W" => 1, "S" => "S" });
         let (w, h) = (r.w(), r.h());
         let mut c = Content::new();
         c.fill_color(colors::FIELD).stroke_color(colors::BLUE).line_width(1.0).rect(0.5, 0.5, w - 1.0, h - 1.0).fill_stroke();
@@ -333,10 +333,10 @@ impl Annotator {
     fn line(&mut self, doc: &mut Document, page: ObjectId, r: Rect) -> Dictionary {
         let (x0, y0, x1, y1) = (r.x0 + 6.0, r.y0 + 8.0, r.x1 - 6.0, r.y1 - 8.0);
         let mut dict = self.base("Line", r, colors::INK, AUTHOR, "Line annotation with a circle start and closed arrow end.", page);
-        dict.set("L", floats(&[x0, y0, x1, y1]));
-        dict.set("LE", vec![name("Circle"), name("ClosedArrow")]);
-        dict.set("IC", colors::ACCENT.array());
-        dict.set("BS", dictionary! { "W" => 1.5, "S" => "S" });
+        dict.put("L", floats(&[x0, y0, x1, y1]));
+        dict.put("LE", vec![name("Circle"), name("ClosedArrow")]);
+        dict.put("IC", colors::ACCENT.array());
+        dict.put("BS", dictionary! { "W" => 1.5, "S" => "S" });
         let (lx0, ly0, lx1, ly1) = (x0 - r.x0, y0 - r.y0, x1 - r.x0, y1 - r.y0);
         let (dx, dy) = (lx1 - lx0, ly1 - ly0);
         let len = (dx * dx + dy * dy).sqrt();
@@ -360,16 +360,16 @@ impl Annotator {
         };
         let bw = 2.0;
         let mut dict = self.base(subtype, r, stroke, AUTHOR, contents, page);
-        dict.set("IC", fill.array());
-        dict.set("CA", 0.85);
+        dict.put("IC", fill.array());
+        dict.put("CA", 0.85);
         let (w, h) = (r.w(), r.h());
         let mut c = Content::new();
         c.gs("A").stroke_color(stroke).fill_color(fill).line_width(bw);
         if kind == Kind::Square {
-            dict.set("BS", dictionary! { "W" => bw, "S" => "D", "D" => vec![Object::from(4), Object::from(2)] });
+            dict.put("BS", dictionary! { "W" => bw, "S" => "D", "D" => vec![Object::from(4), Object::from(2)] });
             c.dash(4.0, 2.0).rect(bw / 2.0, bw / 2.0, w - bw, h - bw).fill_stroke();
         } else {
-            dict.set("BS", dictionary! { "W" => bw, "S" => "S" });
+            dict.put("BS", dictionary! { "W" => bw, "S" => "S" });
             c.ellipse(w / 2.0, h / 2.0, w / 2.0 - bw / 2.0, h / 2.0 - bw / 2.0).fill_stroke();
         }
         let res = dictionary! {
@@ -398,8 +398,8 @@ impl Annotator {
             ("PolyLine", colors::INK, "PolyLine annotation ending in an open arrow.")
         };
         let mut dict = self.base(subtype, r, stroke, AUTHOR, contents, page);
-        dict.set("Vertices", floats(&vertices));
-        dict.set("BS", dictionary! { "W" => 2, "S" => "S" });
+        dict.put("Vertices", floats(&vertices));
+        dict.put("BS", dictionary! { "W" => 2, "S" => "S" });
         let mut c = Content::new();
         c.stroke_color(stroke).line_width(2.0).raw("1 j");
         c.move_to(local[0].0, local[0].1);
@@ -408,10 +408,10 @@ impl Annotator {
         }
         if kind == Kind::Polygon {
             let fill = Rgb::hex(0xdbe6fa);
-            dict.set("IC", fill.array());
+            dict.put("IC", fill.array());
             c.close().fill_color(fill).fill_stroke();
         } else {
-            dict.set("LE", vec![name("None"), name("OpenArrow")]);
+            dict.put("LE", vec![name("None"), name("OpenArrow")]);
             c.stroke();
             let (a, b) = (local[local.len() - 2], local[local.len() - 1]);
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -445,8 +445,8 @@ impl Annotator {
         let mut dict = self.base("Ink", r, colors::ACCENT, AUTHOR, "Freehand ink: two strokes.", page);
         let ink_list: Vec<Object> =
             [&scribble, &swoosh].iter().map(|pts| floats(&pts.iter().flat_map(|&(x, y)| [r.x0 + x, r.y0 + y]).collect::<Vec<_>>())).collect();
-        dict.set("InkList", ink_list);
-        dict.set("BS", dictionary! { "W" => 1.8, "S" => "S" });
+        dict.put("InkList", ink_list);
+        dict.put("BS", dictionary! { "W" => 1.8, "S" => "S" });
         let mut c = Content::new();
         c.stroke_color(colors::ACCENT).line_width(1.8).round_caps();
         for pts in [&scribble, &swoosh] {
@@ -463,8 +463,8 @@ impl Annotator {
     fn stamp(&mut self, doc: &mut Document, page: ObjectId, r: Rect) -> Dictionary {
         let green = Rgb::hex(0x1d7f4e);
         let mut dict = self.base("Stamp", r, green, AUTHOR, "Approved for the showcase.", page);
-        dict.set("Name", "PiDFApproved");
-        dict.set("CA", 0.92);
+        dict.put("Name", "PiDFApproved");
+        dict.put("CA", 0.92);
         let (w, h) = (r.w(), r.h());
         let mut c = Content::new();
         // Rotate slightly about the centre, scaled so the corners stay inside the box.
@@ -493,9 +493,9 @@ impl Annotator {
                     - Each annotation carries its own appearance stream.\n";
         let fs = embedded_file(doc, "review-notes.txt", "text/plain", note.as_bytes(), "Notes attached to a comment", &self.now);
         let mut dict = self.base("FileAttachment", r, colors::BLUE, AUTHOR, "Attached: review-notes.txt", page);
-        dict.set("FS", fs);
-        dict.set("Name", "Paperclip");
-        dict.set("F", 28);
+        dict.put("FS", fs);
+        dict.put("Name", "Paperclip");
+        dict.put("F", 28);
         let (w, h) = (r.w(), r.h());
         let mut c = Content::new();
         // A paperclip: nested U-shaped loops.
@@ -526,8 +526,8 @@ impl Annotator {
             "H" => "I",
         };
         match target {
-            LinkTarget::Page(p) => dict.set("Dest", vec![Object::Reference(p), name("XYZ"), Object::Null, Object::Null, Object::Null]),
-            LinkTarget::Uri(uri) => dict.set("A", dictionary! { "S" => "URI", "URI" => Object::string_literal(uri) }),
+            LinkTarget::Page(p) => dict.put("Dest", vec![Object::Ref(p), name("XYZ"), Object::Null, Object::Null, Object::Null]),
+            LinkTarget::Uri(uri) => dict.put("A", dictionary! { "S" => "URI", "URI" => literal(uri) }),
         }
         doc.add_object(dict)
     }
@@ -540,22 +540,22 @@ pub enum LinkTarget<'a> {
 
 /// Create an embedded file stream and its file specification; returns the filespec id.
 pub fn embedded_file(doc: &mut Document, file_name: &str, mime: &str, data: &[u8], desc: &str, now: &Stamp) -> ObjectId {
-    let stream = Stream::new(
+    let stream = stream(
         dictionary! {
             "Type" => "EmbeddedFile",
             "Subtype" => name(mime),
             "Params" => dictionary! {
                 "Size" => data.len() as i64,
-                "ModDate" => Object::string_literal(now.pdf.clone()),
-                "CreationDate" => Object::string_literal(now.pdf.clone()),
+                "ModDate" => literal(now.pdf.clone()),
+                "CreationDate" => literal(now.pdf.clone()),
             },
         },
-        data.to_vec(),
+        data,
     );
     let ef = doc.add_object(stream);
     doc.add_object(dictionary! {
         "Type" => "Filespec",
-        "F" => Object::string_literal(file_name),
+        "F" => literal(file_name),
         "UF" => text(file_name),
         "Desc" => text(desc),
         "AFRelationship" => "Supplement",

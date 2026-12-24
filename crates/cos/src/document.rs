@@ -33,9 +33,63 @@ use state::{SECTION_READS, objstm_member};
 use xref::XrefIndex;
 pub use xref::{Revision, XrefEntry};
 
+/// The bytes a document reads: a whole buffer, or the first `len` bytes of a buffer shared with
+/// others (an earlier revision of a file, read inside the file's own bytes:
+/// [`Document::open_prefix_with_same_credentials`]). As a slice it is only those `len` bytes, so
+/// every read of the document (cross-reference data, objects, streams, recovery scans) ends at
+/// them: an earlier revision never sees the bytes a later one appended. [`Self::buf`] is the
+/// whole buffer, for sharing it (stream data, identity), never for reading.
+#[derive(Clone)]
+pub(crate) struct Source {
+    buf: Arc<Vec<u8>>,
+    len: usize,
+}
+
+impl Source {
+    pub(crate) fn whole(buf: Arc<Vec<u8>>) -> Self {
+        let len = buf.len();
+        Self { buf, len }
+    }
+
+    /// The first `len` bytes of `buf`; `None` past its end.
+    pub(crate) fn prefix(buf: Arc<Vec<u8>>, len: usize) -> Option<Self> {
+        (len <= buf.len()).then_some(Self { buf, len })
+    }
+
+    /// The whole buffer these bytes are (a prefix of): to share, never to read.
+    pub(crate) fn buf(&self) -> &Arc<Vec<u8>> {
+        &self.buf
+    }
+
+    /// What `bytes` are: their buffer when they start it (a whole buffer or a prefix of one, as
+    /// a working file inside the buffer of its display copy is), else a copy of them, which no
+    /// caller makes (a document's bytes always start their buffer).
+    pub(crate) fn of(bytes: crate::Bytes) -> Self {
+        let range = bytes.range();
+        if range.start == 0 {
+            return Self { buf: bytes.buffer().clone(), len: range.end };
+        }
+        Self::whole(Arc::new(bytes.to_vec()))
+    }
+
+    /// These bytes, shared, as the crate's byte view.
+    pub(crate) fn bytes(&self) -> crate::Bytes {
+        crate::Bytes::prefix(self.buf.clone(), self.len).unwrap_or_default()
+    }
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // `whole` and `prefix` only make in-bounds lengths; an empty slice keeps this panic-free.
+        self.buf.get(..self.len).unwrap_or_default()
+    }
+}
+
 #[derive(Clone)]
 pub struct Document {
-    data: Arc<Vec<u8>>,
+    data: Source,
     /// Where `endstream` occurs in `data`; see [`EndstreamIndex`].
     endstreams: Arc<EndstreamIndex>,
     source_identity: Arc<()>,
@@ -62,6 +116,9 @@ pub struct Document {
     /// What `/JBIG2Globals` streams of the file decode to, by object number: the images of a scan
     /// share them, and each would otherwise decode them again (see `Document::jbig2_globals`).
     jbig2_globals: Arc<Mutex<HashMap<u32, Arc<Vec<u8>>>>>,
+    /// What incremental writes made of edited objects, shared by clones (see
+    /// [`crate::writer::Written`]): the next write copies those bytes instead of serializing again.
+    written: Arc<Mutex<crate::writer::Written>>,
     stream_limit: usize,
     overlay: BTreeMap<u32, Slot>,
     next_num: u32,
@@ -95,4 +152,6 @@ impl std::fmt::Debug for Document {
 }
 
 #[cfg(test)]
-mod tests;
+mod prefix_tests;
+#[cfg(test)]
+pub(crate) mod tests;

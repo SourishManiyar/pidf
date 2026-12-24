@@ -18,6 +18,11 @@ use crate::CosError;
 use crate::document::{Document, ObjectReader, XrefEntry, held_bytes};
 use crate::object::{Dict, ObjRef, Object, PdfString, Stream};
 
+mod written;
+pub(crate) use written::Written;
+#[cfg(test)]
+mod with_display_tests;
+
 /// Serialize one object. Deterministic: same object → same bytes.
 pub fn serialize(o: &Object, out: &mut Vec<u8>) {
     match o {
@@ -197,6 +202,35 @@ fn prepared<'a>(doc: &Document, source_num: u32, num: u32, generation: u16, o: &
     }
 }
 
+/// An edited object of an incremental write, as [`prepared`] and [`write_indirect`] write it: the
+/// bytes an earlier write of the same object made, when there are any (perf audit A3).
+fn write_edited(doc: &Document, write: u64, num: u32, generation: u16, o: &Arc<Object>, out: &mut Vec<u8>) {
+    let handler = match doc.output_security() {
+        (Some(_), encrypt_num) if Some(num) != encrypt_num && !doc.stored_as_is(num) => doc.output_security_shared(),
+        _ => None,
+    };
+    // An object whose encryption reads other objects is encrypted afresh each time.
+    let cacheable = handler.is_none() || written::encrypts_on_its_own(o);
+    if cacheable && let Some(bytes) = Written::get(doc.written(), write, num, generation, o, handler) {
+        out.extend_from_slice(&bytes);
+        return;
+    }
+    let start = out.len();
+    write_indirect(num, generation, &prepared(doc, num, num, generation, o), out);
+    #[cfg(test)]
+    SERIALIZED.with(|n| n.set(n.get() + 1));
+    if cacheable && let Some(bytes) = out.get(start..) {
+        Written::put(doc.written(), write, num, generation, o, handler, Arc::from(bytes));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Edited objects incremental writes serialized on this thread (rather than copied from
+    /// [`Written`]).
+    pub(crate) static SERIALIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn write_indirect(num: u32, generation: u16, o: &Object, out: &mut Vec<u8>) {
     let _ = writeln!(out, "{num} {generation} obj");
     serialize(o, out);
@@ -257,31 +291,122 @@ enum Row {
 /// incrementally — other readers would follow the broken chain — so it is rewritten in full,
 /// which also repairs the file (what users expect after "the file was damaged and repaired").
 pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosError> {
-    if doc.stream_limited() {
-        return Err(CosError::ReadOnlyLimit);
-    }
-    keyless_check(doc)?;
+    WRITES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Reconstructed files have no chain to append to; added or removed encryption must
     // rewrite every object; redaction must not leave the old revision behind. All need a full save.
-    if doc.reconstructed() || doc.encryption_changed() || doc.full_save_required() {
+    if !appendable(doc)? {
         return write_full(doc, opts);
     }
     let mut doc = doc.clone();
     stamp_mod_date(&mut doc, opts);
-    let original = doc.bytes().clone();
-    // The revision is written on its own and joined to the original at the end, so the result is
-    // allocated once at its exact size: growing a buffer that holds a large original past a
-    // guessed capacity would copy the whole file again and keep up to as much again unused.
-    let newline = !matches!(original.last(), Some(b'\n' | b'\r'));
-    // A file with bytes before its `%PDF-` header may count its offsets from the header. The new
-    // section then has to as well: readers take `/Prev` and `startxref` in one convention, and a
-    // mix sends them into reconstruction (#2364).
-    let shift = if doc.revisions().last().is_some_and(|r| r.header_relative) { doc.header_offset() } else { 0 };
-    let base = (original.len() + usize::from(newline)).saturating_sub(shift) as u64;
+    let start = UpdateStart::of(&doc);
+    let unlinked = if opts.drop_unlinked { unlinked_additions(&doc) } else { HashSet::new() };
+    let trailer = start.trailer(&doc, opts);
+    let update = write_update(&doc, doc.overlay_entries(), &unlinked, trailer, start.at(&doc));
+    Ok(start.joined(&[&update.out]))
+}
+
+/// Whether `doc` can be saved incrementally: refused when it can't be saved at all, `false` when
+/// it needs a full save (see [`write_incremental`]).
+fn appendable(doc: &Document) -> Result<bool, CosError> {
+    if doc.stream_limited() {
+        return Err(CosError::ReadOnlyLimit);
+    }
+    keyless_check(doc)?;
+    Ok(!(doc.reconstructed() || doc.encryption_changed() || doc.full_save_required()))
+}
+
+/// What an incremental update of a document is appended to: the bytes it reads, shared, not
+/// copied (a prefix of a shared buffer reads only its first part, and only that is written).
+struct UpdateStart {
+    original: crate::document::Source,
+    /// A newline goes between them when the original doesn't end in one.
+    newline: bool,
+    /// Where the update starts, in the offsets the file's cross-reference data counts.
+    base: u64,
+}
+
+impl UpdateStart {
+    fn of(doc: &Document) -> Self {
+        let original = doc.shared_source();
+        let newline = !matches!(original.last(), Some(b'\n' | b'\r'));
+        // A file with bytes before its `%PDF-` header may count its offsets from the header. The
+        // new section then has to as well: readers take `/Prev` and `startxref` in one
+        // convention, and a mix sends them into reconstruction (#2364).
+        let shift = if doc.revisions().last().is_some_and(|r| r.header_relative) { doc.header_offset() } else { 0 };
+        let base = (original.len() + usize::from(newline)).saturating_sub(shift) as u64;
+        Self { original, newline, base }
+    }
+
+    /// The first update's place: after the original, following its last section.
+    fn at(&self, doc: &Document) -> UpdateAt {
+        let last = doc.revisions().last();
+        UpdateAt { base: self.base, prev: last.map(|r| r.xref_offset), as_stream: last.is_some_and(|r| r.is_stream), size_floor: 0 }
+    }
+
+    /// `doc`'s trailer as an update writes it, with a file identifier.
+    fn trailer(&self, doc: &Document, opts: &SaveOptions) -> Dict {
+        let mut trailer = doc.trailer().clone();
+        if doc.output_security().0.is_none() {
+            ensure_id(&mut trailer, opts, &self.original); // an encrypted file's ID is part of its key
+        }
+        trailer
+    }
+
+    /// The original followed by `updates`. They are written on their own and joined to the
+    /// original here, so the result is allocated once at its exact size: growing a buffer that
+    /// holds a large original past a guessed capacity would copy the whole file again and keep up
+    /// to as much again unused.
+    fn joined(&self, updates: &[&[u8]]) -> Vec<u8> {
+        let len = updates.iter().fold(self.original.len() + usize::from(self.newline), |n, u| n.saturating_add(u.len()));
+        let mut file = Vec::with_capacity(len);
+        file.extend_from_slice(&self.original);
+        if self.newline {
+            file.push(b'\n');
+        }
+        for u in updates {
+            file.extend_from_slice(u);
+        }
+        file
+    }
+}
+
+/// Where an incremental update goes.
+struct UpdateAt {
+    /// Its first byte's offset in the file.
+    base: u64,
+    /// The cross-reference section it follows (`/Prev`).
+    prev: Option<u64>,
+    /// A cross-reference stream rather than a table, as the section it follows is.
+    as_stream: bool,
+    /// The least `/Size` it may give: what the section it follows covers.
+    size_floor: u32,
+}
+
+/// An incremental update as written.
+struct Update {
+    out: Vec<u8>,
+    /// Where its cross-reference section starts in the file.
+    xref_at: u64,
+    /// Its trailer's `/Size`.
+    size: u32,
+}
+
+/// Write `entries` of `doc` as an incremental update (§7.5.6) at `at`: the objects, then a
+/// cross-reference section with `trailer` (given `/Prev` and `/Size` here). Objects in `unlinked`
+/// are written as free.
+fn write_update(
+    doc: &Document,
+    entries: impl Iterator<Item = (u32, u16, Option<Arc<Object>>)>,
+    unlinked: &HashSet<u32>,
+    mut trailer: Dict,
+    at: UpdateAt,
+) -> Update {
+    let base = at.base;
     let mut out = Vec::new();
     let mut offsets: BTreeMap<u32, (u64, u16, bool)> = BTreeMap::new(); // num → (offset, gen, in use)
-    let unlinked = if opts.drop_unlinked { unlinked_additions(&doc) } else { HashSet::new() };
-    for (num, generation, obj) in doc.overlay_entries() {
+    let write = Written::begin(doc.written());
+    for (num, generation, obj) in entries {
         match obj {
             // Written as free, so `/Size` still covers every number this document handed out. The
             // generation stays: the number was never in use, and an undo can bring it back as is.
@@ -290,41 +415,94 @@ pub fn write_incremental(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, 
             }
             Some(o) => {
                 offsets.insert(num, (base + out.len() as u64, generation, true));
-                write_indirect(num, generation, &prepared(&doc, num, num, generation, &o), &mut out);
+                write_edited(doc, write, num, generation, &o, &mut out);
             }
             None => {
                 offsets.insert(num, (0, generation, false));
             }
         }
     }
-    let prev = doc.revisions().last().map(|r| r.xref_offset);
-    let as_stream = doc.revisions().last().is_some_and(|r| r.is_stream);
-    let mut trailer = doc.trailer().clone();
-    if doc.output_security().0.is_none() {
-        ensure_id(&mut trailer, opts, &original); // an encrypted file's ID is part of its key
-    }
-    if let Some(p) = prev {
+    if let Some(p) = at.prev {
         trailer.set(b"Prev".to_vec(), Object::Int(p as i64));
     }
-    let size = doc.next_num().max(trailer.int(b"Size").map_or(0, |n| n.clamp(0, i64::from(u32::MAX)) as u32));
-    if as_stream {
+    let size = doc.next_num().max(trailer.int(b"Size").map_or(0, |n| n.clamp(0, i64::from(u32::MAX)) as u32)).max(at.size_floor);
+    let xref_at = base + out.len() as u64;
+    let size = if at.as_stream {
         let rows = offsets.iter().map(|(n, (o, g, used))| (*n, if *used { Row::InFile(*o, *g) } else { Row::Free(*g) })).collect();
         write_xref_stream(&mut out, base, &mut trailer, rows, size);
+        size.saturating_add(1)
     } else {
         trailer.set(b"Size".to_vec(), Object::Int(size as i64));
-        let xref_at = base + out.len() as u64;
-        write_xref_table(&mut out, &offsets, prev.is_none());
+        write_xref_table(&mut out, &offsets, at.prev.is_none());
         out.extend_from_slice(b"trailer\n");
         write_dict(&trailer, &mut out);
         let _ = write!(out, "\nstartxref\n{xref_at}\n%%EOF\n");
+        size
+    };
+    Update { out, xref_at, size }
+}
+
+/// A working file and a display copy of it written as one file (see
+/// [`write_incremental_with_display`]).
+pub struct WithDisplay {
+    /// The original, the working file's update, then the display copy's update on top of it.
+    pub file: Vec<u8>,
+    /// How much of `file` is the working file: exactly what [`write_incremental`] writes of it.
+    pub working_len: usize,
+}
+
+/// [`write_incremental`] of `working`, and of `display`, a copy of it with more edits (what a
+/// viewer draws but never saves), as one file: the display copy's update follows the working
+/// file's, so the working file is the file's first `working_len` bytes and the whole file is the
+/// display copy. That is one buffer the size of the file where writing both is two (perf audit
+/// A1 step 5, the part the renderer needs no change for). The display update holds only the
+/// objects `display` has otherwise than `working`, and the trailer `display` has.
+///
+/// `None` when the two can't be written this way: either needs a full save, they don't read the
+/// same original, `working` has no change, or `display` undoes one of its changes.
+pub fn write_incremental_with_display(working: &Document, display: &Document) -> Result<Option<WithDisplay>, CosError> {
+    if !appendable(working)? || !appendable(display)? || !working.is_modified() {
+        return Ok(None);
     }
-    let mut file = Vec::with_capacity(original.len() + usize::from(newline) + out.len());
-    file.extend_from_slice(&original);
-    if newline {
-        file.push(b'\n');
+    let same_source = Arc::ptr_eq(working.bytes(), display.bytes())
+        && working.source().len() == display.source().len()
+        && working.source_identity() == display.source_identity();
+    if !same_source {
+        return Ok(None);
     }
-    file.extend_from_slice(&out);
-    Ok(file)
+    let working_slots: HashMap<u32, (u16, Option<Arc<Object>>)> = working.overlay_entries().map(|(n, g, o)| (n, (g, o))).collect();
+    let mut shared = 0usize;
+    let mut changed = Vec::new();
+    for (num, generation, obj) in display.overlay_entries() {
+        let same = working_slots.get(&num).is_some_and(|(g, o)| {
+            shared += 1;
+            *g == generation
+                && match (o, &obj) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        if !same {
+            changed.push((num, generation, obj));
+        }
+    }
+    if shared != working_slots.len() {
+        return Ok(None); // the display copy reads one of the working file's changes as the original
+    }
+    WRITES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let opts = SaveOptions::default();
+    let start = UpdateStart::of(working);
+    let first = write_update(working, working.overlay_entries(), &HashSet::new(), start.trailer(working, &opts), start.at(working));
+    let at = UpdateAt {
+        base: start.base.saturating_add(first.out.len() as u64),
+        prev: Some(first.xref_at),
+        as_stream: start.at(working).as_stream,
+        size_floor: first.size,
+    };
+    let second = write_update(display, changed.into_iter(), &HashSet::new(), start.trailer(display, &opts), at);
+    let working_len = start.original.len() + usize::from(start.newline) + first.out.len();
+    Ok(Some(WithDisplay { file: start.joined(&[&first.out, &second.out]), working_len }))
 }
 
 /// The objects [`write_full`] writes: everything reachable from the trailer's /Root, /Info and
@@ -398,8 +576,18 @@ pub fn reachable_objects(doc: &Document) -> Result<HashSet<u32>, CosError> {
     Ok(order.into_iter().map(|(r, _)| r.num).collect())
 }
 
+/// Whole files written ([`write_incremental`], [`write_full`]) in this process, on any thread.
+static WRITES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many whole files [`write_incremental`] and [`write_full`] have been asked to write in this
+/// process, on any thread: each is a buffer the size of the file. For diagnostics and benchmarks.
+pub fn writes_total() -> u64 {
+    WRITES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Write only reachable objects, renumbered from 1, with a table or cross-reference stream.
 pub fn write_full(doc: &Document, opts: &SaveOptions) -> Result<Vec<u8>, CosError> {
+    WRITES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if doc.stream_limited() {
         return Err(CosError::ReadOnlyLimit);
     }
@@ -551,7 +739,7 @@ fn full_save_trailer(doc: &Document, trailer_in: &Dict, map: &HashMap<ObjRef, u3
         }
     }
     if doc.output_security().0.is_none() {
-        ensure_id(&mut trailer, opts, doc.bytes());
+        ensure_id(&mut trailer, opts, doc.source());
     }
     if doc.new_id_required() {
         regenerate_id(&mut trailer, opts, out, doc.output_security().0.is_some());

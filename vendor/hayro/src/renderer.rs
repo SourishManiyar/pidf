@@ -11,6 +11,7 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use pic_scale::{
     ImageSize, ImageStore, ImageStoreMut, PicScaleError, Resampling, ResamplingFunction, Scaler,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::rc::Rc;
@@ -272,8 +273,8 @@ fn nearest_premultiplied_rgba(
     target: (u32, u32),
 ) -> Option<Vec<u8>> {
     let (samples, channels) = match color {
-        ImageData::Luma(luma) => (luma.data.as_slice(), 1),
-        ImageData::Rgb(rgb) => (rgb.data.as_slice(), 3),
+        ImageData::Luma(luma) => (&*luma.data, 1),
+        ImageData::Rgb(rgb) => (&*rgb.data, 3),
     };
     let mut out = image_buffer(image_byte_len(target.0, target.1, 4, MAX_IMAGE_PIXELS)?)?;
     for ty in 0..target.1 {
@@ -397,8 +398,8 @@ fn area_shrink_premultiplied(
     target: (u32, u32),
 ) -> Option<Vec<u8>> {
     let (samples, channels) = match color {
-        ImageData::Luma(luma) => (luma.data.as_slice(), 1),
-        ImageData::Rgb(rgb) => (rgb.data.as_slice(), 3),
+        ImageData::Luma(luma) => (&*luma.data, 1),
+        ImageData::Rgb(rgb) => (&*rgb.data, 3),
     };
     if samples.len() != source_byte_len(source.0, source.1, channels, MAX_IMAGE_PIXELS)?
         || alpha.len() != source_byte_len(source.0, source.1, 1, MAX_IMAGE_PIXELS)?
@@ -511,20 +512,21 @@ fn area_shrink_rows<const N: usize>(
 }
 
 /// PiDF patch: [`area_shrink`] for an image's pixel format. If it cannot run, the image keeps
-/// its source resolution, as when [`Renderer::resize_image_data`] fails.
+/// its source resolution, as when [`Renderer::resize_image_data`] fails. PiDF patch (36): the
+/// source may be borrowed from a decoded image the cache shares, which is never copied for it.
 fn area_resize(
-    data: Vec<u8>,
+    data: Cow<'_, [u8]>,
     source: (u32, u32),
     target: (u32, u32),
     format: ImagePixelFormat,
-) -> (Vec<u8>, u32, u32) {
+) -> (Cow<'_, [u8]>, u32, u32) {
     let shrunk = match format {
         ImagePixelFormat::Luma => area_shrink::<1>(&data, source, target),
         ImagePixelFormat::Rgb => area_shrink::<3>(&data, source, target),
         ImagePixelFormat::Rgba => area_shrink::<4>(&data, source, target),
     };
     match shrunk {
-        Some(out) => (out, target.0, target.1),
+        Some(out) => (Cow::Owned(out), target.0, target.1),
         None => {
             log::warn!(
                 "Image area shrink failed or exceeded its buffer limit; falling back to source data"
@@ -710,7 +712,15 @@ fn may_paint_canvas(
     reach: f64,
     width: u16,
     height: u16,
-) -> bool {
+) -> Option<Rect> {
+    let device = path_device_bounds(path, transform, reach);
+    paints_canvas(device, width, height).then_some(device)
+}
+
+/// PiDF patch (33): the device-space box [`may_paint_canvas`] reads: everything a path drawn
+/// with `transform` paints, its paint reaching `reach` past it in user space. Not finite for an
+/// empty path or a degenerate transform.
+fn path_device_bounds(path: &BezPath, transform: Affine, reach: f64) -> Rect {
     let mut points = Rect::new(
         f64::INFINITY,
         f64::INFINITY,
@@ -734,10 +744,9 @@ fn may_paint_canvas(
         }
     }
     let grow = reach + DRAW_SLACK;
-    let device = transform
+    transform
         .transform_rect_bbox(points.inflate(grow, grow))
-        .inflate(2.0, 2.0);
-    paints_canvas(device, width, height)
+        .inflate(2.0, 2.0)
 }
 
 /// PiDF patch: whether a `rect` drawn with `transform` can paint a pixel of a `width` ×
@@ -844,10 +853,11 @@ pub(crate) struct Renderer {
     /// PiDF patch (17): while the page's annotations are being drawn, paints keep their
     /// colours — reading colours replace document colours, never annotation colours.
     in_annotations: bool,
-    /// PiDF patch (33): something was drawn that a [`ColorReplacement::hide_paints`] pass
-    /// of the same page would draw too (see [`crate::RenderReport`]). Set conservatively: it may
-    /// be set when that pass would draw nothing, never left unset when it would draw something.
-    pub(crate) kept_paints: bool,
+    /// PiDF patch (33): a device-space box holding everything drawn on this canvas that a
+    /// [`ColorReplacement::hide_paints`] pass of the same page would draw too (see
+    /// [`crate::RenderReport`]), `None` while there is nothing. Conservative: it may hold more than
+    /// that pass draws, never less, so the pass can be clipped to it without changing a pixel.
+    kept_bounds: Option<Rect>,
     /// PiDF patch (22): one entry per transparency group pushed, whether it is a knockout
     /// group (`Device::set_knockout`).
     knockout: Vec<bool>,
@@ -1005,7 +1015,7 @@ impl Renderer {
             ctx: RenderContext::new_with(width, height, settings),
             color_replacement,
             in_annotations: false,
-            kept_paints: false,
+            kept_bounds: None,
             knockout: Vec::new(),
             erasing: false,
             knockout_passes: Vec::new(),
@@ -1113,7 +1123,7 @@ impl Renderer {
                 // original values, so it is never remapped by the reading-colours setting.
                 color_replacement: None,
                 in_annotations: false,
-                kept_paints: false,
+                kept_bounds: None,
                 knockout: Vec::new(),
                 erasing: false,
                 knockout_passes: Vec::new(),
@@ -1131,7 +1141,7 @@ impl Renderer {
             };
             let mut mask_pix = offscreen_pixmap(self.ctx.width(), self.ctx.height(), false);
             let rgb_data = ImageData::Rgb(RgbData {
-                data: dummy_rgb,
+                data: dummy_rgb.into(),
                 width: alpha_data.width,
                 height: alpha_data.height,
                 interpolate: alpha_data.interpolate,
@@ -1155,16 +1165,16 @@ impl Renderer {
         self.ctx.pop_layer();
     }
 
-    fn resize_image_data(
+    fn resize_image_data<'d>(
         &self,
-        data: Vec<u8>,
+        data: Cow<'d, [u8]>,
         src_width: u32,
         src_height: u32,
         new_width: u32,
         new_height: u32,
         pixel_format: ImagePixelFormat,
         interpolate: bool,
-    ) -> (Vec<u8>, u32, u32) {
+    ) -> (Cow<'d, [u8]>, u32, u32) {
         // PiDF patch (#624): `/Interpolate` governs the pre-minification pass too. Using
         // Catmull-Rom here for an image that did not request interpolation blends hard edges
         // before ImageQuality::Low gets a chance to sample it. Keep the pre-resize (and its
@@ -1211,7 +1221,7 @@ impl Renderer {
             ),
         };
         match resized {
-            Ok(out) => (out, new_width, new_height),
+            Ok(out) => (Cow::Owned(out), new_width, new_height),
             Err(original) => {
                 log::warn!(
                     "Image resampling failed or exceeded its buffer limit; falling back to source data"
@@ -1221,11 +1231,11 @@ impl Renderer {
         }
     }
 
-    fn resize_image_data_impl<const N: usize>(
+    fn resize_image_data_impl<'d, const N: usize>(
         &self,
         scaler: &Scaler,
         interpolate: bool,
-        data: Vec<u8>,
+        data: Cow<'d, [u8]>,
         src_width: u32,
         src_height: u32,
         new_width: u32,
@@ -1235,7 +1245,7 @@ impl Renderer {
             ImageSize,
             ImageSize,
         ) -> Result<Arc<Resampling<u8, N>>, PicScaleError>,
-    ) -> Result<Vec<u8>, Vec<u8>> {
+    ) -> Result<Vec<u8>, Cow<'d, [u8]>> {
         // PiDF patch: validate before constructing a plan or allocating its output/scratch.
         // Returning the owned input preserves both its pixels and dimensions on any failure.
         let resized = (|| {
@@ -1374,7 +1384,7 @@ impl Renderer {
                 match on_grid {
                     Some(data) => {
                         alpha_data = Some(LumaData {
-                            data,
+                            data: data.into(),
                             width: source_width,
                             height: source_height,
                             interpolate,
@@ -1492,10 +1502,12 @@ impl Renderer {
         let mut premultiplied = direct.is_some();
         // Preserve the single-channel/RGB fast paths. With alpha, expand directly to RGBA;
         // every source and alpha length was validated before zipping or allocating.
-        let (data, format) = match (direct, image_data, alpha_data) {
-            (Some(rgba), _, _) => (rgba, ImagePixelFormat::Rgba),
-            (None, ImageData::Luma(luma), None) => (luma.data, ImagePixelFormat::Luma),
-            (None, ImageData::Rgb(rgb), None) => (rgb.data, ImagePixelFormat::Rgb),
+        // PiDF patch (36): an image without alpha is read where the decoded image keeps it
+        // (shared with the decoded-image cache), not copied out of it.
+        let (data, format) = match (direct, &image_data, alpha_data) {
+            (Some(rgba), _, _) => (Cow::Owned(rgba), ImagePixelFormat::Rgba),
+            (None, ImageData::Luma(luma), None) => (Cow::Borrowed(&*luma.data), ImagePixelFormat::Luma),
+            (None, ImageData::Rgb(rgb), None) => (Cow::Borrowed(&*rgb.data), ImagePixelFormat::Rgb),
             (None, image, Some(alpha)) => {
                 let Some(len) = source_byte_len(source_width, source_height, 4, MAX_IMAGE_PIXELS)
                 else {
@@ -1512,7 +1524,7 @@ impl Renderer {
                         rgba.extend(
                             luma.data
                                 .iter()
-                                .zip(alpha.data)
+                                .zip(alpha.data.iter().copied())
                                 .flat_map(|(g, a)| [*g, *g, *g, a]),
                         );
                     }
@@ -1522,12 +1534,12 @@ impl Renderer {
                                 .as_chunks::<3>()
                                 .0
                                 .iter()
-                                .zip(alpha.data)
+                                .zip(alpha.data.iter().copied())
                                 .flat_map(|([r, g, b], a)| [*r, *g, *b, a]),
                         );
                     }
                 }
-                (rgba, ImagePixelFormat::Rgba)
+                (Cow::Owned(rgba), ImagePixelFormat::Rgba)
             }
         };
         let (data, mut img_width, mut img_height) = if premultiplied {
@@ -1536,8 +1548,9 @@ impl Renderer {
             let mut data = data;
             if matches!(format, ImagePixelFormat::Rgba) {
                 // Averaging straight colours would bleed the colour of transparent samples into
-                // their neighbours; premultiplied colours count each by its coverage.
-                premultiply_rgba(&mut data);
+                // their neighbours; premultiplied colours count each by its coverage. (RGBA
+                // is always built above, so `to_mut` never copies.)
+                premultiply_rgba(data.to_mut());
                 premultiplied = true;
             }
             area_resize(data, (source_width, source_height), (new_width, new_height), format)
@@ -1565,7 +1578,7 @@ impl Renderer {
             source_height as f64 / img_height as f64,
         );
         let mut rgba_data = if matches!(format, ImagePixelFormat::Rgba) {
-            data
+            data.into_owned()
         } else {
             let Some(len) = image_byte_len(img_width, img_height, 4, MAX_IMAGE_PIXELS) else {
                 return;
@@ -1654,7 +1667,7 @@ impl Renderer {
             // remapped by the reading-colours setting.
             color_replacement: None,
             in_annotations: false,
-            kept_paints: false,
+            kept_bounds: None,
             knockout: Vec::new(),
             erasing: false,
             knockout_passes: Vec::new(),
@@ -1706,10 +1719,11 @@ impl Renderer {
 
         self.ctx.set_transform(transform);
         self.ctx.set_paint(image);
-        // PiDF patch (33): pictures (and groups drawn offscreen) are never hidden.
-        self.kept_paints = true;
-        self.ctx
-            .fill_rect(&Rect::new(0.0, 0.0, width as f64, height as f64));
+        // PiDF patch (33): pictures (and groups drawn offscreen) are never hidden. The fill
+        // covers the pixmap's rectangle, plus antialiasing.
+        let rect = Rect::new(0.0, 0.0, width as f64, height as f64);
+        self.keep(transform.transform_rect_bbox(rect).inflate(2.0, 2.0));
+        self.ctx.fill_rect(&rect);
     }
 
     /// PiDF patch (27): one ink pass of `group` (see [`InkState`]) on a `width` × `height`
@@ -1727,7 +1741,7 @@ impl Renderer {
             ctx: RenderContext::new_with(width, height, derive_settings(self.ctx.render_settings())),
             color_replacement: None,
             in_annotations: self.in_annotations,
-            kept_paints: false,
+            kept_bounds: None,
             inside_pattern: self.inside_pattern,
             soft_mask_cache: HashMap::default(),
             tiling_cells: TilingCells::default(),
@@ -1829,8 +1843,9 @@ impl Renderer {
     /// PiDF patch (33): note that `paint` (as the content gave it, before any mapping) is
     /// drawn, and whether a [`ColorReplacement::hide_paints`] pass would draw it too: the same
     /// test as [`Self::replaced`] then [`Self::hidden`] with `hide_paints` set.
-    fn note_paint(&mut self, paint: &Paint<'_>, is_text: bool) {
-        if self.kept_paints {
+    /// `device` is the box it paints in (from [`may_paint_canvas`]).
+    fn note_paint(&mut self, paint: &Paint<'_>, is_text: bool, device: Rect) {
+        if self.keeps_whole_canvas() {
             return;
         }
         let hidden = match (self.color_replacement, paint) {
@@ -1841,7 +1856,42 @@ impl Renderer {
             }
             _ => false,
         };
-        self.kept_paints = !hidden;
+        if !hidden {
+            self.keep(device);
+        }
+    }
+
+    fn canvas(&self) -> Rect {
+        Rect::new(0.0, 0.0, f64::from(self.ctx.width()), f64::from(self.ctx.height()))
+    }
+
+    /// PiDF patch (33): whether [`Self::kept_bounds`] already holds the whole canvas.
+    fn keeps_whole_canvas(&self) -> bool {
+        self.kept_bounds.is_some_and(|r| r.contains_rect(self.canvas()))
+    }
+
+    /// PiDF patch (33): adds `device`, a box something kept was drawn in, to
+    /// [`Self::kept_bounds`]. A box that isn't finite counts as the whole canvas; the part off the
+    /// canvas draws nothing.
+    fn keep(&mut self, device: Rect) {
+        let canvas = self.canvas();
+        let on_canvas = if device.is_finite() { device.intersect(canvas) } else { canvas };
+        if on_canvas.width() <= 0.0 || on_canvas.height() <= 0.0 {
+            return;
+        }
+        self.kept_bounds = Some(self.kept_bounds.map_or(on_canvas, |kept| kept.union(on_canvas)));
+    }
+
+    /// PiDF patch (33): [`Self::kept_bounds`] in whole pixels, `[x, y, width, height]` on the
+    /// canvas, grown outwards to pixel edges.
+    pub(crate) fn kept_pixels(&self) -> Option<[u16; 4]> {
+        let r = self.kept_bounds?;
+        let (w, h) = (self.ctx.width(), self.ctx.height());
+        // Within the canvas (`keep` clips to it) and finite, so each fits u16.
+        let at = |v: f64, max: u16| v.clamp(0.0, f64::from(max)) as u16;
+        let (x0, y0) = (at(r.x0.floor(), w), at(r.y0.floor(), h));
+        let (x1, y1) = (at(r.x1.ceil(), w), at(r.y1.ceil(), h));
+        (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
     }
 
     /// PiDF patch (32): whether `paint` is one [`ColorReplacement::hide_paints`] took out,
@@ -1918,7 +1968,8 @@ impl Renderer {
 
     fn draw_shape(&mut self, path: &BezPath, is_stroke: bool) {
         // PiDF patch (33): a knockout shading, never hidden.
-        self.kept_paints = true;
+        let reach = if is_stroke { stroke_reach(self.ctx.stroke()) } else { 0.0 };
+        self.keep(path_device_bounds(path, *self.ctx.transform(), reach));
         if is_stroke {
             self.ctx.stroke_path(path);
         } else {
@@ -2165,11 +2216,11 @@ impl Renderer {
         self.ctx.set_transform(transform);
         let reach = self.set_stroke_properties(stroke_props, is_text, path);
         // PiDF patch: see `may_paint_canvas`.
-        if !may_paint_canvas(path, transform, reach, self.ctx.width(), self.ctx.height()) {
+        let Some(device) = may_paint_canvas(path, transform, reach, self.ctx.width(), self.ctx.height()) else {
             return;
-        }
+        };
 
-        self.note_paint(paint, is_text);
+        self.note_paint(paint, is_text, device);
         // PiDF patch: apply the reading-colours mapping before painting.
         let paint = self.replaced(paint, is_text);
         if self.hidden(&paint) {
@@ -2198,11 +2249,11 @@ impl Renderer {
         self.ctx.set_fill_rule(convert_fill_rule(fill_rule));
         self.ctx.set_transform(transform);
         // PiDF patch: see `may_paint_canvas`.
-        if !may_paint_canvas(path, transform, 0.0, self.ctx.width(), self.ctx.height()) {
+        let Some(device) = may_paint_canvas(path, transform, 0.0, self.ctx.width(), self.ctx.height()) else {
             return;
-        }
+        };
 
-        self.note_paint(paint, is_text);
+        self.note_paint(paint, is_text, device);
         // PiDF patch: apply the reading-colours mapping before painting.
         let paint = self.replaced(paint, is_text);
         if self.hidden(&paint) {
@@ -2364,7 +2415,7 @@ impl<'a> Device<'a> for Renderer {
                                 self.ctx.set_fill_rule(Fill::NonZero);
 
                                 let rgb_data = ImageData::Rgb(RgbData {
-                                    data: rgb_bytes,
+                                    data: rgb_bytes.into(),
                                     width: stencil.width,
                                     height: stencil.height,
                                     interpolate: stencil.interpolate,
@@ -2441,8 +2492,9 @@ impl<'a> Device<'a> for Renderer {
                                     if let Some(clip_path) = clip_path.as_ref() {
                                         self.push_clip_path_inner(clip_path, FillRule::NonZero);
                                     }
-                                    // PiDF patch (33): counted as kept whatever its paint.
-                                    self.kept_paints = true;
+                                    // PiDF patch (33): counted as kept whatever its paint,
+                                    // inside the clip of `device_rect`.
+                                    self.keep(device_rect);
                                     self.ctx.fill_rect(&stencil_rect);
                                     if clip_path.is_some() {
                                         self.ctx.pop_clip_path();
@@ -2467,7 +2519,7 @@ impl<'a> Device<'a> for Renderer {
                                 let in_type3_glyph = std::mem::replace(&mut self.in_type3_glyph, false);
                                 self.draw_image(
                                     ImageData::Rgb(RgbData {
-                                        data: white,
+                                        data: white.into(),
                                         width: stencil.width,
                                         height: stencil.height,
                                         interpolate: stencil.interpolate,
@@ -2790,11 +2842,11 @@ impl<'a> Device<'a> for Renderer {
                 self.ctx.set_fill_rule(convert_fill_rule(*fill_rule));
                 self.ctx.set_transform(transform);
                 // PiDF patch: see `may_paint_canvas`.
-                if !may_paint_canvas(&path, transform, 0.0, self.ctx.width(), self.ctx.height()) {
+                let Some(device) = may_paint_canvas(&path, transform, 0.0, self.ctx.width(), self.ctx.height()) else {
                     return;
-                }
+                };
 
-                self.note_paint(paint, false);
+                self.note_paint(paint, false, device);
                 // PiDF patch: apply the reading-colours mapping before painting.
                 let paint = self.replaced(paint, false);
                 if self.hidden(&paint) {
@@ -2936,7 +2988,7 @@ fn draw_soft_mask(mask: &SoftMask<'_>, settings: RenderSettings, width: u16, hei
         // content is never remapped by the reading-colours setting.
         color_replacement: None,
         in_annotations: false,
-        kept_paints: false,
+        kept_bounds: None,
         knockout: Vec::new(),
         erasing: false,
         knockout_passes: Vec::new(),
@@ -3280,8 +3332,8 @@ mod area_shrink_tests {
             let gray = noise(pixels, i as u32 + 11);
             let rgb = noise(pixels * 3, i as u32 + 13);
             let colors = [
-                ImageData::Luma(LumaData { data: gray.clone(), width: w, height: h, interpolate: false, scale_factors: (1.0, 1.0) }),
-                ImageData::Rgb(RgbData { data: rgb.clone(), width: w, height: h, interpolate: false, scale_factors: (1.0, 1.0) }),
+                ImageData::Luma(LumaData { data: gray.clone().into(), width: w, height: h, interpolate: false, scale_factors: (1.0, 1.0) }),
+                ImageData::Rgb(RgbData { data: rgb.clone().into(), width: w, height: h, interpolate: false, scale_factors: (1.0, 1.0) }),
             ];
             for color in &colors {
                 let mut whole: Vec<u8> = match color {
@@ -3301,7 +3353,7 @@ mod area_shrink_tests {
     }
 
     fn mask(data: &[u8], width: u32, height: u32) -> LumaData {
-        LumaData { data: data.to_vec(), width, height, interpolate: false, scale_factors: (1.0, 1.0) }
+        LumaData { data: data.into(), width, height, interpolate: false, scale_factors: (1.0, 1.0) }
     }
 
     /// Each image sample takes the mask sample under its centre, at whole and fractional ratios.

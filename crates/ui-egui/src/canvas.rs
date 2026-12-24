@@ -61,7 +61,9 @@ use cache::{
     rgba_bytes,
 };
 use cache::{OLD_TILES, PageTex, STALE_TAG, TEXT_TAG, TILE_BYTES, scale_tag, tag_scale, texture_bytes, tile_side};
+pub use find::Excerpt;
 pub use find::Find;
+pub(crate) use find::PANEL_RESULTS;
 use find::find_bar;
 pub(crate) use navigation::shortcuts;
 pub(crate) use organize::drop_gap;
@@ -650,6 +652,8 @@ pub struct DocView {
     /// Screen rects of the pages drawn last frame (hit-testing, tests, automation).
     screen_rects: Vec<(usize, Rect)>,
     screen_xforms: Vec<(usize, PageXform)>,
+    /// The pages' layout last worked out, and what for ([`DocView::cached_layout`]).
+    layout_cache: Option<zoom::CachedLayout>,
     /// Pixels per point last frame, for telling a rounding sliver of a page from a visible one.
     screen_ppp: f32,
     /// The scroll viewport on screen last frame.
@@ -693,7 +697,7 @@ pub struct DocView {
     pub pending_edit: Option<Edit>,
     /// Edit text: the lines per page (with the document generation they were read at), and the
     /// line being edited.
-    pub(crate) edit_lines: HashMap<usize, (u64, Vec<pidf_engine::TextBlock>)>,
+    pub(crate) edit_lines: HashMap<usize, (u64, Arc<[pidf_engine::TextBlock]>)>,
     /// Edit text: a click on grouped artwork with text queued [`Edit::PrepareText`] for its page:
     /// the page and the point clicked (user space), whose paragraph opens once the page is
     /// prepared, so one click on grouped text starts editing it.
@@ -709,7 +713,7 @@ pub struct DocView {
     pub(crate) text_background: crate::edit_text_ui::TextBackground,
     pub(crate) move_background: crate::content_ui::MoveBackground,
     /// Edit text & images: the images per page (by document generation), and the selected one.
-    pub(crate) edit_images: HashMap<usize, (u64, Vec<pidf_engine::PageImage>)>,
+    pub(crate) edit_images: HashMap<usize, (u64, Arc<[pidf_engine::PageImage]>)>,
     pub(crate) objects: crate::object_ui::ObjectSelection,
     pub image_selection: Option<crate::edit_text_ui::ImageSelection>,
     /// Select tool: the picture clicked, to copy in its original format.
@@ -837,6 +841,8 @@ pub struct DocView {
     /// The current page the Pages panel last followed: it scrolls to the current page's
     /// thumbnail only when the page changes.
     pub(crate) panel_followed: Option<usize>,
+    /// Where the Pages panel's thumbnails go, kept between frames (`panels::PageRows`).
+    pub(crate) pages_rows: crate::panels::PageRows,
     /// Scale of the thumbnails in the Pages inspector, independent of document and grid zoom.
     thumbnail_zoom: f32,
     /// How large the page grid draws its pages (1.0 = the usual thumbnails).
@@ -1153,6 +1159,7 @@ impl DocView {
             page_sizes: info.pages.iter().map(|p| (p.width, p.height)).collect(),
             screen_rects: Vec::new(),
             screen_xforms: Vec::new(),
+            layout_cache: None,
             screen_ppp: 1.0,
             viewport_screen: Rect::NOTHING,
             zoom_anchor: None,
@@ -1192,6 +1199,7 @@ impl DocView {
             pages_panel: None,
             panel_gap: None,
             panel_followed: None,
+            pages_rows: Default::default(),
             thumbnail_zoom: 1.0,
             grid_zoom: 1.0,
             grid_zoom_request: None,
@@ -1394,7 +1402,7 @@ type PageRenders = (Vec<(usize, f32, u64, Option<Tile>)>, Vec<usize>);
 /// What the page-scroll closure reads: this frame's zoom, scrolling, tool and document state.
 #[derive(Clone, Copy)]
 struct PageEnv<'a> {
-    added: &'a Vec<pidf_engine::Added>,
+    added: &'a [pidf_engine::Added],
     /// Preferences ▸ Reference preview size, in percent ([`link_peek::PREVIEW_SIZES`]).
     link_preview_size: u16,
     /// Preferences ▸ Show a reference preview when the pointer rests on a link.
@@ -1424,7 +1432,7 @@ struct PageEnv<'a> {
     custom_stamp: &'a Option<crate::stamps_ui::CustomStamp>,
     date_text: &'a Result<String, String>,
     doc: &'a pidf_engine::Document,
-    doc_links: &'a Vec<pidf_engine::LinkItem>,
+    doc_links: &'a [pidf_engine::LinkItem],
     edge_delta: Vec2,
     editing_content: bool,
     form: &'a Arc<Vec<pidf_engine::FormField>>,
@@ -1451,7 +1459,9 @@ struct PageEnv<'a> {
     prefs: &'a comments::CommentPrefs,
     preparing: bool,
     prepare_tab_order: Option<&'a [(usize, usize)]>,
-    rects: &'a Vec<Rect>,
+    rects: &'a [Rect],
+    /// Each page's row ([`zoom::CachedLayout::row_bounds`]).
+    row_bounds: &'a [(f32, f32)],
     redact_mark: ([f64; 3], f64),
     scale: f32,
     selection_wheel: bool,
@@ -1467,7 +1477,8 @@ struct PageEnv<'a> {
     tool: QuickTool,
     units: crate::units::Unit,
     unobstructed: bool,
-    visible_pages: &'a Vec<usize>,
+    /// The row shown when not scrolling continuously (`shown_row`).
+    current_row: &'a [usize],
     y_shift: f32,
     fill_text_size: f64,
     fill_text_color: [f64; 3],
@@ -1714,6 +1725,23 @@ fn paint_page_surface(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFra
     }
 }
 
+/// Whether a tile of an earlier zoom still shows: part of it, `tile_uv` (`[u0, v0, u1, v1]` of
+/// the page), lies in the visible part `vis_uv`, and a current tile over that part has not
+/// arrived (`is_ready` at its device-pixel origin; tiles of side `ts` on a `dw`×`dh` page).
+/// Current tiles are opaque page rasters drawn over it, so one wholly under them changes nothing.
+fn older_tile_visible_and_unoccluded(tile_uv: [f32; 4], vis_uv: [f32; 4], dw: u32, dh: u32, ts: u32, is_ready: impl Fn(u32, u32) -> bool) -> bool {
+    let (u0, v0) = (tile_uv[0].max(vis_uv[0]), tile_uv[1].max(vis_uv[1]));
+    let (u1, v1) = (tile_uv[2].min(vis_uv[2]), tile_uv[3].min(vis_uv[3]));
+    if u1 <= u0 || v1 <= v0 || ts == 0 {
+        return false;
+    }
+    let (fw, fh) = (dw as f32, dh as f32);
+    let (tx0, ty0) = ((u0 * fw) as u32 / ts, (v0 * fh) as u32 / ts);
+    let tx1 = ((u1 * fw).ceil() as u32).min(dw).saturating_sub(1) / ts;
+    let ty1 = ((v1 * fh).ceil() as u32).min(dh).saturating_sub(1) / ts;
+    !(ty0..=ty1).all(|ty| (tx0..=tx1).all(|tx| is_ready(tx * ts, ty * ts)))
+}
+
 /// Paints the tiles of a page too big to draw whole: the tiles of earlier zooms first, stretched,
 /// then the visible tiles of this one, nearest the viewport centre first, asking for those missing.
 fn paint_page_tiles(
@@ -1741,18 +1769,29 @@ fn paint_page_tiles(
     let corners = [vis.left_top(), vis.right_top(), vis.right_bottom(), vis.left_bottom()].map(|c| xf.screen_to_norm(c));
     let (u0, u1) = corners.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c.0), b.max(c.0)));
     let (v0, v1) = corners.iter().fold((1.0f32, 0.0f32), |(a, b), c| (a.min(c.1), b.max(c.1)));
-    let (vx0, vy0) = ((u0.max(0.0) * dw as f32) as u32, (v0.max(0.0) * dh as f32) as u32);
-    let (vx1, vy1) = (((u1.min(1.0) * dw as f32).ceil() as u32).min(dw), ((v1.min(1.0) * dh as f32).ceil() as u32).min(dh));
+    let vis_uv = [u0.max(0.0), v0.max(0.0), u1.min(1.0), v1.min(1.0)];
+    let (vx0, vy0) = ((vis_uv[0] * dw as f32) as u32, (vis_uv[1] * dh as f32) as u32);
+    let (vx1, vy1) = (((vis_uv[2] * dw as f32).ceil() as u32).min(dw), ((vis_uv[3] * dh as f32).ceil() as u32).min(dh));
     // Tiles of earlier zooms first, stretched, the nearest scale last (on top):
-    // until the current tiles arrive, a zoom shows them rather than the backdrop.
-    let mut older: Vec<(f32, u32, u32, &TextureHandle)> =
-        view.tiles.iter().filter(|((p, t, _, _), _)| *p == i && *t != tag).map(|((_, t, ox, oy), tex)| (tag_scale(*t), *ox, *oy, tex)).collect();
-    older.sort_by(|a, b| (b.0 / scale).ln().abs().total_cmp(&(a.0 / scale).ln().abs()));
-    for (s, ox, oy, tex) in older {
+    // until the current tiles arrive, a zoom shows them rather than the backdrop. Those off
+    // screen, or under current tiles that have all arrived, are not drawn.
+    let mut older: Vec<(f32, [f32; 4], &TextureHandle)> = Vec::new();
+    for (&(p, t, ox, oy), tex) in &view.tiles {
+        if p != i || t == tag {
+            continue;
+        }
+        let s = tag_scale(t);
         let (ow, oh) = (device_pixels(pw_pt, s) as f32, device_pixels(ph_pt, s) as f32);
         let [w, h] = tex.size();
         let (x, y) = (ox as f32, oy as f32);
-        paint_image_suppressed(&xf, painter, tex.id(), x / ow, y / oh, (x + w as f32) / ow, (y + h as f32) / oh, active_drag_suppress, false);
+        let uv = [x / ow, y / oh, (x + w as f32) / ow, (y + h as f32) / oh];
+        if older_tile_visible_and_unoccluded(uv, vis_uv, dw, dh, ts, |cx, cy| view.tiles.contains_key(&(i, tag, cx, cy))) {
+            older.push((s, uv, tex));
+        }
+    }
+    older.sort_by(|a, b| (b.0 / scale).ln().abs().total_cmp(&(a.0 / scale).ln().abs()));
+    for (_, [u0, v0, u1, v1], tex) in older {
+        paint_image_suppressed(&xf, painter, tex.id(), u0, v0, u1, v1, active_drag_suppress, false);
     }
     // Visible tiles, nearest the viewport centre first: each tile costs a full
     // page interpret, so the workers sharpen what is looked at before the edges.
@@ -1792,14 +1831,37 @@ fn paint_page_tiles(
     }
 }
 
-/// Images parsed once per page and document edit generation, shared by painting and menus.
-fn cached_edit_images<'a>(view: &'a mut DocView, doc: &pidf_engine::Document, page: usize) -> &'a [pidf_engine::PageImage] {
-    let generation = doc.edit_generation();
-    let entry = view.edit_images.entry(page).or_insert_with(|| (generation, doc.page_images(page)));
-    if entry.0 != generation {
-        *entry = (generation, doc.page_images(page));
+/// Pages an edit cache ([`DocView::edit_lines`], [`DocView::edit_images`]) holds at most. Edit
+/// text works on the pages in view, so a handful is enough; without a cap, scrolling a long
+/// document in Edit text keeps every page's paragraphs and pictures until the next edit.
+pub(crate) const MAX_EDIT_CACHE_PAGES: usize = 16;
+
+/// `page`'s entry in an edit cache at the document's `generation`, loaded with `load` when
+/// missing. A hit hands out the cached slice itself (an `Arc` clone, no copy). Before a load, a
+/// full cache, or one holding another generation's entries (stale after an edit, undo or redo),
+/// is emptied.
+fn edit_cache_entry<T>(map: &mut HashMap<usize, (u64, Arc<[T]>)>, generation: u64, page: usize, load: impl FnOnce() -> Arc<[T]>) -> Arc<[T]> {
+    if let Some((g, entry)) = map.get(&page)
+        && *g == generation
+    {
+        return entry.clone();
     }
-    &entry.1
+    if map.len() >= MAX_EDIT_CACHE_PAGES || map.values().any(|(g, _)| *g != generation) {
+        map.clear();
+    }
+    let entry = load();
+    map.insert(page, (generation, entry.clone()));
+    entry
+}
+
+/// Images parsed once per page and document edit generation, shared by painting and menus.
+fn cached_edit_images(view: &mut DocView, doc: &pidf_engine::Document, page: usize) -> Arc<[pidf_engine::PageImage]> {
+    edit_cache_entry(&mut view.edit_images, doc.edit_generation(), page, || doc.page_images_shared(page))
+}
+
+/// Paragraphs parsed once per page and document edit generation, shared by the input handlers.
+fn cached_edit_lines(view: &mut DocView, doc: &pidf_engine::Document, page: usize) -> Arc<[pidf_engine::TextBlock]> {
+    edit_cache_entry(&mut view.edit_lines, doc.edit_generation(), page, || doc.text_blocks_shared(page))
 }
 
 fn draw_page(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFrame<'_>, i: usize) {
@@ -1921,11 +1983,12 @@ fn draw_pages(
         precise_scroll,
         prefs,
         preparing,
+        row_bounds,
         selection_wheel,
         single_paging,
         tool,
         unobstructed,
-        visible_pages,
+        current_row,
         y_shift,
         ..
     } = *env;
@@ -2025,8 +2088,19 @@ fn draw_pages(
         peek_link: None,
         hover_link: None,
     };
-    for &i in visible_pages {
-        draw_page(ui, view, &mut frame, i);
+    if view.continuous {
+        // Only the pages whose rows reach the band `draw_page` draws (the view and 400 points
+        // around it), a little wider for the snapping to pixels: it returns at once for the
+        // others. Rows only grow down the document, so finding them is a search, not a walk
+        // over every page.
+        let band = visible.expand(400.0).translate(-origin.to_vec2()).expand(2.0);
+        for i in zoom::visible_page_range(row_bounds, band.top(), band.bottom()) {
+            draw_page(ui, view, &mut frame, i);
+        }
+    } else {
+        for &i in current_row {
+            draw_page(ui, view, &mut frame, i);
+        }
     }
     let PageFrame {
         wanted,
@@ -2244,7 +2318,7 @@ fn draw_pages(
             && let Some((page, Owner::Picture { index, .. })) = view.menu_for
             && let Some(sel) = view.image_selection.clone().filter(|s| (s.page, s.index) == (page, index))
         {
-            let images = cached_edit_images(view, doc, sel.page).to_vec();
+            let images = cached_edit_images(view, doc, sel.page);
             // Paste lands where the menu opened, on the picture's page: the right-click that opened
             // it went to that page (`page_input`), and another page's point means nothing there.
             let at = view.comments.context_at.filter(|(page, _)| *page == sel.page).map(|(_, at)| at);
@@ -2694,18 +2768,12 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     // Text layers: visible pages for selection, every page while a search is active. (Select All
     // of the document needs no more: shown pages highlight as their text comes, and Copy reads
     // the rest, as text far away is let go to bound memory.)
-    let need_text = |p: &usize| !view.texts.contains_key(p) && !view.text_failed.contains(p);
-    let mut text_pages: Vec<usize> = if hand { Vec::new() } else { visible_now.iter().copied().filter(need_text).collect() };
-    // A selection across pages copies and marks every page it covers, scrolled past or not.
-    if let Some(s) = view.selection {
-        let rest: Vec<usize> = s.pages().filter(|p| *p < info.pages.len()).filter(need_text).filter(|p| !text_pages.contains(p)).collect();
-        text_pages.extend(rest);
-    }
-    if view.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty()) {
-        let n = info.pages.len();
-        let rest: Vec<usize> = (0..n).map(|k| (cur + k) % n).filter(need_text).filter(|p| !text_pages.contains(p)).collect();
-        text_pages.extend(rest);
-    }
+    // A page the search has read is not asked for again for the same query when its text has
+    // been let go under the search's budget (`retain_text_layers`), unless it is shown.
+    let searched = view.find.as_ref().filter(|f| !f.case_query.trim().is_empty()).map(|f| &f.searched_pages);
+    let text_pages = collect_text_pages(info.pages.len(), cur, hand, &visible_now, view.selection, searched, |p| {
+        !view.texts.contains_key(p) && !view.text_failed.contains(p)
+    });
     queue.extend(text_pages.into_iter().map(|page| RenderRequest {
         page,
         kind: RequestKind::Text,
@@ -2716,6 +2784,43 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     }));
     view.frame_queue = queue;
     view.frame_visible = visible_now.iter().copied().collect();
+}
+
+/// The pages whose text layers to ask for, in order, each once: those shown (unless panning by
+/// hand), then those a selection covers (a selection across pages copies and marks every page it
+/// covers, scrolled past or not), then while a search is on (`searched`, the pages it has read)
+/// every other page from `cur` on, wrapping round, but those it has read. `need_text` says whether
+/// a page lacks its layer. Pages already listed are found in a
+/// set: a search of a long document lists every page, and looking each up in the list was
+/// quadratic.
+fn collect_text_pages(
+    page_count: usize,
+    cur: usize,
+    hand: bool,
+    visible_now: &[usize],
+    selection: Option<Selection>,
+    searched: Option<&HashSet<usize>>,
+    need_text: impl Fn(&usize) -> bool,
+) -> Vec<usize> {
+    let mut text_pages: Vec<usize> = Vec::new();
+    let mut listed: HashSet<usize> = HashSet::new();
+    let mut list = |p: usize| {
+        if need_text(&p) && listed.insert(p) {
+            text_pages.push(p);
+        }
+    };
+    if !hand {
+        visible_now.iter().copied().for_each(&mut list);
+    }
+    if let Some(s) = selection {
+        s.pages().filter(|&p| p < page_count).for_each(&mut list);
+    }
+    if let Some(searched) = searched
+        && page_count > 0
+    {
+        (0..page_count).map(|k| (cur + k) % page_count).filter(|p| !searched.contains(p)).for_each(&mut list);
+    }
+    text_pages
 }
 
 /// Acts on the notice bar button that was clicked.
@@ -3276,7 +3381,13 @@ fn refine_goto_point(mut scroll: egui::ScrollArea, view: &mut DocView, geometry:
 /// content fills the view, so there is nothing to scroll, and starts on a whole physical pixel
 /// as the layout's pages do, or their edges would blur and the seams between them open.
 fn vertical_placement(continuous: bool, rects: &[Rect], shown: &[usize], view_height: f32, margin: f32, pixels_per_point: f32) -> (f32, f32) {
-    let Some(r) = shown.iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union) else { return (0.0, 0.0) };
+    let union = shown.iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union);
+    vertical_placement_of(continuous, union, view_height, margin, pixels_per_point)
+}
+
+/// [`vertical_placement`] for pages whose rects make up `union` (`None`: no pages).
+fn vertical_placement_of(continuous: bool, union: Option<Rect>, view_height: f32, margin: f32, pixels_per_point: f32) -> (f32, f32) {
+    let Some(r) = union else { return (0.0, 0.0) };
     if fits_height(r, view_height, pixels_per_point) {
         return (((r.center().y - view_height / 2.0) * pixels_per_point).round() / pixels_per_point, view_height);
     }
@@ -3349,7 +3460,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     // asks: one is still there, saving doesn't lock it anyway, and the document isn't signed.
     let lock_offer = !app.flatten_fill_sign_on_save
         && app.placed_signatures.contains(&app.views[index].id)
-        && doc.info.annotations.iter().any(|a| a.fill_sign)
+        && doc.info.annotations.has_fill_sign()
         && !doc.is_signed();
     let view = &mut app.views[index];
     // Opened without the owner password and something is restricted. The notice says so unless
@@ -3400,8 +3511,8 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     view.viewport_screen = avail;
     let (auto_delta, edge_delta) = auto_scroll_deltas(ui, view, avail, unobstructed, invert_middle);
 
-    let content_w = view.content_width(info, avail.width());
-    let rects = view.layout(info, content_w, ui.ctx().pixels_per_point());
+    let layout = view.cached_layout(info, doc.edit_generation(), avail.width(), ui.ctx().pixels_per_point());
+    let (content_w, rects, row_bounds) = (layout.content_w, layout.rects, layout.row_bounds);
     // When not scrolling continuously, only one row is shown at a time: the current page, or the
     // current two-page spread (with the cover rule). These indices drive paging, which pages are
     // drawn, and the content height (#752). Empty for a document with no pages.
@@ -3426,9 +3537,11 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     // The wheel may have turned the page above: draw the row it turned to. Measured from the old
     // row, the jump to the new page scrolled both out of view, a blank frame on every turn forward.
     let row = shown_row(view, &rects);
-    let visible_pages: Vec<usize> = if view.continuous { (0..rects.len()).collect() } else { row.clone() };
-    let (y_shift, content_h) =
-        vertical_placement(view.continuous, &rects, &visible_pages, avail.height(), view.margin(), ui.ctx().pixels_per_point());
+    let (y_shift, content_h) = if view.continuous {
+        vertical_placement_of(true, layout.all_union, avail.height(), view.margin(), ui.ctx().pixels_per_point())
+    } else {
+        vertical_placement(false, &rects, &row, avail.height(), view.margin(), ui.ctx().pixels_per_point())
+    };
 
     let mut scroll = page_scroll_area(
         ui,
@@ -3484,10 +3597,10 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     }
     view.objects.prepare(doc, tool == QuickTool::EditText && can_modify, ui.ctx(), keys);
     view.text_background.prepare(ui.ctx(), doc, view.line_editor.as_ref(), view.content.draft.as_ref(), scale);
-    let added = if editing_content { doc.added().to_vec() } else { Vec::new() };
-    let doc_links = if tool == QuickTool::Link { doc.links().to_vec() } else { Vec::new() };
+    let added = if editing_content { doc.added() } else { &[] };
+    let doc_links = if tool == QuickTool::Link { doc.links() } else { &[] };
     if editing_content {
-        crate::content_ui::after_refresh(view, &added);
+        crate::content_ui::after_refresh(view, added);
     } else {
         view.content.selected = None;
     }
@@ -3501,7 +3614,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     let wanted = (app.inferred_previews || app.link_preview_hover) && tool == QuickTool::Select && view.presentation.is_none();
     view.refs.update(ui.ctx(), doc, wanted);
     let env = PageEnv {
-        added: &added,
+        added,
         link_preview_size: app.link_preview_size,
         link_preview_hover: app.link_preview_hover,
         inferred_previews: app.inferred_previews,
@@ -3526,7 +3639,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
         custom_stamp: &custom_stamp,
         date_text: &date_text,
         doc,
-        doc_links: &doc_links,
+        doc_links,
         edge_delta,
         editing_content,
         form: &form,
@@ -3564,7 +3677,8 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
         tool,
         units,
         unobstructed,
-        visible_pages: &visible_pages,
+        row_bounds: &row_bounds,
+        current_row: &row,
         y_shift,
         fill_text_size: app.fill_text_size,
         fill_text_color: app.fill_text_color,
@@ -3605,7 +3719,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
         row_on_screen,
         stamp_placed,
     } = page_out;
-    view.single_edges = visible_pages.first().copied().filter(|_| !view.continuous).map(|page| {
+    view.single_edges = row.first().copied().filter(|_| !view.continuous).map(|page| {
         // At the top once the page's top edge shows where going to a page puts it (a gap
         // below the window's top). Within a point, as for wheel paging, so layout rounding
         // can't hide an edge.
@@ -3636,7 +3750,8 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     // the workers cannot cancel mid-operator. Fresh tiles go out once the pan settles;
     // pages with nothing on screen yet still queue.
     let pan_held = track_scroll(ui, view, &out, glide);
-    plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &visible_pages, tag, scale, sharp_held, pan_held, hand });
+    // Read only when not scrolling continuously: the row shown.
+    plan_renders(ui, view, info, out.inner, &RenderPlan { visible_pages: &row, tag, scale, sharp_held, pan_held, hand });
 
     let text_done = frame_overlays(ui, view, &env, primary_down, hover_text);
     if let Some(why) = view.objects.notice.take() {
@@ -3652,7 +3767,7 @@ pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     }
     if tool != QuickTool::EditText {
         view.image_selection = None;
-        crate::content_ui::release_image_selection(view, &added);
+        crate::content_ui::release_image_selection(view, added);
     }
     if editing_content {
         crate::content_ui::keys(ui.ctx(), keys, view, tool == QuickTool::EditText);

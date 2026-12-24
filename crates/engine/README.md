@@ -89,8 +89,8 @@ printing (#4088).
 
 ## Not done here
 
-- **Rendering is still borrowed.** `pidf-render` wraps `hayro` and inspects through `lopdf`
-  (ADR-0004). The engine only sees `inspect() -> DocInfo`, `RenderPool` and `text::PageText`, and
+- **Rendering is still borrowed.** `pidf-render` wraps `hayro` (ADR-0004) and inspects
+  `pidf-cos` objects. The engine only sees `inspect() -> DocInfo`, `RenderPool` and `text::PageText`, and
   that API stays frozen while M2 replaces what is behind it.
 - Performance budgets (`misc.performance-budgets`) are not set or enforced.
 - Some shipped features are still reachable only from the UI, not through an `automation` tool;

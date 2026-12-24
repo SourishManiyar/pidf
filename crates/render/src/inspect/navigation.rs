@@ -1,11 +1,12 @@
 use super::annotations::MAX_LINK_ATTACHMENT_TEXT_BYTES;
 #[cfg(test)]
 use super::core::inspect;
-use super::core::{load_options, spend};
+use super::core::spend;
 use super::model::{DestView, LinkTarget, MAX_DEST_NAME_BYTES, OutlineItem, PageInfo};
 use super::{
-    Arc, AssertUnwindSafe, BTreeMap, Dictionary, Document, HashMap, HashSet, Inspector, LazyStructure, MAX_LABEL_BYTES, MAX_LABEL_TOTAL_BYTES,
-    MAX_LABEL_TREE_DEPTH, MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, Object, ObjectId, Structure, alpha, catch_unwind, roman,
+    AssertUnwindSafe, BTreeMap, Dictionary, HashMap, HashSet, Inspector, LazyStructure, MAX_LABEL_BYTES, MAX_LABEL_TOTAL_BYTES, MAX_LABEL_TREE_DEPTH,
+    MAX_LABEL_TREE_WORK, MAX_PREFIX_BYTES, MAX_PREFIX_TOTAL_BYTES, Object, ObjectId, Structure, alpha, as_f32, as_i64, as_reference, catch_unwind,
+    roman,
 };
 
 /// `DocInfo::outline` holds the first this many bookmarks in outline order. Opening a document
@@ -23,11 +24,11 @@ impl<'a> Inspector<'a> {
     /// neither has a page number past the end of the document.
     pub(super) fn open_dest(&self, action: &Object) -> Option<(usize, DestView)> {
         let dest = match self.resolve(action) {
-            Object::Dictionary(d) => {
-                if d.get(b"S").ok().and_then(|o| self.resolve(o).as_name().ok()) != Some(&b"GoTo"[..]) {
+            Object::Dict(d) => {
+                if d.get(b"S").and_then(|o| self.resolve(o).as_name()) != Some(&b"GoTo"[..]) {
                     return None;
                 }
-                d.get(b"D").ok()?
+                d.get(b"D")?
             }
             other => other,
         };
@@ -36,9 +37,9 @@ impl<'a> Inspector<'a> {
 
     pub(super) fn page_of(&self, o: &Object) -> Option<usize> {
         match o {
-            Object::Reference(id) => self.page_index.get(id).copied(),
+            Object::Ref(r) => self.page_index.get(&(r.num, r.generation)).copied(),
             // Some producers write page *numbers* in remote-style destinations.
-            Object::Integer(n) => usize::try_from(*n).ok(),
+            Object::Int(n) => usize::try_from(*n).ok(),
             _ => None,
         }
     }
@@ -54,12 +55,13 @@ impl<'a> Inspector<'a> {
         match self.resolve(dest) {
             Object::Array(a) => {
                 let page = a.first().and_then(|p| self.page_of(p))?;
-                let kind = a.get(1).map(|k| self.resolve(k)).and_then(|k| k.as_name().ok());
-                let operands: Vec<Option<f32>> = a.iter().skip(2).take(4).map(|o| self.resolve(o).as_float().ok()).collect();
+                let kind = a.get(1).map(|k| self.resolve(k)).and_then(Object::as_name);
+                let operands: Vec<Option<f32>> = a.iter().skip(2).take(4).map(|o| as_f32(self.resolve(o))).collect();
                 Some((page, DestView::from_operands(kind, &operands)))
             }
-            Object::Dictionary(d) => d.get(b"D").ok().and_then(|d| self.dest(d, depth + 1)),
-            Object::String(key, _) | Object::Name(key) => self.named_dest(key).and_then(|d| self.dest(d, depth + 1)),
+            Object::Dict(d) => d.get(b"D").and_then(|d| self.dest(d, depth + 1)),
+            Object::String(key) => self.named_dest(&key.bytes).and_then(|d| self.dest(d, depth + 1)),
+            Object::Name(key) => self.named_dest(key).and_then(|d| self.dest(d, depth + 1)),
             _ => None,
         }
     }
@@ -70,7 +72,8 @@ impl<'a> Inspector<'a> {
     /// spent.
     pub(super) fn dest_name(&self, dest: &Object, text_budget: &mut usize) -> Option<String> {
         let key = match self.resolve(dest) {
-            Object::String(key, _) | Object::Name(key) => key,
+            Object::String(key) => key.bytes.as_slice(),
+            Object::Name(key) => key.as_slice(),
             _ => return None,
         };
         if key.len() > MAX_DEST_NAME_BYTES {
@@ -80,12 +83,12 @@ impl<'a> Inspector<'a> {
     }
 
     fn named_dest(&self, key: &[u8]) -> Option<&'a Object> {
-        let catalog = self.doc.catalog().ok()?;
+        let catalog = self.doc.catalog()?;
         if let Some(v) = self.named.get(key) {
             return Some(v);
         }
         // PDF 1.1 style /Dests dictionary.
-        catalog.get(b"Dests").ok().and_then(|o| self.dict(o)).and_then(|d| d.get(key).ok())
+        catalog.get(b"Dests").and_then(|o| self.dict(o)).and_then(|d| d.get(key))
     }
 
     /// The destination whose key, read as a text string (UTF-16 or PDFDocEncoding), is `name`:
@@ -95,7 +98,7 @@ impl<'a> Inspector<'a> {
         if let Some((_, dest)) = self.named.iter().find(|(key, _)| text_string(key) == name) {
             return Some(dest);
         }
-        let dests = self.doc.catalog().ok()?.get(b"Dests").ok().and_then(|o| self.dict(o))?;
+        let dests = self.doc.catalog()?.get(b"Dests").and_then(|o| self.dict(o))?;
         dests.iter().find(|(key, _)| text_string(key) == name).map(|(_, dest)| dest)
     }
 
@@ -111,12 +114,12 @@ impl<'a> Inspector<'a> {
         if depth > 32 || !seen.insert(node as *const _) {
             return;
         }
-        if let Ok(Object::Array(pairs)) = node.get(b"Names").map(|o| self.resolve(o)) {
+        if let Some(Object::Array(pairs)) = node.get(b"Names").map(|o| self.resolve(o)) {
             for pair in pairs.chunks(2) {
                 if let [k, v] = pair {
                     let key = match self.resolve(k) {
-                        Object::String(s, _) => s,
-                        Object::Name(n) => n,
+                        Object::String(s) => s.bytes.as_slice(),
+                        Object::Name(n) => n.as_slice(),
                         _ => continue,
                     };
                     // Every key is hashed, so its bytes are spent from one allowance for the whole
@@ -124,13 +127,13 @@ impl<'a> Inspector<'a> {
                     // not indexed. Only a first occurrence is copied.
                     let Some(left) = key_budget.checked_sub(key.len()) else { continue };
                     *key_budget = left;
-                    if !out.contains_key(key.as_slice()) {
-                        out.insert(key.clone(), v);
+                    if !out.contains_key(key) {
+                        out.insert(key.to_vec(), v);
                     }
                 }
             }
         }
-        if let Ok(Object::Array(kids)) = node.get(b"Kids").map(|o| self.resolve(o)) {
+        if let Some(Object::Array(kids)) = node.get(b"Kids").map(|o| self.resolve(o)) {
             for k in kids {
                 if let Some(d) = self.dict(k) {
                     self.name_tree_raw(d, seen, depth + 1, out, key_budget);
@@ -152,11 +155,11 @@ impl<'a> Inspector<'a> {
         if depth > 32 || !seen.insert(node as *const _) {
             return out;
         }
-        if let Ok(Object::Array(pairs)) = node.get(b"Names").map(|o| self.resolve(o)) {
+        if let Some(Object::Array(pairs)) = node.get(b"Names").map(|o| self.resolve(o)) {
             for pair in pairs.chunks(2) {
                 if let [k, v] = pair {
                     let key = match self.resolve(k) {
-                        Object::String(bytes, _) => match spend(bytes, text_budget, text_string) {
+                        Object::String(s) => match spend(&s.bytes, text_budget, text_string) {
                             Some(key) => key,
                             None => continue,
                         },
@@ -166,7 +169,7 @@ impl<'a> Inspector<'a> {
                 }
             }
         }
-        if let Ok(Object::Array(kids)) = node.get(b"Kids").map(|o| self.resolve(o)) {
+        if let Some(Object::Array(kids)) = node.get(b"Kids").map(|o| self.resolve(o)) {
             for k in kids {
                 if let Some(d) = self.dict(k) {
                     out.extend(self.name_tree(d, seen, depth + 1, text_budget));
@@ -177,14 +180,14 @@ impl<'a> Inspector<'a> {
     }
 
     /// The first entry of an embedded-files name tree whose key is `key`, in the order
-    /// [`Self::name_tree`] lists them, with no key budget. It keeps no key, and converts a key
+    /// [`Self::name_tree`] lists them, with no key budget. It keeps no key, and reads a key
     /// object or `/Names` array that several places reference only once (a second visit cannot
     /// match, since the first would have returned).
     pub(super) fn name_tree_find(&self, node: &'a Dictionary, key: &str, seen: &mut NameTreeSeen, depth: u32) -> Option<&'a Object> {
         if depth > 32 || !seen.nodes.insert(node as *const _) {
             return None;
         }
-        let names = node.get(b"Names").ok();
+        let names = node.get(b"Names");
         if let Some(names) = names
             && self.resolved_id(names).is_none_or(|id| seen.objects.insert(id))
             && let Object::Array(pairs) = self.resolve(names)
@@ -195,7 +198,7 @@ impl<'a> Inspector<'a> {
                         continue;
                     }
                     let found = match self.resolve(k) {
-                        Object::String(bytes, _) => text_string(bytes) == key,
+                        Object::String(s) => text_string(&s.bytes) == key,
                         _ => key.is_empty(),
                     };
                     if found {
@@ -204,7 +207,7 @@ impl<'a> Inspector<'a> {
                 }
             }
         }
-        if let Ok(Object::Array(kids)) = node.get(b"Kids").map(|o| self.resolve(o)) {
+        if let Some(Object::Array(kids)) = node.get(b"Kids").map(|o| self.resolve(o)) {
             for k in kids {
                 if let Some(d) = self.dict(k)
                     && let Some(v) = self.name_tree_find(d, key, seen, depth + 1)
@@ -235,8 +238,8 @@ impl<'a> Inspector<'a> {
                 levels.pop();
                 continue;
             };
-            if let Object::Reference(id) = o
-                && !seen.insert(*id)
+            if let Some(id) = as_reference(o)
+                && !seen.insert(id)
             {
                 continue; // cycle: this run of siblings ends here
             }
@@ -245,33 +248,33 @@ impl<'a> Inspector<'a> {
                 more = true;
                 break;
             }
-            *slot = d.get(b"Next").ok();
+            *slot = d.get(b"Next");
             // A bookmark goes to its `/Dest`, else does what its action `/A` does, as a link would.
             // Only a go-to's `/D` is a page here: a remote go-to's names a page of the other file.
             // An action without a type is still read as the go-to its `/D` suggests.
-            let action = match d.get(b"Dest").ok().and_then(|dest| self.dest(dest, 0)) {
+            let action = match d.get(b"Dest").and_then(|dest| self.dest(dest, 0)) {
                 Some((page, view)) => Some(LinkTarget::Page(page, view)),
-                None => d.get(b"A").ok().and_then(|a| self.dict(a)).and_then(|a| match a.get(b"S") {
-                    Ok(_) => self.action_target(a, text_budget),
-                    Err(_) => a.get(b"D").ok().and_then(|dest| self.dest(dest, 0)).map(|(page, view)| LinkTarget::Page(page, view)),
+                None => d.get(b"A").and_then(|a| self.dict(a)).and_then(|a| match a.get(b"S") {
+                    Some(_) => self.action_target(a, text_budget),
+                    None => a.get(b"D").and_then(|dest| self.dest(dest, 0)).map(|(page, view)| LinkTarget::Page(page, view)),
                 }),
             };
             let ((page, view), action) = match action {
                 Some(LinkTarget::Page(page, view)) => ((Some(page), view), None),
                 other => ((None, DestView::Top), other),
             };
-            match d.get(b"First").ok() {
+            match d.get(b"First") {
                 Some(child) if depth < OUTLINE_DEPTH => levels.push(Some(child)),
                 Some(_) => more = true,
                 None => {}
             }
-            let open = d.get(b"Count").ok().and_then(|c| c.as_i64().ok()).is_some_and(|c| c > 0);
+            let open = d.get(b"Count").and_then(as_i64).is_some_and(|c| c > 0);
             let title = self.field_text(d, b"Title").unwrap_or_default();
             let color = match d.get(b"C").map(|o| self.resolve(o)) {
-                Ok(Object::Array(c)) => outline_color(c.iter().map(|v| self.resolve(v).as_float().ok())),
+                Some(Object::Array(c)) => outline_color(c.iter().map(|v| as_f32(self.resolve(v)))),
                 _ => None,
             };
-            let flags = d.get(b"F").ok().and_then(|f| self.resolve(f).as_i64().ok()).unwrap_or(0);
+            let flags = d.get(b"F").and_then(|f| as_i64(self.resolve(f))).unwrap_or(0);
             let (italic, bold) = (flags & 1 != 0, flags & 2 != 0);
             listed.push((depth, OutlineItem { title, page, view, action, children: Vec::new(), open, color, italic, bold }));
         }
@@ -281,15 +284,11 @@ impl<'a> Inspector<'a> {
     // ── page labels (ISO 32000-2 §12.4.2) ───────────────────────────────────────────────────
 
     fn label_object(&self, object: &'a Object) -> Result<&'a Object, &'static str> {
-        self.doc.dereference(object).map(|(_, o)| o).map_err(|_| "a number tree reference is missing or cyclic")
+        self.doc.dereference(object).map(|(_, o)| o).ok_or("a number tree reference is missing or cyclic")
     }
 
     fn label_dict(&self, object: &'a Object) -> Result<Option<&'a Dictionary>, &'static str> {
-        Ok(match self.label_object(object)? {
-            Object::Dictionary(d) => Some(d),
-            Object::Stream(s) => Some(&s.dict),
-            _ => None,
-        })
+        Ok(self.label_object(object)?.as_dict())
     }
 
     /// Apply `/PageLabels` to `pages`. `Err`: the tree is unusable and no label is applied.
@@ -297,7 +296,7 @@ impl<'a> Inspector<'a> {
     /// a range whose labels are too long to show).
     pub(super) fn page_labels(&self, catalog: &Dictionary, pages: &mut [PageInfo]) -> Result<Vec<String>, &'static str> {
         let mut notes = Vec::new();
-        let Ok(tree) = catalog.get(b"PageLabels") else { return Ok(notes) };
+        let Some(tree) = catalog.get(b"PageLabels") else { return Ok(notes) };
         let Some(tree) = self.label_dict(tree)? else { return Ok(notes) };
         let mut ranges: BTreeMap<usize, &Dictionary> = BTreeMap::new();
         let mut stack = vec![(tree, 0usize)];
@@ -311,13 +310,13 @@ impl<'a> Inspector<'a> {
             if !seen.insert(node as *const Dictionary) {
                 return Err("the number tree repeats a node or contains a cycle");
             }
-            if let Ok(nums) = node.get(b"Nums")
+            if let Some(nums) = node.get(b"Nums")
                 && let Object::Array(nums) = self.label_object(nums)?
             {
                 label_work(&mut left, nums.len().div_ceil(2))?;
                 for pair in nums.chunks(2) {
                     if let [k, v] = pair
-                        && let (Ok(start), Some(d)) = (self.label_object(k)?.as_i64(), self.label_dict(v)?)
+                        && let (Some(start), Some(d)) = (as_i64(self.label_object(k)?), self.label_dict(v)?)
                         && let Ok(start) = usize::try_from(start)
                         && ranges.insert(start, d).is_some()
                     {
@@ -326,7 +325,7 @@ impl<'a> Inspector<'a> {
                     }
                 }
             }
-            if let Ok(kids) = node.get(b"Kids")
+            if let Some(kids) = node.get(b"Kids")
                 && let Object::Array(kids) = self.label_object(kids)?
             {
                 label_work(&mut left, kids.len())?;
@@ -347,14 +346,14 @@ impl<'a> Inspector<'a> {
         let mut specs = BTreeMap::new();
         let mut prefix_total = 0usize;
         for (start, d) in ranges {
-            let first = d.get(b"St").ok().and_then(|o| self.resolve(o).as_i64().ok()).unwrap_or(1).max(1) as u64;
-            let prefix = match d.get(b"P").ok().map(|o| self.resolve(o)) {
-                Some(Object::String(raw, _)) => {
-                    if raw.len() > MAX_PREFIX_BYTES {
+            let first = d.get(b"St").and_then(|o| as_i64(self.resolve(o))).unwrap_or(1).max(1) as u64;
+            let prefix = match d.get(b"P").map(|o| self.resolve(o)) {
+                Some(Object::String(raw)) => {
+                    if raw.bytes.len() > MAX_PREFIX_BYTES {
                         return Err("a raw prefix exceeds 2050 bytes");
                     }
                     // A label prefix is literal text, not trimmed document metadata.
-                    text_string(raw).trim_matches('\0').to_string()
+                    text_string(&raw.bytes).trim_matches('\0').to_string()
                 }
                 Some(Object::Name(raw)) => {
                     if raw.len() > MAX_PREFIX_BYTES {
@@ -373,7 +372,7 @@ impl<'a> Inspector<'a> {
             if prefix_total > MAX_PREFIX_TOTAL_BYTES {
                 return Err("decoded prefixes exceed 4 MiB in total");
             }
-            let style = d.get(b"S").ok().and_then(|o| self.resolve(o).as_name().ok());
+            let style = d.get(b"S").and_then(|o| self.resolve(o).as_name());
             specs.insert(start, (first, prefix, style));
         }
         let mut staged = Vec::new();
@@ -493,8 +492,8 @@ fn label_work(left: &mut usize, count: usize) -> Result<(), &'static str> {
 /// the name leads to no page of it. A key matches `name` written in UTF-8 or in PDFDocEncoding,
 /// or as a text string (UTF-16 or PDFDocEncoding) that reads as `name`, the way a link's string
 /// destination is read.
-/// Read like [`inspect`]: the lazy reader first, lopdf's tolerant one when the lazy reader fails.
-pub fn named_destination(bytes: Arc<Vec<u8>>, password: Option<&str>, name: &str) -> Option<(usize, DestView)> {
+pub fn named_destination(bytes: impl Into<pidf_cos::Bytes>, password: Option<&str>, name: &str) -> Option<(usize, DestView)> {
+    let bytes = bytes.into();
     // PDFDocEncoding bytes that are also UTF-8 read as UTF-8, so only this finds "Ã©" written C3 A9.
     let pdfdoc: Option<Vec<u8>> = name.chars().map(pidf_cos::pdfdoc_byte).collect();
     let find = |doc: &dyn Structure| {
@@ -505,17 +504,12 @@ pub fn named_destination(bytes: Arc<Vec<u8>>, password: Option<&str>, name: &str
             .or_else(|| insp.named_dest_by_text(name))?;
         insp.dest(dest, 1).filter(|(page, _)| *page < insp.page_ids.len())
     };
-    let lazy = catch_unwind(AssertUnwindSafe(|| {
-        let doc = LazyStructure::new(bytes.clone(), password).ok()?;
-        let found = find(&doc);
-        (!doc.failed()).then_some(found)
+    catch_unwind(AssertUnwindSafe(|| {
+        let doc = LazyStructure::new(bytes, password).ok()?;
+        find(&doc)
     }))
     .ok()
-    .flatten();
-    if let Some(found) = lazy {
-        return found;
-    }
-    catch_unwind(AssertUnwindSafe(|| find(&Document::load_mem_with_options(&bytes, load_options(password)).ok()?))).ok().flatten()
+    .flatten()
 }
 
 /// Most named destinations [`named_destinations`] lists. A paper has a few hundred; a hostile
@@ -552,59 +546,57 @@ pub struct NamedDestinations {
 /// the tree's depth and cycles as [`named_destination`] reads it, its keys' bytes by the
 /// document's text allowance, and the list by [`MAX_NAMED_DESTINATIONS`]. `None` when the
 /// document can't be read. Read like [`named_destination`].
-pub fn named_destinations(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Option<NamedDestinations> {
-    let find = |doc: &dyn Structure| {
-        let insp = Inspector::new(doc);
-        let mut out = NamedDestinations::default();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut text_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
-        let catalog_dests = insp.doc.catalog().ok().and_then(|c| c.get(b"Dests").ok()).and_then(|o| insp.dict(o));
-        let tree = insp.named.iter().map(|(k, v)| (k.as_slice(), *v));
-        let old = catalog_dests.into_iter().flat_map(|d| d.iter().map(|(k, v)| (k.as_slice(), v)));
-        // The tree's own order is a hash map's: sort its keys, so which of two keys reading as
-        // one name is kept does not change from run to run.
-        let mut keys: Vec<(&[u8], &Object)> = tree.collect();
-        keys.sort_by(|a, b| a.0.cmp(b.0));
-        for (key, value) in keys.into_iter().chain(old) {
-            if out.list.len() >= MAX_NAMED_DESTINATIONS || key.len() > MAX_DEST_NAME_BYTES {
-                out.left_out = out.left_out.saturating_add(1);
-                continue;
-            }
-            let Some(name) = spend(key, &mut text_budget, text_string) else {
-                out.left_out = out.left_out.saturating_add(1);
-                continue;
-            };
-            if seen.contains(&name) {
-                continue;
-            }
-            match insp.dest(value, 1).filter(|(page, _)| *page < insp.page_ids.len()) {
-                Some((page, view)) => {
-                    seen.insert(name.clone());
-                    out.list.push(NamedDestination { name, page, view });
-                }
-                None => out.unresolved = out.unresolved.saturating_add(1),
-            }
-        }
-        // Top to bottom: a larger user-space `top` is higher on the page; one with none first.
-        let top = |d: &NamedDestination| match d.view {
-            DestView::Xyz { top, .. } | DestView::FitH { top } => top.filter(|t| t.is_finite()).unwrap_or(f32::INFINITY),
-            DestView::FitR { rect } => rect[1].max(rect[3]),
-            DestView::Top | DestView::Fit | DestView::FitV { .. } => f32::INFINITY,
-        };
-        out.list.sort_by(|a, b| a.page.cmp(&b.page).then(top(b).total_cmp(&top(a))).then_with(|| a.name.cmp(&b.name)));
-        out
-    };
-    let lazy = catch_unwind(AssertUnwindSafe(|| {
-        let doc = LazyStructure::new(bytes.clone(), password).ok()?;
-        let found = find(&doc);
-        (!doc.failed()).then_some(found)
+pub fn named_destinations(bytes: impl Into<pidf_cos::Bytes>, password: Option<&str>) -> Option<NamedDestinations> {
+    let bytes = bytes.into();
+    catch_unwind(AssertUnwindSafe(|| {
+        let doc = LazyStructure::new(bytes, password).ok()?;
+        Some(named_destinations_in(&doc))
     }))
     .ok()
-    .flatten();
-    if lazy.is_some() {
-        return lazy;
+    .flatten()
+}
+
+/// [`named_destinations`] read from `doc`.
+pub(super) fn named_destinations_in(doc: &dyn Structure) -> NamedDestinations {
+    let insp = Inspector::new(doc);
+    let mut out = NamedDestinations::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut text_budget = MAX_LINK_ATTACHMENT_TEXT_BYTES;
+    let catalog_dests = insp.doc.catalog().and_then(|c| c.get(b"Dests")).and_then(|o| insp.dict(o));
+    let tree = insp.named.iter().map(|(k, v)| (k.as_slice(), *v));
+    let old = catalog_dests.into_iter().flat_map(|d| d.iter().map(|(k, v)| (k.as_slice(), v)));
+    // The tree's own order is a hash map's: sort its keys, so which of two keys reading as
+    // one name is kept does not change from run to run.
+    let mut keys: Vec<(&[u8], &Object)> = tree.collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, value) in keys.into_iter().chain(old) {
+        if out.list.len() >= MAX_NAMED_DESTINATIONS || key.len() > MAX_DEST_NAME_BYTES {
+            out.left_out = out.left_out.saturating_add(1);
+            continue;
+        }
+        let Some(name) = spend(key, &mut text_budget, text_string) else {
+            out.left_out = out.left_out.saturating_add(1);
+            continue;
+        };
+        if seen.contains(&name) {
+            continue;
+        }
+        match insp.dest(value, 1).filter(|(page, _)| *page < insp.page_ids.len()) {
+            Some((page, view)) => {
+                seen.insert(name.clone());
+                out.list.push(NamedDestination { name, page, view });
+            }
+            None => out.unresolved = out.unresolved.saturating_add(1),
+        }
     }
-    catch_unwind(AssertUnwindSafe(|| Some(find(&Document::load_mem_with_options(&bytes, load_options(password)).ok()?)))).ok().flatten()
+    // Top to bottom: a larger user-space `top` is higher on the page; one with none first.
+    let top = |d: &NamedDestination| match d.view {
+        DestView::Xyz { top, .. } | DestView::FitH { top } => top.filter(|t| t.is_finite()).unwrap_or(f32::INFINITY),
+        DestView::FitR { rect } => rect[1].max(rect[3]),
+        DestView::Top | DestView::Fit | DestView::FitV { .. } => f32::INFINITY,
+    };
+    out.list.sort_by(|a, b| a.page.cmp(&b.page).then(top(b).total_cmp(&top(a))).then_with(|| a.name.cmp(&b.name)));
+    out
 }
 
 #[cfg(test)]

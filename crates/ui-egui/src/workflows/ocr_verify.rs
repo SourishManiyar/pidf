@@ -205,7 +205,8 @@ pub struct Preview {
 struct FailedPreview {
     doc: DocId,
     page: usize,
-    bytes: std::sync::Weak<Vec<u8>>,
+    /// The working bytes it failed on: their buffer, and how much of it they are.
+    bytes: (std::sync::Weak<Vec<u8>>, std::ops::Range<usize>),
 }
 
 /// A page or region re-read in flight ([`OcrVerify::start_reread`]): the page being read
@@ -1882,8 +1883,13 @@ fn ensure_preview(app: &mut PiDFApp, page: usize) {
     let Some(info) = d.info.pages.get(page) else { return };
     // A page that failed to render fails again until its document changes: don't parse and
     // render it on every frame.
-    let bytes = Arc::as_ptr(&d.bytes);
-    if app.ocr_verify.preview_failed.as_ref().is_some_and(|f| (f.doc, f.page) == (doc, page) && std::ptr::eq(f.bytes.as_ptr(), bytes)) {
+    let bytes = (Arc::as_ptr(d.bytes.buffer()), d.bytes.range());
+    if app
+        .ocr_verify
+        .preview_failed
+        .as_ref()
+        .is_some_and(|f| (f.doc, f.page) == (doc, page) && std::ptr::eq(f.bytes.0.as_ptr(), bytes.0) && f.bytes.1 == bytes.1)
+    {
         return;
     }
     #[cfg(test)]
@@ -1898,7 +1904,7 @@ fn ensure_preview(app: &mut PiDFApp, page: usize) {
     let failed = failed || tests::FAIL_RENDER.with(std::cell::Cell::get);
     if failed {
         // A render failure names itself elsewhere.
-        app.ocr_verify.preview_failed = Some(FailedPreview { doc, page, bytes: Arc::downgrade(&d.bytes) });
+        app.ocr_verify.preview_failed = Some(FailedPreview { doc, page, bytes: (Arc::downgrade(d.bytes.buffer()), d.bytes.range()) });
         return;
     }
     app.ocr_verify.preview_failed = None;
@@ -2791,7 +2797,7 @@ mod tests {
         let before = s.get(id).expect("open").bytes.clone();
         let (bytes, name) = v.editable_output(&s).expect("the output builds");
         assert!(name.ends_with("_ocr.pdf"), "{name}");
-        assert!(std::sync::Arc::ptr_eq(&s.get(id).expect("open").bytes, &before), "the source is untouched");
+        assert!(s.get(id).expect("open").bytes.same(&before), "the source is untouched");
         assert!(!bytes.is_empty());
         v.set_removed((0, 0), true);
         assert!(v.editable_output(&s).is_err(), "zero words: refused");

@@ -6,8 +6,8 @@ use pidf_render::{DocInfo, LinkTarget, PageText};
 
 use super::area::{SignTab, paint_sign_tab, sign_tab_at, sign_tabs};
 use super::{
-    DocView, MARK_ICON_SHARE, PageEnv, PageFrame, PageSlot, PageXform, Selection, Span, cached_edit_images, click_unit, mark_anchor,
-    signature_badges, start_selection_drag, verdict_mark_rect,
+    DocView, MARK_ICON_SHARE, PageEnv, PageFrame, PageSlot, PageXform, Selection, Span, cached_edit_images, cached_edit_lines, click_unit,
+    mark_anchor, signature_badges, start_selection_drag, verdict_mark_rect,
 };
 use crate::page_cursor::{Layer, Subject};
 use crate::page_keys::PageKeys;
@@ -234,7 +234,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
     let paragraph = |o: Option<Owner>| matches!(o, Some(Owner::Paragraph { .. }));
     let source = tool == QuickTool::AddText && (paragraph(press.owner()) || paragraph(hovered.as_ref().map(|h| h.owner)));
     let on_edit_text = (tool == QuickTool::EditText || source) && can_modify && {
-        let adding = (tool == QuickTool::AddText).then_some(added.as_slice());
+        let adding = (tool == QuickTool::AddText).then_some(added);
         let pcx = crate::edit_text_ui::ParagraphCx { press, gate, hover: hovered.as_ref(), adding };
         let text_used = crate::edit_text_ui::page_input(cx, &lines, pcx, view);
         let image_cx = crate::edit_text_ui::ImageCx { ui, resp, xf: &xf, ptr, page: i, doc, info, press, gate };
@@ -279,7 +279,7 @@ pub(super) fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut
         && !ptr.any_down
         && view.presentation.is_none()
         && let Some(index) = link_of(hover.as_ref().map(|h| h.owner))
-        && let Some(link) = info.links.iter().find(|l| l.page == i && l.index == index)
+        && let Some(link) = info.links.on_page(i).find(|l| l.index == index)
         && pidf_engine::link_preview::link_preview(info, i, index).is_some()
     {
         frame.hover_link = Some(super::link_peek::Pointed {
@@ -522,18 +522,12 @@ fn right_click(hits: &PageHits<'_>, under: &[crate::page_router::Hit], view: &mu
 }
 
 /// Edit text's paragraphs and pictures on page `i`, kept while the document is unchanged.
-fn edit_inventory(view: &mut DocView, doc: &pidf_engine::Document, i: usize) -> (Vec<pidf_engine::TextBlock>, Vec<pidf_engine::PageImage>) {
-    let generation = doc.edit_generation();
-    let lines = match view.edit_lines.get(&i) {
-        Some((g, l)) if *g == generation => l.clone(),
-        _ => {
-            let l = doc.text_blocks(i);
-            view.edit_lines.insert(i, (generation, l.clone()));
-            l
-        }
-    };
-    let images = cached_edit_images(view, doc, i).to_vec();
-    (lines, images)
+fn edit_inventory(
+    view: &mut DocView,
+    doc: &pidf_engine::Document,
+    i: usize,
+) -> (std::sync::Arc<[pidf_engine::TextBlock]>, std::sync::Arc<[pidf_engine::PageImage]>) {
+    (cached_edit_lines(view, doc, i), cached_edit_images(view, doc, i))
 }
 
 /// What the page modules have under a point on one page, for the page router.
@@ -764,10 +758,8 @@ fn paint_text_marks(ui: &egui::Ui, view: &DocView, text: &PageText, page: usize,
     let painter = ui.painter();
     let to_screen = |g: [f32; 4]| xf.view_rect(g);
     if let Some(find) = &view.find {
-        for (index, (match_page, range)) in find.matches.iter().enumerate() {
-            if *match_page != page {
-                continue;
-            }
+        let on_page = find.page_range(page);
+        for (index, (_, range)) in find.matches.iter().enumerate().skip(on_page.start).take(on_page.len()) {
             let fill = if find.current == Some(index) {
                 Color32::from_rgba_unmultiplied(255, 140, 0, 110)
             } else {
@@ -1102,7 +1094,7 @@ pub(super) fn page_overlays(ui: &mut egui::Ui, view: &mut DocView, frame: &mut P
         && !input.consumed
         && let PagePress::Mine(Owner::Link { index }) = input.press
         && input.released_over
-        && let Some(l) = info.links.iter().find(|l| l.page == i && l.index == index)
+        && let Some(l) = info.links.on_page(i).find(|l| l.index == index)
     {
         frame.out.clicked_link = Some(l.target.clone());
     }

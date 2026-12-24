@@ -285,6 +285,16 @@ impl PiDFApp {
             scan_clean_draft: scan_clean_ui::ScanCleanDraft::default(),
             scan_clean_run: None,
             progress_notice: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            saves: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            saving_label: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            save_hold: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            save_flush_fails: false,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            background_save_from: None,
             page_clipboard: None,
             comment_clipboard: None,
             object_clipboard: None,
@@ -309,6 +319,7 @@ impl PiDFApp {
             recovery: None,
             recoverable: Vec::new(),
             recovery_keys: Default::default(),
+            autosave_writer: None,
             recovered_paths: Default::default(),
             last_autosave: None,
             allow_quit: false,
@@ -557,6 +568,14 @@ impl eframe::App for PiDFApp {
         ctx.request_repaint();
     }
 
+    /// Quitting: saves running on a worker end, and snapshots the background autosave writer
+    /// still holds reach the disk, first.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A save still on its worker reaches the disk, or reports why not, before the app goes.
+        self.wait_for_saves();
+        self.flush_autosaves();
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         // eframe has just stored the window as it is now: not while it is minimized.
         #[cfg(not(target_arch = "wasm32"))]
@@ -798,6 +817,7 @@ impl PiDFApp {
         self.poll_ocr();
         self.poll_optimize();
         self.poll_scan_clean();
+        self.poll_saves();
         self.poll_action();
         // The OCR Verify screen's worker may have finished while no frame was drawn.
         if self.ocr_verify.phase == workflows::ocr_verify::Phase::Running {

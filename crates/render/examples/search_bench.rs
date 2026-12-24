@@ -1,7 +1,7 @@
 //! Synthetic search microbenchmark, including normalization and glyph-range mapping.
 //! Run with `cargo run -p pidf-render --example search_bench --locked` on both revisions
 //! with the same toolchain/profile. Timings are diagnostic, never a CI deadline.
-use pidf_render::{PageText, TextGlyph};
+use pidf_render::PageText;
 use std::{hint::black_box, time::Instant};
 
 fn main() {
@@ -10,10 +10,11 @@ fn main() {
         ("ordinary", "The quick brown fox jumps over the lazy dog. ".repeat(3000), "brown fox".into()),
         ("unicode", "İSTANBUL κόσμος Straße العربية 日本語 ".repeat(3000), "istanbul".into()),
     ] {
-        let glyphs: Vec<_> =
-            text.chars().map(|c| TextGlyph { text: c.to_string(), rect: [0.0; 4], quad: [[0.0; 2]; 4], direction: [1.0, 0.0] }).collect();
-        let n = glyphs.len();
-        let page = PageText { glyphs, line_of: vec![0; n], space_before: vec![false; n], truncated: false };
+        let mut page = PageText::default();
+        for c in text.chars() {
+            page.push_glyph(&c.to_string(), [0.0; 4], [[0.0; 2]; 4], [1.0, 0.0], 0, false);
+        }
+        let n = page.glyphs.len();
         black_box(page.find(&query));
         let mut times = Vec::new();
         for _ in 0..7 {

@@ -1,7 +1,7 @@
 use super::layout::{Flow, along_baseline, arrange_flow, compatible, continues, from_upright, to_upright, union, unrolled};
 use super::{
     Affine, BezPath, BlendMode, ClipPath, Context, Device, Glyph, GlyphDrawMode, HashMap, Image, InterpreterCache, InterpreterSettings,
-    InterpreterWarning, PageText, Paint, PathDrawMode, Pdf, Rect, Shape, SoftMask, TextFilter, TextGlyph, TransformExt, interpret_page,
+    InterpreterWarning, PageText, Paint, PathDrawMode, Pdf, RawGlyph, Rect, Shape, SoftMask, TextFilter, TransformExt, interpret_page,
 };
 
 /// Largest sine of the angle between a glyph's writing direction and a flow's for the glyph to be
@@ -19,7 +19,7 @@ pub(super) const CELL_GAP: f32 = 3.0;
 
 /// A glyph with its writing direction to the nearest quarter turn (right, down, left, up) and as
 /// a unit vector.
-pub(super) type Drawn = (usize, [f64; 2], TextGlyph);
+pub(super) type Drawn = (usize, [f64; 2], RawGlyph);
 
 pub(super) struct TextDevice {
     /// Every glyph in content order.
@@ -116,7 +116,7 @@ fn merge(drawn: &[Drawn], text: String) -> Option<Drawn> {
     let rect = quad.iter().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |r, p| {
         [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])]
     });
-    Some((quarter, u, TextGlyph { text, rect, quad, direction: first.2.direction }))
+    Some((quarter, u, RawGlyph { text, rect, quad, direction: first.2.direction }))
 }
 
 /// The widest or tallest box (view-space points) a glyph, or the paint standing in for one, may
@@ -180,7 +180,7 @@ impl Painted {
         });
         rect.iter()
             .all(|v| v.is_finite())
-            .then(|| (self.quarter, u, TextGlyph { text: String::new(), rect, quad, direction: [u[0] as f32, u[1] as f32] }))
+            .then(|| (self.quarter, u, RawGlyph { text: String::new(), rect, quad, direction: [u[0] as f32, u[1] as f32] }))
     }
 }
 
@@ -462,8 +462,8 @@ pub(super) fn place(glyph: &Glyph<'_>, t: Affine) -> Placed {
 /// text wants the letters, as a ToUnicode map gives them (ISO 32000-2 §9.10.3 maps the ff, fi and
 /// ffl glyphs to "LATIN SMALL LETTER F … I"). Nothing else is normalised. The glyph keeps its one
 /// box: the PDF gives no position for the letters inside it.
-pub(super) fn ligature_letters(text: String) -> String {
-    let letters = |c: char| match c {
+pub(super) fn ligature_str(c: char) -> Option<&'static str> {
+    match c {
         '\u{FB00}' => Some("ff"),
         '\u{FB01}' => Some("fi"),
         '\u{FB02}' => Some("fl"),
@@ -471,13 +471,16 @@ pub(super) fn ligature_letters(text: String) -> String {
         '\u{FB04}' => Some("ffl"),
         '\u{FB05}' | '\u{FB06}' => Some("st"),
         _ => None,
-    };
-    if !text.chars().any(|c| letters(c).is_some()) {
+    }
+}
+
+pub(super) fn ligature_letters(text: String) -> String {
+    if !text.chars().any(|c| ligature_str(c).is_some()) {
         return text;
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        match letters(c) {
+        match ligature_str(c) {
             Some(s) => out.push_str(s),
             None => out.push(c),
         }
@@ -563,7 +566,7 @@ impl<'a> Device<'a> for TextDevice {
         let direction = if length.is_finite() && length > 0.0 { [dx / length, dy / length] } else { [1.0, 0.0] };
         // A glyph whose Unicode is several characters (a ligature such as "ffi") stays one glyph
         // with its own box: the PDF gives no position for the characters inside it.
-        let glyph = TextGlyph {
+        let glyph = RawGlyph {
             text,
             rect: [b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32],
             quad: corners.map(|p| [p.x as f32, p.y as f32]),
@@ -620,16 +623,32 @@ impl<'a> Device<'a> for TextDevice {
     }
 }
 
-/// Extract the text of one page. Panics inside the interpreter are the caller's to catch.
+/// Extract the text of one page through a cache of its own (tests; a pass over a document
+/// keeps one cache, [`extract_page_filtered_in`]). Panics inside the interpreter are the
+/// caller's to catch.
+#[cfg(test)]
 pub(crate) fn extract_page(pdf: &Pdf, page: usize, settings: &InterpreterSettings) -> Option<PageText> {
     extract_page_filtered(pdf, page, settings, TextFilter::default()).ok()
 }
 
+#[cfg(test)]
 pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &InterpreterSettings, filter: TextFilter) -> Result<PageText, String> {
+    extract_page_filtered_in(pdf, page, settings, filter, &InterpreterCache::new())
+}
+
+/// Extract the text of one page, as `filter` says, through `cache`, which a pass over the
+/// document keeps for every page, so the fonts (and their CMaps) pages share are parsed once,
+/// not once per page. Panics inside the interpreter are the caller's to catch.
+pub(crate) fn extract_page_filtered_in<'a>(
+    pdf: &'a Pdf,
+    page: usize,
+    settings: &InterpreterSettings,
+    filter: TextFilter,
+    cache: &InterpreterCache<'a>,
+) -> Result<PageText, String> {
     let pages = pdf.pages();
     let p = pages.get(page).ok_or("the page could not be read")?;
     let (w, h) = p.render_dimensions();
-    let cache = InterpreterCache::new();
     // Annotation appearances are included: form-field values and comment text are searchable,
     // as in Acrobat, and match what other extractors report.
     // The interpreter says when the content was cut at its limits (#623): the text is then
@@ -650,7 +669,7 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
     };
     let initial = p.initial_transform(true).to_kurbo();
     let c = p.intersected_crop_box();
-    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), &cache, p.xref(), settings);
+    let mut ctx = Context::new(initial, Rect::new(0.0, 0.0, f64::from(w), f64::from(h)), cache, p.xref(), settings);
     let mut dev = TextDevice::new();
     dev.page = initial.transform_rect_bbox(Rect::new(c.x0, c.y0, c.x1, c.y1));
     dev.filter = filter;
@@ -745,8 +764,15 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
     let first = |ids: &[usize]| ids.iter().filter_map(|&i| rank.get(i).copied()).min().unwrap_or(usize::MAX);
     extra.sort_by_key(|f| first(&f.ids));
     let mut extra = extra.into_iter().peekable();
-    let mut slots: Vec<Option<TextGlyph>> = glyphs.into_iter().map(|g| Some(g.2)).collect();
+    let mut slots: Vec<Option<RawGlyph>> = glyphs.into_iter().map(|g| Some(g.2)).collect();
+    // The page's glyphs and their texts are already held, so the arena and lists are sized to
+    // them once; a reservation that fails leaves them to grow as glyphs are pushed.
+    let total_text = slots.iter().filter_map(Option::as_ref).fold(0usize, |sum, g| sum.saturating_add(g.text.len()));
     let mut text = PageText::default();
+    let _ = text.text.try_reserve_exact(total_text);
+    let _ = text.glyphs.try_reserve_exact(slots.len());
+    let _ = text.line_of.try_reserve_exact(slots.len());
+    let _ = text.space_before.try_reserve_exact(slots.len());
     let mut emit = |text: &mut PageText, ids: &[usize], line_of: &[u32], space_before: &[bool], quarter: Option<u8>| {
         let offset = text.line_of.last().map_or(0, |line| line.saturating_add(1));
         for ((&i, &line), &space) in ids.iter().zip(line_of).zip(space_before) {
@@ -754,9 +780,7 @@ pub(crate) fn extract_page_filtered(pdf: &Pdf, page: usize, settings: &Interpret
             if let Some(quarter) = quarter {
                 g.rect = from_upright(to_upright(g.rect, quarter, w, h), quarter, w, h);
             }
-            text.glyphs.push(g);
-            text.line_of.push(line.saturating_add(offset));
-            text.space_before.push(space);
+            text.push_glyph(&g.text, g.rect, g.quad, g.direction, line.saturating_add(offset), space);
         }
     };
     let placed = |ids: &[usize]| ids.iter().filter_map(|&i| place.get(i).copied()).min().unwrap_or(usize::MAX);

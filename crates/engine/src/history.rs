@@ -1,5 +1,6 @@
 //! Undo/redo: the editing state of a document, its snapshots and their labels.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::{AppearanceCache, Edit, EditError, Shape};
@@ -137,7 +138,11 @@ pub(crate) struct Editor {
     /// extract, create) or one restored from recovery. It stays unsaved until a save, whatever
     /// undo brings back, or closing it would lose the whole document without asking.
     pub(crate) unsaved_file: bool,
-    pub(crate) undo: Vec<Snapshot>,
+    /// Oldest first. Past [`MAX_UNDO`] steps the oldest goes from the front, which a `Vec`
+    /// did by shifting every snapshot (perf audit D3).
+    pub(crate) undo: VecDeque<Snapshot>,
+    /// Most recent undo last. Only ever pushed and popped at the end, and never longer than the
+    /// undo history it was taken from, so it stays a `Vec`.
     pub(crate) redo: Vec<Snapshot>,
     pub(crate) keys: Keys,
     /// Display appearances built for annotations without any, reused while no annotation edit
@@ -160,7 +165,7 @@ pub(crate) struct Editor {
 pub(crate) struct TextBlocksCache(std::sync::Mutex<Option<CachedTextBlocks>>);
 
 /// The document state, the page (0-based) and its text blocks.
-type CachedTextBlocks = (pidf_cos::ReadState, usize, Arc<Vec<pidf_edit::TextBlock>>);
+type CachedTextBlocks = (pidf_cos::ReadState, usize, Arc<[pidf_edit::TextBlock]>);
 
 impl Clone for TextBlocksCache {
     fn clone(&self) -> Self {
@@ -171,7 +176,7 @@ impl Clone for TextBlocksCache {
 
 impl Editor {
     /// The text blocks on `page` (0-based), from the cache when the document hasn't changed.
-    pub(crate) fn text_blocks(&self, page: usize) -> Result<Arc<Vec<pidf_edit::TextBlock>>, EditError> {
+    pub(crate) fn text_blocks(&self, page: usize) -> Result<Arc<[pidf_edit::TextBlock]>, EditError> {
         if let Ok(cache) = self.text_blocks.0.lock()
             && let Some((state, p, blocks)) = cache.as_ref()
             && *p == page
@@ -179,7 +184,7 @@ impl Editor {
         {
             return Ok(blocks.clone());
         }
-        let blocks = Arc::new(pidf_edit::text_blocks(&self.cos, page)?);
+        let blocks: Arc<[pidf_edit::TextBlock]> = Arc::from(pidf_edit::text_blocks(&self.cos, page)?);
         if let Ok(mut cache) = self.text_blocks.0.lock() {
             *cache = Some((self.cos.read_state(), page, blocks.clone()));
         }

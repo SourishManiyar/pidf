@@ -118,7 +118,7 @@ pub(crate) fn text(args: &[String]) -> Result<(), CliError> {
         doc.check_copying()
             .map_err(|_| "text: the document's permissions don't allow copying its text; pass the owner password with --password to extract it")?;
         if doc.xfa.is_some() {
-            bytes = doc.display.clone();
+            bytes = doc.display.owned_buffer();
         }
     }
     let mut r = PageRenderer::new(bytes.clone(), RenderConfig { password: render_password.as_deref().map(Arc::from), ..Default::default() });
@@ -411,7 +411,7 @@ pub(crate) fn render(args: &[String]) -> Result<(), CliError> {
         let id = session.open(path, None, bytes, password).map_err(|e| e.to_string())?;
         session.get(id).ok_or("render: the document could not be opened")?.display.clone()
     } else {
-        pidf_engine::display_bytes_for(bytes, password)
+        pidf_engine::display_bytes_for(bytes, password).into()
     };
     let mut r =
         PageRenderer::new(display, RenderConfig { password: render_password.as_deref().map(Arc::from), reject_oversize: true, ..Default::default() });

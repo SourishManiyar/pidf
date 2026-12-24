@@ -14,11 +14,17 @@ use super::{Arc, Dict, DigestAlg, Document, HashMap, HashSet, ObjRef, Object, Si
 pub struct DigestCache {
     map: std::sync::Mutex<HashMap<RangeKey, Vec<u8>>>,
     /// Signed revisions opened for change classification, by length and fingerprint.
-    revisions: std::sync::Mutex<HashMap<(usize, [u8; 32]), Document>>,
+    pub(crate) revisions: std::sync::Mutex<HashMap<(usize, [u8; 32]), Document>>,
     /// Candidate identities only: validation still uses current bytes and current trust.
     pub(crate) discovery: std::sync::Mutex<Option<TimestampCandidates>>,
     #[cfg(test)]
     pub(crate) discovery_scans: std::sync::atomic::AtomicUsize,
+    /// Test hook: signed revisions opened inside the document's own buffer, not copied.
+    #[cfg(test)]
+    pub(crate) shared_revisions: std::sync::atomic::AtomicUsize,
+    /// Test hook: open every signed revision from a copy, as before revisions were shared.
+    #[cfg(test)]
+    pub(crate) copy_revisions: std::sync::atomic::AtomicBool,
 }
 
 /// Keep only the most recently visited source/overlay. In particular, this must not retain
@@ -136,12 +142,28 @@ impl DigestCache {
     /// The signed revision `bytes[..end]`, parsed (and kept). An encrypted one is opened with
     /// `doc`'s own key (the same `/Encrypt` and `/ID`), so a user password the document was
     /// opened with is neither needed again nor kept here (#1808).
+    ///
+    /// The revision is read inside the document's own buffer when `bytes[..end]` is a prefix of
+    /// it (it is the buffer itself, unedited, or the file an edited document's working bytes
+    /// extend): opened as that prefix, nothing is copied, and the revisions kept here share the
+    /// one buffer however many there are. Otherwise (bytes from elsewhere) it is a copy, as before.
     pub(super) fn revision(&self, doc: &Document, bytes: &[u8], end: usize) -> Option<Document> {
-        let key = (end, fingerprint(&bytes[..end]));
+        let signed = bytes.get(..end)?;
+        let key = (end, fingerprint(signed));
         if let Some(d) = self.revisions.lock().ok().and_then(|m| m.get(&key).cloned()) {
             return Some(d);
         }
-        let d = doc.open_with_same_credentials(Arc::new(bytes[..end].to_vec())).ok()?;
+        let own = doc.bytes();
+        let share = own.get(..end).is_some_and(|prefix| std::ptr::eq(prefix, signed) || prefix == signed);
+        #[cfg(test)]
+        let share = share && !self.copy_revisions.load(std::sync::atomic::Ordering::Relaxed);
+        let d = if share {
+            #[cfg(test)]
+            self.shared_revisions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            doc.open_prefix_with_same_credentials(own.clone(), end).ok()?
+        } else {
+            doc.open_with_same_credentials(Arc::new(signed.to_vec())).ok()?
+        };
         if let Ok(mut m) = self.revisions.lock() {
             if m.len() > 8 {
                 m.clear();

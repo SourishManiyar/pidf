@@ -1,4 +1,6 @@
-use super::{Align2, Color32, CornerRadius, DocView, Range, Rect, Stroke, Tokens, ViewAction, icons, theme, vec2, widgets};
+use super::{
+    Align2, Color32, CornerRadius, DocView, HashMap, HashSet, PageText, Range, Rect, Stroke, Tokens, ViewAction, icons, theme, vec2, widgets,
+};
 
 /// The find bar (⌘F): query, matches across the document, current match.
 #[derive(Default)]
@@ -6,6 +8,14 @@ pub struct Find {
     pub query: String,
     /// (page, glyph range) in document order.
     pub matches: Vec<(usize, Range<usize>)>,
+    /// The pages searched for `case_query` with the current options. Kept when a page's text is
+    /// later let go under the text budget ([`search_text_budget`](super::cache::search_text_budget)): the search doesn't ask
+    /// for it again, and the bar and the Search panel still count it as searched.
+    pub searched_pages: HashSet<usize>,
+    /// The Search panel's excerpt of each match it lists (the first [`PANEL_RESULTS`]), by page
+    /// and first glyph, read when the page was searched: the panel shows it even after the page's
+    /// text has been let go.
+    pub excerpts: HashMap<(usize, usize), Excerpt>,
     pub current: Option<usize>,
     /// The page a search started from while its match is picked automatically: a text layer
     /// that arrives out of order can still supply an earlier match, and the automatic choice
@@ -44,11 +54,83 @@ pub(super) enum Follow {
     Never,
 }
 
+/// Matches the Search panel lists.
+pub(crate) const PANEL_RESULTS: usize = 2000;
+
+/// Glyphs of context the Search panel shows on each side of a match.
+pub(crate) const PANEL_CONTEXT: usize = 36;
+
+/// A match as the Search panel shows it: the text before it, the match, the text after it, each
+/// on one line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Excerpt {
+    pub before: String,
+    pub hit: String,
+    pub after: String,
+}
+
+impl Excerpt {
+    /// The excerpt of glyphs `range` of `text`.
+    pub fn of(text: &PageText, range: &Range<usize>) -> Self {
+        let n = text.glyphs.len();
+        let flat = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        Self {
+            before: flat(text.text_of(range.start.saturating_sub(PANEL_CONTEXT)..range.start.min(n))),
+            hit: flat(text.text_of(range.start.min(n)..range.end.min(n))),
+            after: flat(text.text_of(range.end.min(n)..range.end.saturating_add(PANEL_CONTEXT).min(n))),
+        }
+    }
+}
+
 impl Find {
+    /// Notes that `page` (whose text is `text`) was searched, and keeps the excerpts of its
+    /// matches the Search panel lists. Matches only move later in the list as pages arrive, so one
+    /// past the listed ones never comes back into them, and its excerpt can go.
+    pub(super) fn searched(&mut self, page: usize, text: &PageText) {
+        self.searched_pages.insert(page);
+        self.excerpts.retain(|(p, _), _| *p != page);
+        let on_page = self.page_range(page);
+        let listed = on_page.start..on_page.end.min(PANEL_RESULTS);
+        for (p, range) in self.matches.get(listed).unwrap_or_default() {
+            self.excerpts.insert((*p, range.start), Excerpt::of(text, range));
+        }
+        if let Some((p, r)) = self.matches.get(PANEL_RESULTS) {
+            let first_unlisted = (*p, r.start);
+            self.excerpts.retain(|key, _| *key < first_unlisted);
+        }
+    }
+
+    /// Forgets that `page` was searched: its text changed or can't be read.
+    pub(super) fn forget_page(&mut self, page: usize) {
+        self.searched_pages.remove(&page);
+        self.excerpts.retain(|(p, _), _| *p != page);
+    }
+
+    /// Forgets what was searched: the query, the options or the text changed.
+    pub(super) fn forget_searched(&mut self) {
+        self.matches.clear();
+        self.searched_pages.clear();
+        self.excerpts.clear();
+    }
+
+    /// The indexes in `matches` of `page`'s matches (`matches` is in document order).
+    pub(super) fn page_range(&self, page: usize) -> Range<usize> {
+        self.matches.partition_point(|(p, _)| *p < page)..self.matches.partition_point(|(p, _)| *p <= page)
+    }
+
+    /// Put `ranges` in place of `page`'s matches, keeping `matches` in document order without
+    /// sorting the whole list again: a long document's text layers arrive one page at a time.
+    pub(super) fn set_page_matches(&mut self, page: usize, mut ranges: Vec<Range<usize>>) {
+        ranges.sort_by_key(|r| r.start);
+        let span = self.page_range(page);
+        self.matches.splice(span, ranges.into_iter().map(|r| (page, r)));
+    }
+
     /// The first match at or after `page`, or the first match when none follows (the search
     /// wraps round the document).
     pub(super) fn first_at_or_after(&self, page: usize) -> Option<usize> {
-        self.matches.iter().position(|(p, _)| *p >= page).or_else(|| (!self.matches.is_empty()).then_some(0))
+        let i = self.matches.partition_point(|(p, _)| *p < page);
+        if i < self.matches.len() { Some(i) } else { (!self.matches.is_empty()).then_some(0) }
     }
 
     /// How a text layer arriving now relates to the automatic choice. Once the reader has moved
@@ -79,6 +161,16 @@ impl Find {
 }
 
 impl DocView {
+    /// The pages a search has read so far, for "Searching… 3 of 10 pages": those searched for the
+    /// current query (their text may have been let go since) and those whose text can't be read.
+    /// Without a query, the pages whose text is known.
+    pub(crate) fn pages_searched(&self) -> usize {
+        match self.find.as_ref().filter(|f| !f.case_query.trim().is_empty()) {
+            Some(f) => f.searched_pages.len().saturating_add(self.text_failed.len()),
+            None => self.texts.len().saturating_add(self.text_failed.len()),
+        }
+    }
+
     /// Open the find bar (or focus it if already open).
     pub fn open_find(&mut self) {
         let f = self.find.get_or_insert_with(Find::default);
@@ -102,7 +194,7 @@ impl DocView {
     pub fn rerun_find(&mut self) {
         let Some(f) = self.find.as_mut() else { return };
         f.case_query = f.query.clone();
-        f.matches.clear();
+        f.forget_searched();
         f.current = None;
         // Refining the query keeps the page the reader started searching from, even when an
         // automatic choice has already scrolled them to a match. Only a view the reader moved
@@ -125,6 +217,11 @@ impl DocView {
             }
         }
         f.matches.sort_by_key(|(p, r)| (*p, r.start));
+        for &p in &pages {
+            if let Some(text) = self.texts.get(&p) {
+                f.searched(p, text);
+            }
+        }
         // First match at or after the page the search started from.
         if let Some(i) = f.first_at_or_after(from)
             && let Some(&(p, _)) = f.matches.get(i)
@@ -145,9 +242,8 @@ impl DocView {
         // arrives late can still supply an earlier match. Once the reader has moved the view,
         // this arrival must not pull them back; the choice then becomes theirs to keep.
         let follow = f.follow_page(self.current);
-        f.matches.retain(|(p, _)| *p != page);
-        f.matches.extend(text.find_opts(&f.case_query, f.case_sensitive, f.whole_words).into_iter().map(|r| (page, r)));
-        f.matches.sort_by_key(|(p, r)| (*p, r.start));
+        f.set_page_matches(page, text.find_opts(&f.case_query, f.case_sensitive, f.whole_words));
+        f.searched(page, text);
         if let Follow::Active(from) = follow {
             f.current = f.first_at_or_after(from);
             let selected = f.current.and_then(|i| f.matches.get(i).cloned());
@@ -271,6 +367,7 @@ impl DocView {
 /// (`editing`) it offers a Replace row: Replace changes the highlighted match, Replace all every
 /// match, each inside its own paragraph.
 pub(super) fn find_bar(view: &mut DocView, pages: usize, area: Rect, editing: bool, ui: &mut egui::Ui, t: &Tokens) {
+    let searched = view.pages_searched();
     let Some(find) = view.find.as_mut() else { return };
     // The Search panel shows this search.
     if find.in_panel {
@@ -279,7 +376,6 @@ pub(super) fn find_bar(view: &mut DocView, pages: usize, area: Rect, editing: bo
     let mut close = false;
     let mut step: Option<bool> = None;
     let mut replace: Option<bool> = None;
-    let searched = view.texts.len() + view.text_failed.len();
     egui::Area::new(egui::Id::unique(("find-bar", view.pane.key)))
         .order(egui::Order::Middle)
         .pivot(Align2::RIGHT_TOP)

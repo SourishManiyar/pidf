@@ -1,13 +1,12 @@
-use pidf_render::{PageText, TextGlyph, text::fold_case};
+use pidf_render::{PageText, text::fold_case};
 use std::ops::Range;
 
 fn page(parts: &[&str]) -> PageText {
-    PageText {
-        glyphs: parts.iter().map(|text| TextGlyph { text: (*text).into(), rect: [0.0; 4], quad: [[0.0; 2]; 4], direction: [1.0, 0.0] }).collect(),
-        line_of: vec![0; parts.len()],
-        space_before: vec![false; parts.len()],
-        truncated: false,
+    let mut out = PageText::default();
+    for part in parts {
+        out.push_glyph(part, [0.0; 4], [[0.0; 2]; 4], [1.0, 0.0], 0, false);
     }
+    out
 }
 
 /// The letters of the property test's alphabet that come from scripts written without spaces
@@ -108,7 +107,7 @@ fn reference(page: &PageText, query: &str, sensitive: bool, whole: bool, limit: 
     if needle.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let texts: Vec<String> = page.glyphs.iter().map(|g| fold(&g.text)).collect();
+    let texts: Vec<String> = page.glyphs.iter().map(|g| fold(page.glyph_text(g))).collect();
     let n = texts.len();
     let new_line = |i: usize| i > 0 && page.line_of[i] != page.line_of[i - 1];
     // A line that ends in a soft hyphen, past any empty or other invisible glyphs and characters
@@ -117,7 +116,7 @@ fn reference(page: &PageText, query: &str, sensitive: bool, whole: bool, limit: 
         (0..=end)
             .rev()
             .take_while(|&k| page.line_of[k] == page.line_of[end])
-            .flat_map(|k| page.glyphs[k].text.chars().rev())
+            .flat_map(|k| page.glyph_text(&page.glyphs[k]).chars().rev())
             .find(|&c| c == '\u{AD}' || !invisible(c))
             == Some('\u{AD}')
     };
@@ -406,20 +405,15 @@ fn find_joins_a_word_divided_at_a_line_end_soft_hyphen() {
 /// Horizontal glyphs of `size` points, one per character, each line `lead` points below the
 /// last and starting at `x`: (x, first line's top, text) per line.
 fn laid_out(lines: &[(f32, f32, &str)], size: f32) -> PageText {
-    let mut glyphs = Vec::new();
+    let mut raw = PageText::default();
     for &(x0, top, text) in lines {
         for (k, c) in text.chars().enumerate() {
             let x = x0 + size * k as f32;
             let (y0, y1) = (top, top + size);
-            glyphs.push(TextGlyph {
-                text: c.into(),
-                rect: [x, y0, x + size, y1],
-                quad: [[x, y1], [x + size, y1], [x + size, y0], [x, y0]],
-                direction: [1.0, 0.0],
-            });
+            raw.push_glyph(&c.to_string(), [x, y0, x + size, y1], [[x, y1], [x + size, y1], [x + size, y0], [x, y0]], [1.0, 0.0], 0, false);
         }
     }
-    pidf_render::text::layout(glyphs)
+    pidf_render::text::layout(&raw)
 }
 
 #[test]
@@ -478,14 +472,14 @@ fn columns(cols: &[(f32, f32, &str)], size: f32) -> PageText {
         for (k, c) in chars.chars().enumerate() {
             let y = top + size * k as f32;
             // Written downwards: the em box's edge towards the next line is its left one.
-            text.glyphs.push(TextGlyph {
-                text: c.into(),
-                rect: [x, y, x + size, y + size],
-                quad: [[x, y], [x, y + size], [x + size, y + size], [x + size, y]],
-                direction: [0.0, 1.0],
-            });
-            text.line_of.push(line);
-            text.space_before.push(false);
+            text.push_glyph(
+                &c.to_string(),
+                [x, y, x + size, y + size],
+                [[x, y], [x, y + size], [x + size, y + size], [x + size, y]],
+                [0.0, 1.0],
+                line,
+                false,
+            );
         }
     }
     text
@@ -622,8 +616,8 @@ fn turned(lines: &[&str], size: f32, lead: f32, direction: [f32; 2]) -> PageText
     // Towards the next line: the writing direction turned a quarter clockwise in view space.
     let [nx, ny] = [-dy, dx];
     let at = |along: f32, across: f32| [100.0 + along * dx + across * nx, 100.0 + along * dy + across * ny];
-    let mut glyphs = Vec::new();
-    for (l, line) in lines.iter().enumerate() {
+    let mut text = PageText::default();
+    for (l, line) in (0u32..).zip(lines) {
         for (k, c) in line.chars().enumerate() {
             let (a, b) = (size * k as f32, lead * l as f32);
             // Baseline edge first, in the writing direction; then the far edge back.
@@ -636,17 +630,9 @@ fn turned(lines: &[&str], size: f32, lead: f32, direction: [f32; 2]) -> PageText
                 xs.iter().copied().fold(f32::MIN, f32::max),
                 ys.iter().copied().fold(f32::MIN, f32::max),
             ];
-            glyphs.push(TextGlyph { text: c.into(), rect, quad, direction });
+            text.push_glyph(&c.to_string(), rect, quad, direction, l, false);
         }
     }
-    let mut text = PageText::default();
-    for (l, line) in (0u32..).zip(lines) {
-        for _ in line.chars() {
-            text.line_of.push(l);
-            text.space_before.push(false);
-        }
-    }
-    text.glyphs = glyphs;
     text
 }
 
