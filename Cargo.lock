@@ -4425,7 +4425,7 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pidf"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -4450,7 +4450,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-a11y"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pidf-content",
  "pidf-cos",
@@ -4461,7 +4461,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-annot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hayro-syntax",
  "pidf-cos",
@@ -4473,7 +4473,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-audit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pidf-content",
  "pidf-cos",
@@ -4484,7 +4484,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-automation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "craft-cms",
@@ -4510,7 +4510,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "pidf-audit",
@@ -4528,11 +4528,11 @@ dependencies = [
 
 [[package]]
 name = "pidf-compare"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pidf-content"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hayro-syntax",
  "pidf-cos",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-cos"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "hayro-syntax",
@@ -4557,7 +4557,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-create"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "encoding_rs",
  "hayro-ccitt",
@@ -4577,7 +4577,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-crypt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "md-5",
@@ -4590,7 +4590,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-edit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hayro-syntax",
  "icu_segmenter",
@@ -4609,7 +4609,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "craft-cms",
@@ -4655,14 +4655,14 @@ dependencies = [
 
 [[package]]
 name = "pidf-export"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
 ]
 
 [[package]]
 name = "pidf-filters"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fax",
  "flate2",
@@ -4675,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-fonts"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "harfrust",
  "pidf-cos",
@@ -4685,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-forms"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hayro-syntax",
  "pidf-content",
@@ -4698,11 +4698,11 @@ dependencies = [
 
 [[package]]
 name = "pidf-geom"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pidf-js"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "boa_engine",
  "chrono",
@@ -4710,7 +4710,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-measure"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pidf-annot",
  "pidf-content",
@@ -4723,14 +4723,14 @@ dependencies = [
 
 [[package]]
 name = "pidf-model"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pidf-cos",
 ]
 
 [[package]]
 name = "pidf-ocr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pidf-fonts",
  "png 0.18.1",
@@ -4745,7 +4745,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-ocr-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "js-sys",
  "pidf-ocr",
@@ -4755,7 +4755,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-optimize"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "image",
  "pidf-annot",
@@ -4772,11 +4772,11 @@ dependencies = [
 
 [[package]]
 name = "pidf-oracle"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pidf-organize"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hayro-syntax",
  "pidf-content",
@@ -4787,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-channel",
  "futures-lite",
@@ -4798,7 +4798,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-prc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "proptest",
@@ -4807,7 +4807,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-prc-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "pidf-prc",
@@ -4816,7 +4816,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-preflight"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "pidf-content",
@@ -4827,7 +4827,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-print"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-cms",
  "craft-print",
@@ -4843,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-redact"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "pidf-annot",
@@ -4867,7 +4867,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -4892,7 +4892,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-sign"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -4932,11 +4932,11 @@ dependencies = [
 
 [[package]]
 name = "pidf-testkit"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pidf-ui-common"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "toml",
@@ -4944,7 +4944,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-ui-egui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -5003,7 +5003,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "craft-web-api",
  "craft-web-host",
@@ -5018,7 +5018,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-xfa"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -5032,7 +5032,7 @@ dependencies = [
 
 [[package]]
 name = "pidf-xfdf"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "pidf-annot",
