@@ -78,6 +78,8 @@ fn opened(pdf: Vec<u8>, panel_closed: bool) -> Harness<'static, PiDFApp> {
         app
     });
     h.run_steps(4);
+    // The initial document opens on the background worker once the window is live.
+    crate::support::wait_for_opens(&mut h);
     h
 }
 
@@ -203,6 +205,8 @@ fn a_deleted_attachment_doesnt_change_which_document_opens() {
     assert!(h.state_mut().apply_edit(pidf_engine::Edit::DeleteAttachment { key: "intro.pdf".into() }));
     h.state_mut().submit_password(None);
     h.run_steps(4);
+    // The initial document's open waited behind the password prompt, and runs in the background.
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(tabs(&h), (vec!["portfolio.pdf".into(), "form.pdf".into()], Some("form.pdf".into())));
 }
 

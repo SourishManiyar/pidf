@@ -56,6 +56,8 @@ fn compare_two_versions() {
     assert_eq!(h.state().session.get(id).unwrap().info.annotations.len(), 2);
     h.get_by_label("Report…").click();
     h.run_steps(3);
+    // The report opens on the background worker.
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().session.get(h.state().active_ids().unwrap().1).unwrap().name, "Compare Report.pdf");
 }
 

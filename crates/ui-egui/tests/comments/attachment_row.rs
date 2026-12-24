@@ -122,6 +122,8 @@ fn double_click(h: &mut Harness<'static, PiDFApp>, label: &str) {
         h.run_steps(1);
     }
     h.run_steps(3);
+    // An attached PDF opens on the background worker.
+    crate::support::wait_for_opens(h);
 }
 
 fn right_click(h: &mut Harness<'static, PiDFApp>, label: &str) {
@@ -176,6 +178,7 @@ fn the_right_click_menu_opens_saves_and_deletes() {
     right_click(&mut h, "inner.pdf");
     h.get_by_role(egui::accesskit::Role::Menu).get_by_label("Open in a new tab").click();
     h.run_steps(3);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().views.len(), 2, "Open from the menu");
     h.state_mut().active = Some(0);
     h.run_steps(3);
@@ -253,6 +256,7 @@ fn the_row_buttons_still_take_their_own_clicks() {
     assert_eq!(std::fs::read(&target).unwrap(), b"hello notes", "the Save button under the row's click area");
     h.get_by_label("Open in a new tab").click();
     h.run_steps(3);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(h.state().views.len(), 2, "the Open button");
 }
 

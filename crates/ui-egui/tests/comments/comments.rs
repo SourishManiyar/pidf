@@ -2913,6 +2913,7 @@ fn an_attachment_comment_opens_its_file_from_the_page_menu() {
     h.get_by_label("Save attachment…");
     h.get_by_label("Open in a new tab").click();
     h.run_steps(4);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(open_tab_names(&h), ["annexed.pdf", "inner.pdf"]);
 }
 
@@ -2927,6 +2928,7 @@ fn an_attachment_comment_opens_its_file_from_the_card_menu() {
     h.get_by_label("Save attachment…");
     h.get_by_label("Open in a new tab").click();
     h.run_steps(4);
+    crate::support::wait_for_opens(&mut h);
     assert_eq!(open_tab_names(&h), ["annexed.pdf", "inner.pdf"]);
 }
 
